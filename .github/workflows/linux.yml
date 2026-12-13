@@ -37,6 +37,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets
 
+  # The embeddable crates must build with no operating system (ADR 0003).
+  no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add x86_64-unknown-none
+      - run: cargo build --target x86_64-unknown-none -p tresse-proto
+
   deny:
     runs-on: ubuntu-latest
     steps:
