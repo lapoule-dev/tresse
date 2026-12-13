@@ -67,6 +67,21 @@ Build a multipath / bonding layer **of higher quality than what exists**, measur
 | engarde | Pure duplication reference |
 | OpenMPTCProuter / MQVPN, Bondix | If accessible at reasonable cost |
 
+### Where `tresse` must differ from Speedify
+
+Speedify already offers bonding with speed and redundant modes, automatic detection of real-time traffic, sharing of cellular links between nearby devices, per-link priorities and limits, help with captive portals, and clients on every major platform. Matching that list is not a reason to exist. What must be demonstrably better or new:
+
+| Area | Speedify | `tresse` |
+|---|---|---|
+| Design assumption | Links of uneven quality | Links that fail constantly; outage as the normal event |
+| TCP on the bad segment | Acceleration proxy | Replacement with freeze through outages and instant restart |
+| Anticipation | Reactive | Prediction from position and history |
+| Captive portals | Keeps the tunnel up while the user signs in | Accept once, replay automatically, store shared across devices |
+| Lending devices | Encrypted sharing between Speedify users | Keyless relays that cannot read what they carry |
+| Servers | The vendor's network | Self-hosted PoPs |
+
+Until measured, every line of the right-hand column is an intention.
+
 ### Numeric targets
 
 | Criterion | Target |
@@ -85,16 +100,19 @@ Build a multipath / bonding layer **of higher quality than what exists**, measur
 | Bulk TCP goodput on unstable traces, through the proxy of section 4c | Higher than end-to-end TCP (CUBIC and BBR) and than Speedify |
 | Stall added after an outage, for proxied TCP | None: traffic resumes with the link |
 | User actions needed during a trip, after first setup | None |
+| Pooled goodput with phones on distinct carriers | ≥ 70 % of the sum of the paths measured simultaneously |
+| Loss of one whole carrier while pooled across several | No perceptible effect on interactive traffic |
 
 The fast-mobility target contradicts published train measurements (aggregation there does worse than the best single path). It is an open problem and is treated as such in section 14.
 
 ## 1a. MVP
 
-The MVP exists to answer **one question** before the rest of this brief is undertaken:
+The MVP exists to answer **two questions** before the rest of this brief is undertaken:
 
-> On a phone, do Wi-Fi and cellular used together — duplication and fast rerouting, on top of an embedded WireGuard and a PoP in Paris — hold a video call better than Speedify on the same phone, and better than the system's own behaviour?
+> 1. **Continuity.** On a phone, do Wi-Fi and cellular used together — duplication and fast rerouting, on top of an embedded WireGuard and a PoP in Paris — hold a video call better than Speedify on the same phone, and better than the system's own behaviour?
+> 2. **Pooling.** When several phones lend their cellular links to one session, over Wi-Fi or USB-C, how much capacity and how much redundancy does the session really gain — in particular with phones on different carriers?
 
-It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Linux**.
+It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Linux**. Build in three steps, each usable on its own: (A) one phone, Wi-Fi + cellular; (B) several phones pooled over the local network; (C) several phones pooled over USB on the harness.
 
 ### In
 
@@ -106,22 +124,30 @@ It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Lin
 - Interactive: duplication on both paths while healthy, first copy delivered.
 - Bulk: best path, switched as soon as it becomes suspect.
 - State feedback every 20 ms and a per-path log (loss, delay, outages), stamped with the phone's position when the user allows it.
-- A command-line client for macOS and Linux as **development harness**: bench, `netem`, trace replay. It is not a product at this stage; it later becomes the Linux client.
+- **Pooling over the local network.** Other phones running the app lend their cellular link by acting as keyless relays for the session (relay mode of section 4d). The MVP topology is the simplest one: **every phone joins one access point the user controls** (a travel router, or one phone's personal hotspot), and every phone runs `tresse`. Discovery, authentication between devices of one account or explicitly paired, a per-lender rate cap and data quota, and consent on both sides.
+- **Symmetric roles.** No device is "the borrower": every phone keeps its own session with the PoP and may both use its peers' links and relay for them (section 4d). One hop only.
+- **Local links behind one interface.** The core sees "a local link to a peer" with measured properties; the shared access point, peer-to-peer Wi-Fi and USB are adapters. Peer-to-peer Wi-Fi is an improvement tried after the access-point case works, not a prerequisite.
+- **Pooling over USB-C.** Phones tethered by cable to the harness computer each appear as a network interface; no app is needed on them. This is the cleanest way to measure pooling with many phones.
+- **Scheduling over N paths.** Interactive: duplication on the two best uncorrelated paths (different carriers first). Bulk: flows spread over all healthy paths by flow pinning, with per-path rate control. No per-packet striping in the MVP.
+- A command-line client for macOS and Linux as **development harness**: bench, `netem`, trace replay, and the receiver for USB pooling. It is not a product at this stage; it later becomes the Linux client.
 
 ### Out
 
-FEC, reinjection, striping, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, cooperating nodes, every other platform, automatic portals (on iOS the system handles them during the MVP), model-assisted sign-in, prediction, learning.
+FEC, reinjection, per-packet striping, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, the composite-path and delegation modes of section 4d, every other platform, the gateway for devices that do not run `tresse` (section 4d; it comes with the router), automatic portals (on iOS the system handles them during the MVP), model-assisted sign-in, prediction, learning.
 
-### Spikes before anything else (about three days)
+### Spikes before anything else (about a week)
 
 1. **Two flows from inside the extension.** Two UDP flows from the packet tunnel extension, one required on Wi-Fi and one on cellular, at the same time, with the tunnel up, and without the option that forces all traffic into the tunnel. If this cannot be done, the MVP design changes.
 2. **Coexistence with the system.** Recent iOS versions use cellular alongside Wi-Fi on their own. Establish whether this interferes with the tunnel's routes and how to coexist with it.
 3. **Memory.** Footprint of the core inside the extension against the system's ceiling.
 4. **Entitlement.** File the hotspot-helper entitlement request now: it is slow, and section 4b needs it later.
+5. **Lending phone.** A phone relaying another device's packets from the local network to its cellular link, for an hour, screen locked: is it allowed, and does it survive the system's background limits?
+6. **Peer-to-peer Wi-Fi.** Can the tunnel extension, or the app on its behalf, hold peer-to-peer Wi-Fi links to several paired phones while cellular carries traffic, in the background? How many peers at once, and with what jitter?
+7. **USB pooling.** Several phones tethered by USB to the harness computer through a hub, on macOS and on Linux: are they all enumerated as usable interfaces at once, and how many?
 
 ### Size
 
-Six to ten weeks, baseline collection included. This is an estimate, and iOS is the main source of uncertainty.
+Ten to sixteen weeks, baseline collection included. This is an estimate; iOS and the lending-phone spike are the main sources of uncertainty. Pooling roughly doubles the MVP compared with step A alone.
 
 ### Decision gate
 
@@ -132,11 +158,22 @@ On real use — three Paris–Bordeaux trips (train Wi-Fi + cellular), hotel and
 - data overhead;
 - battery drain per hour.
 
+For pooling, with 2, 4 and up to 10 phones, on one carrier and then spread over all available carriers, stationary and on the train:
+
+- pooled goodput against the sum of what the same phones deliver **when all measured at the same time**, not one by one;
+- interactive continuity when one carrier drops entirely;
+- the bottleneck of the local link (Wi-Fi airtime, hotspot limits) against USB.
+
 If the MVP does not do better on continuity, stop or rethink the approach. If it does, reinjection, the TCP replacement, FEC and prediction become legitimate, in that order.
 
-### A limit to keep in mind
+### What to expect from pooling, honestly
 
-A single phone has one cellular data line. Two-carrier diversity exists on a phone only when the Wi-Fi it joins is itself a hotspot on another carrier. The two-carrier case is fully covered when the router arrives (last platform).
+- **Ten phones are not ten times the bandwidth.** Phones on the same carrier in the same place share the same cell: they compete for one pool of radio capacity. Adding phones on one carrier raises the session's share of a loaded cell, with quickly diminishing returns, and adds nothing once the cell is saturated.
+- **Carriers are what multiply.** Each distinct network adds an independent cell. The realistic ceiling is one multiple per carrier, and virtual operators ride the same networks as their hosts. France has four networks today and is expected to go to three.
+- **Redundancy is the solid gain.** With every network represented, an outage must hit all of them at once. Choose duplicates across carriers, never within one.
+- **The local link can be the bottleneck.** Ten phones on one Wi-Fi network or one personal hotspot share its airtime, and a hotspot accepts a limited number of clients. Through an access point, a packet between two clients occupies the channel twice, which roughly halves the usable local rate. USB avoids this, which is why step C exists.
+- **Each lender pays in data and battery.** Rate caps, quotas and consent are part of the feature, not an afterthought. Check the tethering terms of each plan.
+- Record these as measured results, whatever they turn out to be (Q31).
 
 ## 2. Scope, platforms and context
 
@@ -352,6 +389,13 @@ On iOS, until the entitlement is granted, the system's own assistant clears the 
 - **If anything changed** — fingerprint, fields requested, terms, a payment step — the client stops and asks again. It never fills a field the user has not approved for that network.
 - This mode needs no model and no pre-written connector: the recorded exchange is the connector.
 
+### A store shared by all devices of an account
+
+- **What is shared**: network fingerprints, recorded exchanges, the user's consents and chosen field answers. A network accepted on the phone is accepted at once on the laptop.
+- **What is not**: the portal session itself. A portal usually authorises one device; each device replays the exchange for itself, with no further question to the user.
+- **End-to-end encrypted** between the user's devices. The PoP only carries the store; it cannot read it.
+- Conflicts are resolved in favour of the most recent explicit user decision; a revoked consent is revoked everywhere.
+
 ### Data minimisation
 
 - Fill required fields only; leave optional ones empty.
@@ -493,11 +537,45 @@ A user will often run `tresse` on several devices at once: a phone that joins th
 - The router recognises `tresse` traffic by its clear header, reads its class, and applies an "already protected" policy without decrypting anything. It does not duplicate what the phone has already duplicated.
 - The PoP keeps a stable session identity per device, whatever the paths in use.
 
+### Pooling several phones
+
+Relay mode generalises to any number of devices. It is part of the MVP (section 1a).
+
+- **Keyless by construction.** A relaying device forwards opaque, authenticated `tresse` packets; it holds no encryption key and cannot read what it carries.
+- **Symmetric pool.** Every device keeps its own session with the PoP and its own cellular link as first path. Each may use its peers' links and relay for them at the same time; nobody is designated borrower or lender.
+- **One hop.** A packet received from a peer leaves through the cellular link, never through another peer. No routing protocol, no loops.
+- **Fair sharing.** A relay queues per source and serves sources fairly, its own traffic first. A ledger of bytes carried for each peer is kept on both sides and shown to the users.
+- **Pairing**: devices of one account pair automatically; others pair by explicit, mutual consent. Either side can stop at any time.
+- **Limits set by each device**: rate cap, data quota, battery floor. Peers' schedulers treat them as path properties.
+- **Scheduling**: own cellular first; the duplicate of interactive traffic goes to a peer on **another carrier**; remaining peers serve as overflow for bulk. Never count two phones on one carrier as independent for redundancy. The pool need not be a full mesh: a link to a peer on a different carrier is the one worth having.
+
+### Local links
+
+The core knows one abstraction, **a local link to a peer**, with measured capacity, delay and loss. A pair of devices has zero, one or several local links, and the scheduler uses the best one. Each technology is an adapter:
+
+| Local link | Role | Limit |
+|---|---|---|
+| Shared access point the user controls (travel router, or a personal hotspot) | First topology to build; no pairing at the radio level | Single point of failure; each relayed packet uses the channel twice; client limit on hotspots |
+| Public Wi-Fi shared by the devices | Opportunistic | Client isolation often prevents devices from seeing each other |
+| Peer-to-peer Wi-Fi (Wi-Fi Aware where the system offers it; the vendor's older peer-to-peer Wi-Fi as fallback) | Mesh without any access point; coexists with an infrastructure network; common to iOS and Android | Recent system versions only; pairing step; peer count, jitter, background behaviour and cross-vendor interoperability to be measured (Q32) |
+| Bluetooth Low Energy | Signalling, peer rediscovery when a Wi-Fi link drops; last-resort carrier for low-rate interactive duplicates | Very low rate |
+| USB | Harness and measurements; a host that enumerates several tethered phones | Needs a host computer or router |
+
+When the shared access point has its own uplink (hotel Wi-Fi, fibre), that uplink is simply one more path of every session. Losing the access point dissolves the pool but breaks no session: each device still has its own cellular path.
+
+### Gateway for devices that do not run `tresse`
+
+A laptop, a television or a guest's device needs a real IP gateway that takes their traffic and braids it over the pool.
+
+- **Router, Linux or macOS node: yes.** It is the access point or announces itself as default gateway, owns a session with the PoP, and uses the phones as keyless relays. This is the composite path seen from the other side, and it ships with the router (M6).
+- **Phone as IP gateway: no.** Mobile systems do not let an app route other devices' packets.
+- **Phone as local proxy: a stopgap, not planned.** It needs manual configuration on each device, covers mostly TCP, and its background behaviour is uncertain.
+
 ### To reserve in the format from the first version
 
-Implementation comes with the router (M6), but these must exist in the wire format from M1, because they are painful to add afterwards:
+Relay mode ships with the MVP. The composite path comes with the router (M6), but all of these must exist in the wire format from M1, because they are painful to add afterwards:
 
-1. a discovery and authentication message between nodes of one account;
+1. a discovery and authentication message between nodes of one account, independent of the local link that carries it;
 2. the notion of a composite path with advertised properties;
 3. a scheduling rule: do not double what a path already protects;
 4. a per-device session identity at the PoP.
@@ -743,15 +821,15 @@ Durations are estimates. Each milestone ends with a measurement report in `docs/
 
 | Milestone | Content | Exit criterion |
 |---|---|---|
-| M0 — Baseline and harness (about 2 weeks) | Bench (`netem`, trace replay), the instability stressor suite of section 4a, command-line harness client on macOS and Linux, PoP skeleton; the three iOS spikes of section 1a; measurements of every baseline, on the bench and on the phone | Spikes conclusive; one replayable Paris–Bordeaux trace; complete baseline table, including behaviour under each stressor |
-| M1 — MVP: iOS client and Linux PoP (4–8 weeks) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; header fields for cooperating nodes reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
+| M0 — Baseline and harness (about 2 weeks) | Bench (`netem`, trace replay), the instability stressor suite of section 4a, command-line harness client on macOS and Linux, PoP skeleton; the iOS spikes of section 1a; measurements of every baseline, on the bench and on the phone | Spikes conclusive; one replayable Paris–Bordeaux trace; complete baseline table, including behaviour under each stressor |
+| M1 — MVP: iOS client, Linux PoP, phone pooling (8–14 weeks) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; relay mode and symmetric pooling of several phones through a shared access point and, on the harness, over USB; the local-link abstraction, with peer-to-peer Wi-Fi as a second adapter if spike 6 allows; flow pinning over N paths; header fields for the composite path reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
 | M2 — Rerouting and throughput (2–3 months) | Reinjection, cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
 | M2b — TCP replacement (2–3 months) | `tresse` streams (on an existing QUIC stack or a minimal protocol, per Q27), split TCP proxy on client and anchor, freeze and instant restart, session preservation | Proxied TCP goodput above end-to-end CUBIC and BBR and above Speedify on unstable traces; no stall after an outage; bounded memory under back-pressure; semantics documented |
 | M3 — Android client (1–2 months) | VPN service, sockets bound per network, radio measurements, portal handling by the client (section 4b) | Same conformance tests as iOS; Wi-Fi + cellular aggregated; portals of known networks cleared by the client |
 | M4 — Linux client (about 1 month) | The harness hardened into a product client: TUN/TAP, service integration, kernel WireGuard as an optional crypto module | Conformance; daily use on a laptop with Wi-Fi and a tethered phone |
 | M4b — Kernel fast path and accelerated I/O (1–2 months) | XDP ingress relay; `RT` and `BULK` in eBPF on Linux with kernel WireGuard; AF_XDP backend; capability detection; DPDK on the PoP if the hardware allows | Conformance identical to the portable core; no ordinary packet in user space in kernel mode; measured gain in latency and CPU; clean fallback when an offload is missing |
 | M5 — Windows client (1–2 months) | Wintun adapter, interface binding, service and installer | Conformance; Wi-Fi + tethered phone aggregated |
-| M6 — OpenWrt router and cooperating nodes (2–3 months) | Router build on the reference device, portals handled by the router, stock multi-WAN coexistence; discovery, composite path and relay mode of section 4d | A phone behind the router keeps its session, does not double the router's redundancy, and continues without a break when it leaves the router's range |
+| M6 — OpenWrt router and cooperating nodes (2–3 months) | Router build on the reference device, portals handled by the router, stock multi-WAN coexistence; composite path of section 4d (relay mode already exists since M1); gateway for devices that do not run `tresse`, with phones as relays | A phone behind the router keeps its session, does not double the router's redundancy, and continues without a break when it leaves the router's range; an unequipped laptop behind the router uses the pooled phones |
 | M7 — Generic link layer (4–6 weeks) | Link service, fragmentation, protocol registry; native point-to-point profile; Ethernet profile; native multipoint only if Q18 is conclusive | Native link carrying IPv4 and IPv6 on every platform; stable Ethernet bridge between router and PoP; a profile added without modifying the core |
 | M8 — Multi-PoP (1–2 months) | Ingress relays, anchor, warm standby, `POP_HANDOVER` | Stable egress address with two relays; anchor switch measured and documented |
 | M9 — Learned control plane (ongoing) | Outage predictor, contextual bandit, offline learning. Position logging starts at M1, so the predictor can begin early | p95 gain on unseen traces, with no p99 regression |
@@ -765,7 +843,7 @@ Imposed order, from most profitable to most speculative:
 3. **Propensity logging** from day one, to allow off-policy evaluation.
 4. **Conservative offline learning** on accumulated traces.
 
-Available context: position, speed, heading, cell, RSRP/SINR, time, Wi-Fi network type, remaining quota, current traffic class. Position sources behind a `PositionSource` interface: the train Wi-Fi portal's local API if it exists (to be verified), a phone companion app, a USB GPS receiver.
+Available context: position, speed, heading, cell, RSRP/SINR, time, Wi-Fi network type, remaining quota, current traffic class. Position sources behind a `PositionSource` interface: the train Wi-Fi portal's local API if it exists (to be verified), the phone's own location service, a USB GPS receiver.
 
 The local API exposes state, metrics and an event stream (`outage_predicted`, `path_changed`, `portal_required`, `quota_low`, `pop_changed`). On phones the client app consumes this stream itself (notifications, status). A desktop companion (menu bar) is out of scope; only its interface must be stabilised.
 
@@ -805,6 +883,8 @@ Each question has a hypothesis, an experiment, a success measure and an abandonm
 | Q28 | How far can captive portals be avoided altogether? | Passpoint and roaming federations cover a useful share of the networks actually visited; where they do not, accept-once replay covers almost all the rest | Inventory of the networks met on real trips: which offer Passpoint or a federation, which offer the standard portal API, which need a browser; success rate of replay over repeated visits; support in the router's Wi-Fi stack and on each operating system | A table per network type with the cheapest working method; share of sign-ins needing no user action | Passpoint is absent from the networks that matter and replay breaks too often: keep notification as the default |
 | Q29 | Can a phone app really use Wi-Fi and cellular together, reliably, from inside its tunnel? | Yes on both systems, with explicit interface binding and without forcing all traffic into the tunnel; the system's own assistance can be coexisted with | The M0 spikes on iOS, then the same on Android; long sessions, screen locked, low-power mode, network changes; interaction with the system's own use of cellular alongside Wi-Fi | Both paths usable simultaneously for hours, in the background, with no route leak | The system refuses or silently breaks one of the two paths: reduce the phone client to fast failover, or change the first platform |
 | Q30 | Do cooperating nodes remove double redundancy without hurting continuity? | With a composite path that advertises "already redundant", data overhead behind a router drops to the router's own, and leaving the router's range causes no session break | A phone behind a `tresse` router, with and without cooperation; overhead, latency, and behaviour when walking away | Overhead close to a single layer of redundancy; no break on leaving | The advertised properties are too stale to schedule on |
+| Q31 | How does pooled capacity scale with the number of phones? | Capacity grows with the number of distinct carriers, not with the number of phones; on one carrier the gain saturates after two or three phones; the local wireless link caps the pool before USB does | 1 to 10 phones, all on one carrier, then spread over every carrier; stationary and on the train; Wi-Fi network, personal hotspot and USB as local link; simultaneous per-path measurements as reference | A scaling curve per configuration, and a rule for how many phones are worth pooling | — (the result is the deliverable, favourable or not) |
+| Q32 | Can phones pool without any access point? | Peer-to-peer Wi-Fi gives each pair a direct link good enough for relaying, alongside cellular and in the background; a sparse mesh across carriers is enough | 2 to 10 phones, peer-to-peer Wi-Fi against a shared access point: peers reachable at once, rate, jitter, battery, behaviour with the screen locked and from the tunnel extension; iOS–Android pairs | Relaying over peer-to-peer links within a stated margin of the access-point case, for an hour, unattended | The system limits peers or background use too much: keep the shared access point as the only supported topology |
 
 Work to read and, where possible, reproduce before innovating: XLINK (reinjection driven by perceived quality), POLYCORN (cross-layer multipath on rail), the MPTCP study on high-speed trains, Peekaboo (learned scheduling), the QUIC-FEC work, the removal of FEC from gQUIC.
 
@@ -833,7 +913,7 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Mudi 7: kernel version, kernel WireGuard, TAP, `IFF_VNET_HDR`, UDP GSO/GRO, access to modem measurements, interaction with the stock multi-WAN, any vendor packet accelerator.
 - eBPF on the Mudi 7 and on PoPs: kernel version, JIT enabled, BTF, TC hook, XDP driver support, BPF timers, programmable queueing discipline.
 - Offloads: what each NIC and driver exposes (on the router, on the PoP, bare metal versus VM), AF_XDP zero-copy support, hardware timestamping, DPDK driver support, SR-IOV availability at the chosen host.
-- iOS: number of cellular lines active for data; memory ceiling of the tunnel extension; binding flows to Wi-Fi and to cellular from inside the extension, and the options that forbid it; interference from the system's own use of cellular alongside Wi-Fi; background and low-power behaviour; local-network permission; conditions and delay for the hotspot-helper entitlement.
+- iOS: number of cellular lines active for data; memory ceiling of the tunnel extension; binding flows to Wi-Fi and to cellular from inside the extension, and the options that forbid it; interference from the system's own use of cellular alongside Wi-Fi; background and low-power behaviour; local-network permission; peer-to-peer Wi-Fi from an app with a tunnel extension (peers at once, background, pairing); relaying for peers in the background; conditions and delay for the hotspot-helper entitlement.
 - Android: binding sockets per network while a VPN service is active; keeping cellular up under Wi-Fi; clearing a captive portal from an app; radio measurements available to apps.
 - Windows: interface binding with Wintun, and what the Wi-Fi stack lets a service control.
 - macOS: layer-2 possibilities.
