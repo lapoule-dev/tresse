@@ -18,6 +18,25 @@ Rules:
 | 3 | iOS spike, **the decisive test** (BRIEF 1a, spike 0): Wi-Fi Aware link and shared-access-point link to another iPhone, keepalives, relay to cellular; one hour, screen locked, battery then mains, normal then low-power mode | Report stating when each link drops and why |
 | 4 | Android spike: VPN service, sockets bound per network, Wi-Fi Aware from a foreground service, relay to cellular | Same report as PR 3, for Android |
 
+### What PRs 2 and 3 must establish on iOS
+
+Each item ends with yes, no, or "yes under this condition", with the iOS version and the iPhone model. Results go to `docs/reports/ios-capabilities.md`.
+
+| # | Question | PR |
+|---|---|---|
+| 1 | Two simultaneous flows from the extension, one bound to Wi-Fi and one to cellular | 2 |
+| 2 | Memory footprint of the core under the extension's ceiling | 2 |
+| 3 | Coexistence with the system's own use of cellular alongside Wi-Fi | 2 |
+| 4 | A Wi-Fi Aware link held by the extension: possible or not, how many peers, what jitter | 3 |
+| 5 | A link through a shared access point: does it survive a locked screen? | 3 |
+| 6 | Relaying to cellular for one hour, on battery then on mains, in normal then in low-power mode | 3 |
+| 7 | Relaying from the extension when the phone is a client of another iPhone's personal hotspot, and when it is the host | 3 |
+| 8 | Wi-Fi Aware held by the app instead of the extension, with packets handed between the two: does this get round the limit, or does suspension of the app close everything? | 3 |
+| 9 | Recovery after a drop: time to find a peer again and restore the link with no user action | 3 |
+| 10 | Persistence of Wi-Fi Aware pairing over several days | 3 |
+
+These tests need two iPhones, a developer account and a person to run them; they cannot be done from CI.
+
 **Gate 0.** Shape of the mesh on iOS: in the background, or only with the phone in use or on mains. Record the decision in BRIEF section 17a.
 
 ## Phase 1 — The core, on the bench, no phone
