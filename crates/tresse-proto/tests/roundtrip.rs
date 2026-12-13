@@ -106,3 +106,20 @@ fn ack_ranges_follow_quic_encoding() {
     let acks = AckRanges::new(2, 4);
     assert!(acks.contains(u32::MAX - 1) && acks.contains(2) && !acks.contains(3));
 }
+
+#[test]
+fn peek_session_id_reads_full_and_compact_headers() {
+    use tresse_proto::{Error, peek_session_id};
+    let mut full = [0u8; 32];
+    full[0] = 0x10; // version 1, data
+    full[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+    assert_eq!(peek_session_id(&full), Ok(0x0102_0304));
+    let mut compact = [0u8; 24];
+    compact[0] = 0x12;
+    compact[4..8].copy_from_slice(&9u32.to_be_bytes());
+    assert_eq!(peek_session_id(&compact), Ok(9));
+    let mut hop = [0u8; 24];
+    hop[0] = 0x13;
+    assert!(matches!(peek_session_id(&hop), Err(Error::BadKind(_))));
+    assert!(peek_session_id(&[0x10, 0, 0]).is_err());
+}
