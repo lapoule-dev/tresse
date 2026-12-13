@@ -24,3 +24,11 @@ CI builds both crates for `x86_64-unknown-none` (no operating system) to keep th
 - Capacities are compile-time choices; a platform that needs other sizes instantiates other parameters. Over-capacity is handled explicitly (oldest entry evicted, or the operation refused), never by growing.
 - Crates around the core (`tresse-io`, `tresse-pop`, `tresse-client`, `tresse-crypto`, the FFI) may use `std`.
 - iOS has no third-party kernel code; there the constraint that matters is the extension's memory ceiling, which fixed capacities make predictable.
+- Values are large: a `Session` with default capacities (8 paths, 1024
+  packets of history each) is about 212 KB. Debug builds copy it on the stack
+  before it reaches its final place, so threads that build one need room:
+  the daemons run Tokio workers with 8 MiB stacks and tests set
+  `RUST_MIN_STACK`. Platforms with small thread stacks (iOS: 512 KB for
+  secondary threads) build sessions in a static or on a thread sized for it,
+  or lower `H` and `P`.
+
