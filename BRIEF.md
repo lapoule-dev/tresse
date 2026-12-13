@@ -1,9 +1,30 @@
 # tresse — Claude Code brief
 
-A portable, low-latency multipath / bonding layer.
+The network stack for travellers and unstable networks.
 
 > Language: English for code, documentation and commit messages.
 > Status: design brief. Nothing here is implemented yet.
+
+## The promise
+
+**`tresse` is the network stack for travellers and unstable networks.** Whoever is on the move, or lives where networks fail, gets one connection that holds: every available link used together, sessions that survive outages, access to networks obtained without forms, and applications that neither notice nor care.
+
+| Pillar | What the user gets | Section |
+|---|---|---|
+| Use every link | Cellular, tethered phones, public Wi-Fi, Ethernet and, where present, satellite, combined as one connection | 4, 5 |
+| Hold the session | Duplication, immediate rerouting, sessions kept alive through outages | 4a |
+| Go fast on bad links | A replacement for TCP on the unstable segment; error correction | 4c |
+| Get on the network | No portal where Passpoint exists; accept once, then never again, where it does not | 4b |
+| See trouble coming | A radio map of the routes travelled and prediction of outages | 13 |
+| Every device, everywhere | A router first, so that everything behind it benefits; then a portable core | 8 |
+| Private by construction | Standard encryption, self-hosted PoPs, data kept locally | 3, 7 |
+
+What the promise implies for this brief:
+
+- **Judged from the traveller's seat.** The metrics that matter are the share of a trip with a usable link, the number of dropped calls, and the number of actions the user had to take.
+- **Zero touch.** After first setup, a trip should require no network management at all.
+- **The router is the first product form**: one device that carries the stack for all the others.
+- **Anything that does not serve the promise is parked**, however interesting.
 
 ## 0. Design decisions at a glance
 
@@ -61,6 +82,7 @@ Build a multipath / bonding layer **of higher quality than what exists**, measur
 | Never-worse guarantee | At no time worse than the best single path by more than measurement noise |
 | Bulk TCP goodput on unstable traces, through the proxy of section 4c | Higher than end-to-end TCP (CUBIC and BBR) and than Speedify |
 | Stall added after an outage, for proxied TCP | None: traffic resumes with the link |
+| User actions needed during a trip, after first setup | None |
 
 The fast-mobility target contradicts published train measurements (aggregation there does worse than the best single path). It is an open problem and is treated as such in section 14.
 
@@ -275,7 +297,31 @@ The bench must reproduce these with synthetic stressors as well as real traces: 
 
 ## 4b. Automatic sign-in on recognised public Wi-Fi
 
-**Requirement**: when the client joins a public Wi-Fi network it recognises (train, station, hotel, airport…), it clears the captive portal by itself, so that the path becomes usable with no user action, and keeps it usable for the duration of the session.
+**Requirement**: when the client joins a public Wi-Fi network it recognises (train, station, hotel, airport…), the captive portal is cleared with as little user action as possible, and the path stays usable for the duration of the session. Captive portals are slow, intrusive and ask for more data than they need: the aim is to avoid them where a better mechanism exists, and to reduce them to one tap where it does not.
+
+### Order of preference
+
+1. **No portal at all: Passpoint / Hotspot 2.0 and roaming federations (OpenRoaming).** Where the venue supports it, the client authenticates at the Wi-Fi layer with an installed profile: no web page, no form, an encrypted link. Try this first on every platform that supports it.
+2. **Semi-automatic portal sign-in (default).** Accept once, then re-accept automatically.
+3. **Notification.** One tap on a companion device to approve what the portal asks.
+4. **Manual**, through the router.
+
+### Default mode: accept once, then re-accept
+
+- **First visit**: the client detects the portal and notifies the user, showing what the portal asks for (terms, fields). The user accepts once. The exchange and the network fingerprint are recorded.
+- **Later visits and renewals**: the recorded exchange is replayed with no user action, with a discreet notification that the network was joined.
+- **If anything changed** — fingerprint, fields requested, terms, a payment step — the client stops and asks again. It never fills a field the user has not approved for that network.
+- This mode needs no model and no pre-written connector: the recorded exchange is the connector.
+
+### Data minimisation
+
+- Fill required fields only; leave optional ones empty.
+- The user chooses, per network, what each field receives, and may use an alias or relay address they own. Stored answers are encrypted.
+- The notification states plainly which personal data a portal demands, so the user can decline and keep the path unused.
+
+### One portal for all devices
+
+Because the router holds the Wi-Fi association, devices behind it never see the portal. For the user's own equipment the router is, in effect, the system-level replacement for captive-portal handling. On phones and laptops used directly, the operating system keeps control (see Rules); the realistic system-level route there is a Passpoint profile, not a replacement of the built-in portal assistant.
 
 ### Detection
 
@@ -300,7 +346,9 @@ The bench must reproduce these with synthetic stressors as well as real traces: 
 - The client notifies the user, who completes the portal once from a phone or laptop, through the router.
 - The exchange can be recorded to draft a connector. A drafted connector is inactive until the user has reviewed and enabled it.
 
-### Model-assisted sign-in (option)
+### Model-assisted sign-in (parked option)
+
+Not needed by the default mode above. Kept as a possible aid for drafting connectors for portals never visited, to be revisited only if Q25 shows a need.
 
 A small, specialised, fine-tuned language model can handle the long tail of portals that no connector covers, and repair connectors when a portal changes.
 
@@ -321,7 +369,7 @@ This is an option evaluated by Q25, not a dependency: the feature must work with
 
 ### Rules
 
-- **Explicit consent, at a level the user chooses.** Accepting a network's terms on the user's behalf requires prior consent. Three policy levels, off by default: (a) per network — each connector enabled once, knowingly; (b) per category — free, click-through portals with no credentials, no payment and no personal data may be accepted automatically; (c) manual only. A model-drafted connector follows the same policy and is never granted more than a reviewed one.
+- **Explicit consent, at a level the user chooses.** Accepting a network's terms on the user's behalf requires prior consent. Three policy levels: (a) per network, the default — accepted once by the user, then re-accepted automatically as long as nothing changes; (b) per category, opt-in — free, click-through portals with no credentials, no payment and no personal data may be accepted automatically on first visit; (c) manual only. A model-drafted connector follows the same policy and is never granted more than a reviewed one.
 - Only networks the user is entitled to use. No quota or time-limit circumvention, no MAC address rotation, no bypass of payment or registration.
 - **Credentials** (when a portal needs any) are stored encrypted, are sent only over HTTPS to a host matching the connector's fingerprint, and never appear in logs.
 - Portal pages are untrusted input: parse defensively, bound sizes and redirects, and fuzz the connector engine.
@@ -671,6 +719,7 @@ Each question has a hypothesis, an experiment, a success measure and an abandonm
 | Q25 | Does a specialised, fine-tuned model sign in to unseen portals reliably and safely? | With constrained output and an engine that enforces the rules, a small fine-tuned model clears most click-through portals it has never seen, and resists instructions planted in portal pages | Held-out vendors and real portals; comparison of registry only, vendor templates, a general model with a prompt, and the fine-tuned model; adversarial pages; latency and memory on PoP, companion device and router | Success rate on unseen portals clearly above templates alone; zero rule violations under adversarial pages; sign-in within a few seconds | Vendor templates already cover nearly all cases, or any rule violation that the engine cannot prevent |
 | Q26 | How much does replacing TCP on the unstable segment gain? | Streams that do not treat loss as congestion, freeze through outages and restart at a remembered rate deliver several times the goodput of end-to-end TCP at 1–2 % loss, and remove the post-outage stall | Unstable traces and the stressor suite; end-to-end CUBIC and BBR, QUIC end to end, MPTCP proxy, Speedify, and `tresse` streams; goodput, stall after outage, fairness towards other traffic | Clear goodput gain; stall after outage near zero; no harm to competing flows beyond an agreed bound | Gain within noise of BBR or QUIC end to end, or unfair behaviour that cannot be bounded |
 | Q27 | Build the reliable transport on an existing QUIC stack, or write a minimal one? | An existing stack with a custom rate controller and freeze logic is sufficient and far cheaper to maintain | Prototype on a Rust QUIC implementation; measure CPU and memory on the router, and whether freeze, instant restart and multipath recovery can be expressed | QUIC-based version meets the targets within the router's budget | It cannot express the outage behaviour, or costs too much on the router: write the minimal protocol |
+| Q28 | How far can captive portals be avoided altogether? | Passpoint and roaming federations cover a useful share of the networks actually visited; where they do not, accept-once replay covers almost all the rest | Inventory of the networks met on real trips: which offer Passpoint or a federation, which offer the standard portal API, which need a browser; success rate of replay over repeated visits; support in the router's Wi-Fi stack and on each operating system | A table per network type with the cheapest working method; share of sign-ins needing no user action | Passpoint is absent from the networks that matter and replay breaks too often: keep notification as the default |
 
 Work to read and, where possible, reproduce before innovating: XLINK (reinjection driven by perceived quality), POLYCORN (cross-layer multipath on rail), the MPTCP study on high-speed trains, Peekaboo (learned scheduling), the QUIC-FEC work, the removal of FEC from gQUIC.
 
@@ -701,7 +750,7 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Offloads: what each NIC and driver exposes (on the router, on the PoP, bare metal versus VM), AF_XDP zero-copy support, hardware timestamping, DPDK driver support, SR-IOV availability at the chosen host.
 - iOS: number of cellular lines active for data, memory ceiling of the tunnel extension, binding a socket to an interface, background behaviour.
 - macOS: layer-2 possibilities.
-- Networks: UDP NAT mapping lifetime per carrier; ports filtered on train Wi-Fi; position API of the train portal; the actual sign-in flow of each targeted portal and whether it can be completed without a browser.
+- Networks: UDP NAT mapping lifetime per carrier; ports filtered on train Wi-Fi; position API of the train portal; the actual sign-in flow of each targeted portal and whether it can be completed without a browser; Passpoint and OpenRoaming support in the router's Wi-Fi stack and firmware, and their availability on the networks actually used; which system interfaces each operating system offers for hotspot authentication, and under what conditions.
 - Speedify: presence of the command line in the router version, format of its statistics.
 - Implementations: anti-replay window and maintenance state of boringtun and GotaTun; maturity of the Multipath QUIC stacks used as baselines.
 
