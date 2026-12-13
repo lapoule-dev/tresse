@@ -322,3 +322,56 @@ async fn wireguard_two_paths_with_delay() {
     s.client.shutdown().await;
     s.pop.shutdown().await;
 }
+
+/// A packet that arrives before any path exists waits for one instead of
+/// being lost: with WireGuard, a lost handshake message stalls for seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_packet_waits_for_a_path() {
+    let a = StaticKeypair::generate().unwrap();
+    let b = StaticKeypair::generate().unwrap();
+    let pop_sock = Arc::new(bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap());
+    let pop_addr = pop_sock.local_addr().unwrap();
+    let (pop_dev, mut pop_peer) = MemDevice::pair(64);
+    let (pop_driver, pop) = Driver::new(
+        config(Role::Responder),
+        Arc::new(pop_dev),
+        WgEmbedded::new(b.private, a.public, None, None, 2),
+    );
+    tokio::spawn(pop_driver.run());
+    pop.add_socket(pop_sock).await.unwrap();
+
+    let (client_dev, client_peer) = MemDevice::pair(64);
+    let (client_driver, client) = Driver::new(
+        config(Role::Initiator),
+        Arc::new(client_dev),
+        WgEmbedded::new(a.private, b.public, None, None, 1),
+    );
+    tokio::spawn(client_driver.run());
+    // The packet comes first, the path later.
+    client_peer.tx.send(packet(9000, 7)).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    let l = link_with_delay(pop_addr, Duration::from_millis(20)).await;
+    let socket = client
+        .add_socket(Arc::new(
+            bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let binding = PathBinding {
+        socket,
+        remote: Some(l.addr),
+        learn: false,
+    };
+    client
+        .add_path(0, binding, PathMeta::default())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let got = timeout(Duration::from_secs(2), pop_peer.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq_of(&got), 7);
+    assert_eq!(client.stats().await.unwrap().send_dropped, 0);
+}
