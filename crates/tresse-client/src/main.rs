@@ -1,0 +1,57 @@
+//! `tresse-client`: the Linux client daemon.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use tresse_client::ClientConfig;
+use tresse_crypto::{StaticKeypair, to_hex};
+
+#[derive(Parser)]
+#[command(version, about = "tresse client daemon")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the client.
+    Run {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+    /// Print a new private key and its public key.
+    Keygen,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    match Cli::parse().cmd {
+        Cmd::Keygen => {
+            let k = StaticKeypair::generate().map_err(|e| format!("{e:?}"))?;
+            println!("private_key = \"{}\"", to_hex(&k.private));
+            println!("public_key = \"{}\"", to_hex(&k.public));
+        }
+        Cmd::Run { config } => {
+            let cfg = ClientConfig::from_toml(&std::fs::read_to_string(config)?)?;
+            run(cfg).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn run(cfg: ClientConfig) -> std::io::Result<()> {
+    tresse_client::run(cfg).await
+}
+
+/// The Linux client; other platforms have their own (`apps/`).
+#[cfg(not(target_os = "linux"))]
+async fn run(_cfg: ClientConfig) -> std::io::Result<()> {
+    Err(std::io::Error::other("tresse-client runs on Linux"))
+}
