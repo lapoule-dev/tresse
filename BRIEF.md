@@ -13,6 +13,8 @@ A portable, low-latency multipath / bonding layer.
 - **Runs everywhere**: one core, usable on OpenWrt, Linux, macOS, iOS, later Android and Windows.
 - **Routable over the public Internet**: everything on the wire is UDP over IPv4 or IPv6.
 - **Automatic sign-in on recognised public Wi-Fi**: captive portals of known networks are cleared without user action (section 4b).
+- **A TCP alternative for the unstable segment**: between client and PoP, application TCP is replaced by a reliable transport built for links that fail (section 4c).
+- **Start with an MVP** that tests one hypothesis before anything else is built (section 1a).
 - **Multi-PoP** is part of the design from the start.
 - **Generic layer 2**: the layer offers a link service independent of the carried protocol. Ethernet is one profile among others; a native link layer may be designed if it proves worthwhile.
 - **Programmable kernel data path**: on Linux the fast path must be able to run entirely in the kernel with eBPF.
@@ -57,8 +59,47 @@ Build a multipath / bonding layer **of higher quality than what exists**, measur
 | Outage added by the layer on top of the physical outage (all paths down) | As close to zero as measurable |
 | Recovery after a common outage | Sessions alive; pre-outage rate regained in < 1 s |
 | Never-worse guarantee | At no time worse than the best single path by more than measurement noise |
+| Bulk TCP goodput on unstable traces, through the proxy of section 4c | Higher than end-to-end TCP (CUBIC and BBR) and than Speedify |
+| Stall added after an outage, for proxied TCP | None: traffic resumes with the link |
 
 The fast-mobility target contradicts published train measurements (aggregation there does worse than the best single path). It is an open problem and is treated as such in section 14.
+
+## 1a. MVP
+
+The MVP exists to answer **one question** before the rest of this brief is undertaken:
+
+> On a high-speed train, does duplication with fast rerouting, on top of standard WireGuard and a PoP in Paris, hold a video call better than Speedify?
+
+It corresponds to M0 plus a reduced M1.
+
+### In
+
+- A Linux or OpenWrt client and one PoP on a Paris VPS; Rust, user space, UDP.
+- Two kernel WireGuard tunnels on top: one for interactive traffic, one for everything else (`wg-external`).
+- The minimal authenticated header: path identifier, per-path sequence number, timestamp, MAC.
+- Path validation and the anti-amplification cap, from day one.
+- Interactive: duplication on every healthy path, first copy delivered.
+- Bulk: best path, switched as soon as it becomes suspect.
+- State feedback every 20 ms and a per-path log (loss, delay, outages).
+- Two links: the SIM and a phone in USB tethering. Train Wi-Fi signed in by hand.
+
+### Out
+
+FEC, reinjection, striping, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, iOS, automatic portals, model-assisted sign-in, prediction, learning.
+
+### Size and hardware
+
+Roughly two to three thousand lines of Rust: three to four weeks, after one to two weeks of collection and Speedify measurement. These are estimates. The router is not required: a Linux laptop or a small single-board computer with Wi-Fi and a tethered phone is enough.
+
+### Decision gate
+
+On three Paris–Bordeaux trips, or their replayed traces, against Speedify in redundant mode and against WireGuard with plain failover:
+
+- perceived outage in a video call;
+- interactive one-way latency at p99;
+- data overhead.
+
+If the MVP does not do better on continuity, stop or rethink the approach. If it does, reinjection, the TCP replacement, FEC and prediction become legitimate, in that order.
 
 ## 2. Scope, platforms and context
 
@@ -259,6 +300,20 @@ The bench must reproduce these with synthetic stressors as well as real traces: 
 - The client notifies the user, who completes the portal once from a phone or laptop, through the router.
 - The exchange can be recorded to draft a connector. A drafted connector is inactive until the user has reviewed and enabled it.
 
+### Model-assisted sign-in (option)
+
+A small, specialised, fine-tuned language model can handle the long tail of portals that no connector covers, and repair connectors when a portal changes.
+
+- **Role: the model drafts, the engine executes.** The model reads the portal's pages and outputs a connector in the declarative schema, by constrained decoding against that schema. It never issues network requests itself and never sees credentials: those are placeholders filled in by the engine.
+- **Layered approach.** Most portals come from a handful of vendors and products. Order of resolution: (1) exact connector from the registry; (2) vendor template matched by fingerprint; (3) model-drafted connector; (4) manual fallback.
+- **Where it runs.** The portal's network has no Internet access yet, but the client has other paths. Options, in order of preference: on a PoP or the user's own infrastructure, reached over another path; on a companion device; on the router itself only if a quantised small model fits its memory and time budget. Send the model the minimum needed (page structure, not personal data).
+- **Portal pages are hostile input.** They may contain text aimed at the model. Defences: the model's output can only be a connector; the engine accepts only an allow-list of step types, only towards hosts matching the network fingerprint, with bounded steps and redirects; anything involving payment, personal data beyond what the user pre-authorised, or credentials on an unverified host is refused and escalated to the user.
+- **Dry run and verification.** A drafted connector is validated statically, then tried; success is judged by the connectivity probe, not by the model.
+- **Training data.** Recorded sign-in exchanges from the user's own sessions (with consent, secrets removed), plus portals generated from open-source and vendor captive-portal software in a lab. Hold out whole vendors for evaluation.
+- **Feedback loop.** Successful drafts, once reviewed, enter the registry and the training set; failures are kept as negative examples.
+
+This is an option evaluated by Q25, not a dependency: the feature must work with the registry and manual fallback alone.
+
 ### Session upkeep
 
 - Re-authenticate before expiry; follow time limits and quotas; raise `quota_low` so the control plane can hold the link in reserve.
@@ -266,13 +321,65 @@ The bench must reproduce these with synthetic stressors as well as real traces: 
 
 ### Rules
 
-- **Opt-in per network.** Accepting a network's terms on the user's behalf requires that the user has enabled that connector once, knowingly. Nothing is accepted on a network the user has not approved.
+- **Explicit consent, at a level the user chooses.** Accepting a network's terms on the user's behalf requires prior consent. Three policy levels, off by default: (a) per network — each connector enabled once, knowingly; (b) per category — free, click-through portals with no credentials, no payment and no personal data may be accepted automatically; (c) manual only. A model-drafted connector follows the same policy and is never granted more than a reviewed one.
 - Only networks the user is entitled to use. No quota or time-limit circumvention, no MAC address rotation, no bypass of payment or registration.
 - **Credentials** (when a portal needs any) are stored encrypted, are sent only over HTTPS to a host matching the connector's fingerprint, and never appear in logs.
 - Portal pages are untrusted input: parse defensively, bound sizes and redirects, and fuzz the connector engine.
 - On iOS and macOS the operating system handles captive portals itself; there the feature is limited to reporting the state.
 
 Scheduled with M2; the `portal_required` state exists from M1.
+
+## 4c. Replacing TCP on the unstable segment
+
+TCP cannot be replaced end to end: applications and servers speak it. It can be replaced **between the client and the anchor PoP**, which is where it behaves worst. This is expected to be the largest throughput gain of the project.
+
+### Why TCP suffers on these links
+
+- It reads every loss as congestion and cuts its rate, although the loss comes from the radio.
+- After an outage its retransmission timer backs off exponentially: the connection can stay frozen for seconds after the link has returned.
+- It restarts slowly, with no memory of the rate it had.
+
+### Split proxy
+
+- The client terminates the application's TCP connection locally.
+- Between client and anchor, the bytes travel in **`tresse` streams**, the reliable transport described below.
+- The anchor opens an ordinary TCP connection to the real server.
+- The proxy sits before the crypto module; it never decrypts application data (TLS stays end to end).
+
+Ways to capture traffic, by platform: transparent redirection on Linux and OpenWrt; a user-space TCP termination library where only packets from a virtual interface are available (Apple platforms); a local SOCKS or HTTP CONNECT proxy as the simplest mode.
+
+### `tresse` streams: a reliable transport specialised for unstable links
+
+Design goals, each one a departure from TCP:
+
+| Property | Behaviour |
+|---|---|
+| Loss is not congestion | Per-path, delay-based rate control; a loss tied to a path event (handover, outage) does not reduce the rate of the stream |
+| No backoff through outages | When every path is down the stream **freezes**: timers are suspended, nothing inflates. It resumes on the first sign of life, triggered by probes and radio signals |
+| Instant restart | Resume near the rate remembered for this context (cell, location), after a short validation |
+| No cross-stream blocking | Streams are multiplexed; a stream waiting for a retransmission does not hold the others |
+| Multipath recovery | Selective acknowledgements, NACK, reinjection on another path, optional per-stream FEC |
+| Zero-round-trip open | A stream opens inside the existing session with no handshake of its own; the first data travels with the open |
+| Deadlines and priorities | Per stream: fully reliable, or reliable until a deadline, with a priority |
+| Survival | A stream survives path changes, address churn and outages up to a configurable hold time |
+| Bounded memory | Flow control with back-pressure to the local TCP connection on both sides |
+| Uplink care | Acknowledgements take the best uplink path and are duplicated when cheap |
+
+Offered in three ways: the transparent TCP proxy above; a native library (Rust crate and C interface) for applications that want streams and deadline-bound datagrams directly; and as the mechanism behind session preservation (section 4a).
+
+### Build or reuse
+
+Do not write a reliable transport from scratch before measuring the alternative. Evaluate first an existing QUIC implementation in Rust carrying the streams over `tresse` paths, with a custom rate controller and the freeze behaviour; write a minimal dedicated protocol only if QUIC proves too heavy on the router or cannot express the outage behaviour (Q27).
+
+### Limits
+
+- **QUIC and HTTP/3 cannot be proxied**: they are encrypted and run over UDP. They handle loss better than TCP, but they are out of reach.
+- A corporate VPN on top hides TCP from the client: nothing to proxy.
+- Video calls are not concerned; they already use UDP.
+- **End-to-end semantics change.** The client acknowledges data before the server has received it: if a proxy fails, acknowledged data may be lost. The feature is opt-in, configurable per destination and port, and documented plainly.
+- Converting TCP to MPTCP is the standard alternative; published measurements show it behaves poorly in fast mobility. Keep it as a baseline, not as the design.
+
+Scheduled after the MVP, as milestone M2b.
 
 ## 5. Transport specification
 
@@ -481,6 +588,8 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 | `tresse-proto` | Wire format, encoding and decoding; no I/O |
 | `tresse-core` | Session, paths, scheduler, rerouting, FEC, congestion; no I/O |
 | `tresse-crypto` | Crypto module trait and its three implementations |
+| `tresse-stream` | Reliable streams for unstable links: rate control, freeze, instant restart, deadlines; native library interface |
+| `tresse-tcp` | TCP capture and termination, split proxy on client and anchor, back-pressure |
 | `tresse-adapt` | TUN/TAP, native link, classification, flow label, fragmentation, link profiles |
 | `tresse-io` | `PacketIo` trait, capability detection, socket and `io_uring` backends |
 | `tresse-io-afxdp`, `tresse-io-dpdk` | Optional accelerated backends |
@@ -491,7 +600,7 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 | `tresse-client` | Client daemon (OpenWrt, Linux, macOS) |
 | `tresse-pop` | PoP daemon, relay and anchor roles, session preservation |
 | `tresse-probe` | Collection: radio, position, Wi-Fi, per-link statistics, Speedify statistics |
-| `tresse-portal` | Captive-portal detection, network fingerprinting, connector engine and registry, learning mode |
+| `tresse-portal` | Captive-portal detection, network fingerprinting, connector engine and registry, vendor templates, learning mode, optional model-assisted drafting |
 | `tresse-pilot` | Control plane: heuristics, prediction, learning |
 | `tresse-ctl` | CLI and local API (JSON, Prometheus, event stream) |
 | `tresse-bench` | Test bench, trace replay, comparative reports |
@@ -509,6 +618,7 @@ Durations are estimates. Each milestone ends with a measurement report in `docs/
 | M0 — Baseline (1–2 weeks) | `tresse-probe`, replayable traces, `netem` bench + replay, the instability stressor suite of section 4a, measurements of every baseline of section 1 | One replayable Paris–Bordeaux trace; complete baseline table, including every baseline's behaviour under each stressor |
 | M1 — Core and Linux/OpenWrt (4–6 weeks) | `tresse-proto`, `tresse-core`, Linux adapter, batched socket backend, single PoP, `wg-external` module; classes `RT` and `BULK`; detection, suspect path, reinjection | Perceived outage < 200 ms on the train trace; rerouting < 50 ms on the bench; no amplification possible |
 | M2 — Rerouting and throughput (2–3 months) | Cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class, `noise-wg` module | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
+| M2b — TCP replacement (2–3 months) | `tresse` streams (on an existing QUIC stack or a minimal protocol, per Q27), split TCP proxy on client and anchor, freeze and instant restart, session preservation | Proxied TCP goodput above end-to-end CUBIC and BBR and above Speedify on unstable traces; no stall after an outage; bounded memory under back-pressure; semantics documented |
 | M3 — Kernel fast path and accelerated I/O (1–2 months) | XDP ingress relay; `RT` and `BULK` in eBPF on Linux with kernel WireGuard; slow path for the rest; AF_XDP backend; capability detection; DPDK backend on the PoP if the hardware allows | Conformance identical to the portable core; no ordinary packet in user space in kernel mode; measured gain in latency and CPU; clean fallback when an offload is missing |
 | M4 — Generic link layer (4–6 weeks) | Link service, fragmentation, protocol registry; native point-to-point profile; Ethernet profile (TAP, bridge, VLAN, broadcast control); native multipoint only if Q18 is conclusive | Native link carrying IPv4 and IPv6 on every platform; stable Ethernet bridge between router and PoP, DHCP and ARP working, no storm; a profile added without modifying the core |
 | M5 — Portability (1–2 months) | C interface, macOS client, iOS packet tunnel extension | Same core and same conformance tests on every platform; Wi-Fi + cellular aggregated on an iPhone |
@@ -558,6 +668,9 @@ Each question has a hypothesis, an experiment, a success measure and an abandonm
 | Q22 | Does remembered, context-keyed state beat probing after each disruption? | Resuming at the rate remembered for this cell or location regains throughput several times faster than a standard restart, without overshoot | Train and edge-of-coverage traces; remembered rate versus slow start versus BBR-style probing | Time to regain pre-disruption rate; overshoot and induced delay | Remembered values go stale too fast to be useful |
 | Q23 | Can scheduling around predicted handovers remove the outages that duplication still leaves? | When cell boundaries are known, steering traffic away from a path during its handover window cuts interactive tail latency at lower overhead than blind duplication | Traces with annotated handovers; predicted-window steering versus duplication versus both | Lower p99 at lower overhead | Prediction error exceeds the handover duration |
 | Q24 | Do correlation awareness and flap damping stabilise the layer? | Choosing uncorrelated duplicates and damping flapping paths removes oscillation without slowing real failover | Stressor suite with flapping and common-mode failures; decision counts and failover delay | Fewer path switches, unchanged rerouting delay | Damping delays legitimate recovery |
+| Q25 | Does a specialised, fine-tuned model sign in to unseen portals reliably and safely? | With constrained output and an engine that enforces the rules, a small fine-tuned model clears most click-through portals it has never seen, and resists instructions planted in portal pages | Held-out vendors and real portals; comparison of registry only, vendor templates, a general model with a prompt, and the fine-tuned model; adversarial pages; latency and memory on PoP, companion device and router | Success rate on unseen portals clearly above templates alone; zero rule violations under adversarial pages; sign-in within a few seconds | Vendor templates already cover nearly all cases, or any rule violation that the engine cannot prevent |
+| Q26 | How much does replacing TCP on the unstable segment gain? | Streams that do not treat loss as congestion, freeze through outages and restart at a remembered rate deliver several times the goodput of end-to-end TCP at 1–2 % loss, and remove the post-outage stall | Unstable traces and the stressor suite; end-to-end CUBIC and BBR, QUIC end to end, MPTCP proxy, Speedify, and `tresse` streams; goodput, stall after outage, fairness towards other traffic | Clear goodput gain; stall after outage near zero; no harm to competing flows beyond an agreed bound | Gain within noise of BBR or QUIC end to end, or unfair behaviour that cannot be bounded |
+| Q27 | Build the reliable transport on an existing QUIC stack, or write a minimal one? | An existing stack with a custom rate controller and freeze logic is sufficient and far cheaper to maintain | Prototype on a Rust QUIC implementation; measure CPU and memory on the router, and whether freeze, instant restart and multipath recovery can be expressed | QUIC-based version meets the targets within the router's budget | It cannot express the outage behaviour, or costs too much on the router: write the minimal protocol |
 
 Work to read and, where possible, reproduce before innovating: XLINK (reinjection driven by perceived quality), POLYCORN (cross-layer multipath on rail), the MPTCP study on high-speed trains, Peekaboo (learned scheduling), the QUIC-FEC work, the removal of FEC from gQUIC.
 
