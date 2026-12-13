@@ -106,8 +106,14 @@ pub struct Stats {
 /// Requests to a running driver.
 #[derive(Debug)]
 pub enum Command {
-    /// Add a socket; answers its index.
-    AddSocket(Arc<UdpSocket>, oneshot::Sender<usize>),
+    /// Add a socket; answers its index. With `read`, the driver reads it;
+    /// without, the socket is shared and someone else feeds its datagrams
+    /// through [`DriverHandle::inject`] (the PoP's dispatcher).
+    AddSocket {
+        socket: Arc<UdpSocket>,
+        read: bool,
+        reply: oneshot::Sender<usize>,
+    },
     /// Open a path on a socket.
     AddPath {
         path_id: u8,
@@ -126,6 +132,7 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub struct DriverHandle {
     tx: mpsc::Sender<Command>,
+    inbound: mpsc::Sender<Inbound>,
 }
 
 impl DriverHandle {
@@ -138,8 +145,38 @@ impl DriverHandle {
         rx.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
+    /// Add a socket the driver reads.
     pub async fn add_socket(&self, socket: Arc<UdpSocket>) -> io::Result<usize> {
-        self.ask(|r| Command::AddSocket(socket, r)).await
+        self.ask(|reply| Command::AddSocket {
+            socket,
+            read: true,
+            reply,
+        })
+        .await
+    }
+
+    /// Add a shared socket that the driver only sends on.
+    pub async fn add_shared_socket(&self, socket: Arc<UdpSocket>) -> io::Result<usize> {
+        self.ask(|reply| Command::AddSocket {
+            socket,
+            read: false,
+            reply,
+        })
+        .await
+    }
+
+    /// Hand the driver a datagram read elsewhere from its socket `socket`.
+    /// Returns `false` if the driver's queue is full or it has stopped: the
+    /// datagram is dropped, as a full socket buffer would.
+    pub fn inject(&self, socket: usize, from: SocketAddr, data: Vec<u8>) -> bool {
+        self.inbound
+            .try_send(Inbound { socket, from, data })
+            .is_ok()
+    }
+
+    /// Whether the driver has stopped.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 
     pub async fn add_path(
@@ -173,9 +210,9 @@ impl DriverHandle {
     }
 }
 
-/// A datagram read by a socket task.
+/// A datagram read by a socket task or injected.
 #[derive(Debug)]
-struct Inbound {
+pub struct Inbound {
     socket: usize,
     from: SocketAddr,
     data: Vec<u8>,
@@ -288,7 +325,14 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             stats: Stats::default(),
             readers: Vec::new(),
         };
-        (driver, DriverHandle { tx: cmd_tx })
+        let inbound = driver.inbound_tx.clone();
+        (
+            driver,
+            DriverHandle {
+                tx: cmd_tx,
+                inbound,
+            },
+        )
     }
 
     fn now(&self) -> Instant {
@@ -300,8 +344,12 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         self.origin + Duration::from_micros(t.as_micros())
     }
 
-    fn add_socket(&mut self, socket: Arc<UdpSocket>) -> usize {
+    fn add_socket(&mut self, socket: Arc<UdpSocket>, read: bool) -> usize {
         let index = self.sockets.len();
+        if !read {
+            self.sockets.push(socket);
+            return index;
+        }
         let tx = self.inbound_tx.clone();
         let reader = Arc::clone(&socket);
         self.readers.push(tokio::spawn(async move {
@@ -508,8 +556,12 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
 
     fn on_command(&mut self, cmd: Command) -> bool {
         match cmd {
-            Command::AddSocket(socket, reply) => {
-                let i = self.add_socket(socket);
+            Command::AddSocket {
+                socket,
+                read,
+                reply,
+            } => {
+                let i = self.add_socket(socket, read);
                 let _ = reply.send(i);
             }
             Command::AddPath {

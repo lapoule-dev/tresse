@@ -62,3 +62,49 @@ pub(crate) fn session_mac_keys(handshake_hash: &[u8]) -> (MacKey, MacKey) {
         derive(b"tresse v1 responder to initiator"),
     )
 }
+
+/// Fill an array from the operating system's entropy (seeds, temporary ids,
+/// flow-label keys). `None` if the system has none to give.
+pub fn random<const N: usize>() -> Option<[u8; N]> {
+    use snow::resolvers::CryptoResolver;
+    let mut rng = snow::resolvers::DefaultResolver.resolve_rng()?;
+    let mut out = [0u8; N];
+    rng.try_fill_bytes(&mut out).ok()?;
+    Some(out)
+}
+
+/// Lower-case hexadecimal of a key, for configuration files and logs.
+pub fn to_hex(bytes: &[u8; 32]) -> String {
+    use core::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Parse 64 hexadecimal digits.
+pub fn from_hex(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim().as_bytes();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        let pair = core::str::from_utf8(s.get(2 * i..2 * i + 2)?).ok()?;
+        *o = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+impl StaticKeypair {
+    /// Rebuild a key pair from its private key.
+    pub fn from_private(private: [u8; 32]) -> Self {
+        let public =
+            boringtun::x25519::PublicKey::from(&boringtun::x25519::StaticSecret::from(private));
+        Self {
+            private,
+            public: public.to_bytes(),
+        }
+    }
+}

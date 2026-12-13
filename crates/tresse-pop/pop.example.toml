@@ -1,0 +1,15 @@
+# tresse PoP configuration. Keys: `tresse-pop keygen`.
+listen = "0.0.0.0:51820"
+private_key = "0000000000000000000000000000000000000000000000000000000000000000"
+crypto = "wireguard"
+
+[tun]
+name = "tresse0"
+address = "10.77.0.1"
+prefix = 24
+mtu = 1380
+
+[[device]]
+name = "laptop"
+public_key = "0000000000000000000000000000000000000000000000000000000000000000"
+address = "10.77.0.2"
