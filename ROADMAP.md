@@ -40,7 +40,7 @@ These tests need two iPhones, a developer account and a person to run them; they
 
 | PR | Branch | Content | Done when |
 |---|---|---|---|
-| 1 | `feat/skeleton` | Rust workspace, CI (format, lint, tests, cargo-deny, check for iOS and Android targets), `CLAUDE.md`, `docs/{adr,reports,research}` | CI green |
+| 1 | `feat/skeleton` | Rust workspace; GitHub Actions for Linux (format, lint, cargo-deny, tests on x86_64 and arm64), iOS (macOS runner: host tests, device and simulator builds, Xcode build once the app exists) and Android (NDK builds per ABI, Gradle build once the app exists); `CLAUDE.md`; `docs/{adr,reports,research}` | All three workflows green |
 | 2 | `feat/proto` | `tresse-proto`: 32-byte header and compact form, "already protected" flag, reserved fields (route label, hop counter, token id), control frames including node, route, token and receipt frames; encode and decode; ADR on the format | Round-trip property tests and fuzz target; malformed input rejected without panic |
 | 3 | `feat/path` | `tresse-core` path: state machine, path validation, anti-amplification cap, anti-replay window, MAC checked before any state change, RTT and loss estimation, state feedback every 20 ms, suspect detection, gradual return to service | Property tests on transitions; amplification test fails closed |
 | 4 | `feat/session` | `tresse-core` session and scheduler over N paths: `CTRL` duplicated, `RT` duplicated on the two best uncorrelated paths with first-copy delivery and deduplication, `BULK` flowlets with switch on suspicion and flow pinning; deterministic in-memory link simulator | Rerouting < 50 ms in simulation, session never lost |
