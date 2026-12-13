@@ -52,7 +52,7 @@ These tests need two iPhones, a developer account and a person to run them; they
 
 | PR | Branch | Content | Done when |
 |---|---|---|---|
-| 6 | `feat/io` | `tresse-io`: `PacketIo` trait, interface-bound UDP sockets, TUN, event loop driving the I/O-free core | Loopback tests pass |
+| 6 | `feat/io` | `tresse-adapt` (I/O-free classification and flow labels); `tresse-io`: packet device trait, interface-bound UDP sockets, TUN, event loop driving the I/O-free core | Loopback tests pass |
 | 7 | `feat/pop` | `tresse-pop`: one session per device with a stable identity, several ingress paths per session, TUN egress with NAT | Accepts a two-path session from a test peer |
 | 8 | `feat/client` | `tresse-client` for Linux: TUN, N interface-bound paths, routes and MSS clamping, minimal `tresse-ctl`; end-to-end test in network namespaces | Traffic crosses the tunnel; one link cut without losing the session, in CI |
 | 9 | `feat/bench` | `tresse-bench`: `netem` scenarios, trace replay, plain WireGuard baseline, RTP-like probe for perceived outage | Baseline table produced by one command |
