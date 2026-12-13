@@ -562,6 +562,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
         use PathState::*;
         let since_rx = now.saturating_since(self.last_rx.unwrap_or(self.created));
         let silent = self.last_rx.is_none() || self.silence(now) > self.suspect_after(now);
+        // Leaving Suspect or Standby needs fresh evidence: a packet received
+        // after the path became suspect. Becoming idle meanwhile raises the
+        // silence threshold, which alone must never revive a dead path.
+        let heard_since_suspect = self.last_rx.is_some_and(|t| t > self.suspect_since);
         let next = if since_rx > self.cfg.close_after {
             Closed
         } else {
@@ -570,12 +574,12 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 Probing => Probing,
                 Active if silent || self.delay_shifted() => Suspect,
                 Active => Active,
-                Suspect if !silent && !self.delay_shifted() => Active,
+                Suspect if heard_since_suspect && !silent && !self.delay_shifted() => Active,
                 Suspect if now.saturating_since(self.suspect_since) > self.cfg.standby_after => {
                     Standby
                 }
                 Suspect => Suspect,
-                Standby if !silent => Active,
+                Standby if heard_since_suspect && !silent => Active,
                 Standby => Standby,
                 Closed => Closed,
             }
