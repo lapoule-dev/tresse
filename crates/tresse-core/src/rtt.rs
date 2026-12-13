@@ -29,8 +29,8 @@ impl RttEstimator {
             self.rttvar = sample / 2;
         } else {
             let diff = self.srtt.abs_diff(sample);
-            self.rttvar = (self.rttvar * 3 + diff) / 4;
-            self.srtt = (self.srtt * 7 + sample) / 8;
+            self.rttvar = self.rttvar.saturating_mul(3).saturating_add(diff) / 4;
+            self.srtt = self.srtt.saturating_mul(7).saturating_add(sample) / 8;
         }
         self.latest = Some(sample);
         self.min = Some(self.min.map_or(sample, |m| m.min(sample)));
