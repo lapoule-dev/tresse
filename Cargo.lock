@@ -1948,6 +1948,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tresse-client"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "tresse-adapt",
+ "tresse-core",
+ "tresse-crypto",
+ "tresse-io",
+ "tresse-proto",
+]
+
+[[package]]
 name = "tresse-core"
 version = "0.0.0"
 dependencies = [
