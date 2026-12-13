@@ -32,7 +32,7 @@ What the promise implies for this brief:
 - **Cryptography is off the data path.** `tresse` is a multipath transport for opaque payloads. Encryption is a separate, replaceable module that may reuse WireGuard's as is.
 - **What is optimised**: latency, throughput, and very fast rerouting as soon as loss or degradation appears.
 - **Design focus: highly unstable networks.** The core is general, but every mechanism is designed and judged first on links that fail often, change capacity within seconds and sometimes fail together (section 4a). A high-speed train is the reference worst case.
-- **Runs everywhere, in a fixed order**: one core; clients on iOS first, then Android, Linux, Windows, and finally OpenWrt. The PoP runs on Linux from the start.
+- **Runs everywhere, in a fixed order**: one core; clients on iOS and Android first (both in the MVP), then Linux, Windows, and finally OpenWrt. The PoP runs on Linux from the start.
 - **Routable over the public Internet**: everything on the wire is UDP over IPv4 or IPv6.
 - **Automatic sign-in on recognised public Wi-Fi**: the client itself clears the captive portals of known networks and enrols the connection, without user action (section 4b).
 - **A TCP alternative for the unstable segment**: between client and PoP, application TCP is replaced by a reliable transport built for links that fail (section 4c).
@@ -112,11 +112,13 @@ The MVP exists to answer **two questions** before the rest of this brief is unde
 > 1. **Continuity.** On a phone, do Wi-Fi and cellular used together — duplication and fast rerouting, on top of an embedded WireGuard and a PoP in Paris — hold a video call better than Speedify on the same phone, and better than the system's own behaviour?
 > 2. **Pooling.** When several phones lend their cellular links to one session, over Wi-Fi or USB-C, how much capacity and how much redundancy does the session really gain — in particular with phones on different carriers?
 
-It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Linux**. Build in three steps, each usable on its own: (A) one phone, Wi-Fi + cellular; (B) several phones pooled over the local network; (C) several phones pooled over USB on the harness.
+It corresponds to M0 plus M1. **The MVP is a mesh with total bonding, running on iOS and Android**: every link within reach — a phone's own Wi-Fi and cellular, and its peers' cellular links through the mesh — is a path of the same session, on both systems and between them. The PoP runs on **Linux**. iOS is built first, Android immediately after, on the same core. Build in three steps, each usable on its own: (A) one phone, Wi-Fi + cellular; (B) several phones pooled over the local network; (C) several phones pooled over USB on the harness.
 
 ### In
 
 - An iOS app with a packet tunnel extension: the Rust core behind a C interface, and a thin Swift shell.
+- An Android app with a VPN service: the same core behind the same interface, and a thin Kotlin shell; sockets bound per network.
+- **Mixed meshes.** iPhones and Android phones pool together over Wi-Fi Aware; interoperability between the two is part of the gate, not an afterthought.
 - One PoP on a Paris VPS: Linux, Rust, user space, UDP.
 - An embedded user-space WireGuard library as the crypto module, on top of `tresse` (no kernel WireGuard on a phone).
 - The minimal authenticated header: path identifier, per-path sequence number, timestamp, MAC. Path validation and the anti-amplification cap, from day one.
@@ -131,12 +133,12 @@ It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Lin
 - **A mesh with no centre.** Any device may forward a peer's packets to a third device's cellular link, so not every pair needs pairing: up to five local hops, route chosen by the source, delegable tokens. No device holds a special role; when one leaves, the others carry on, in several separate groups if need be (section 4d).
 - **Local links behind one interface.** The core sees "a local link to a peer" with measured properties; the shared access point, peer-to-peer Wi-Fi and USB are adapters. The token, relay and scheduling logic must not depend on which adapter carries the packets.
 - **Pooling over USB-C.** Phones tethered by cable to the harness computer each appear as a network interface; no app is needed on them. This is the cleanest way to measure pooling with many phones.
-- **Scheduling over N paths.** Interactive: duplication on the two best uncorrelated paths (different carriers first). Bulk: flows spread over all healthy paths by flow pinning, with per-path rate control. No per-packet striping in the MVP.
+- **Scheduling over N paths.** Interactive: duplication on the two best uncorrelated paths (different carriers first). Bulk: flows spread over all healthy paths by flow pinning, with per-path rate control. Per-packet striping of a single flow (`STRIPE`) is the last step of the MVP, enabled only on paths measured stable enough for it; until then one flow uses one path at a time.
 - A command-line client for macOS and Linux as **development harness**: bench, `netem`, trace replay, and the receiver for USB pooling. It is not a product at this stage; it later becomes the Linux client.
 
 ### Out
 
-FEC, reinjection, per-packet striping, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, the composite-path and delegation modes of section 4d, every other platform, the gateway for devices that do not run `tresse` (section 4d; it comes with the router), automatic portals (on iOS the system handles them during the MVP), model-assisted sign-in, prediction, learning.
+FEC, reinjection, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, the composite-path and delegation modes of section 4d, every platform other than iOS and Android, the gateway for devices that do not run `tresse` (section 4d; it comes with the router), automatic portals (on iOS the system handles them during the MVP), model-assisted sign-in, prediction, learning.
 
 ### Spikes before anything else (about a week)
 
@@ -150,11 +152,11 @@ FEC, reinjection, per-packet striping, the TCP replacement, eBPF, hardware offlo
 
 ### Size
 
-Ten to sixteen weeks, baseline collection included. This is an estimate; iOS and the lending-phone spike are the main sources of uncertainty. Pooling roughly doubles the MVP compared with step A alone.
+Five to eight months for one person, baseline collection included. This is an estimate, revised upwards since the MVP took in Android, the mesh, tokens and fair share. Main uncertainties: what iOS allows from the tunnel extension, and Wi-Fi Aware between iOS and Android.
 
 ### Decision gate
 
-On real use — three Paris–Bordeaux trips (train Wi-Fi + cellular), hotel and public Wi-Fi sessions, and walking out of Wi-Fi range — against Speedify on iOS, the system's native behaviour, and plain WireGuard:
+On real use — three Paris–Bordeaux trips (train Wi-Fi + cellular), hotel and public Wi-Fi sessions, and walking out of Wi-Fi range — against Speedify on iOS and Android, the system's native behaviour, and plain WireGuard:
 
 - perceived outage in a video call;
 - interactive one-way latency at p99;
@@ -185,11 +187,11 @@ If the MVP does not do better on continuity, stop or rethink the approach. If it
 | Order | Platform | Role | Virtual interface | Links that can be combined |
 |---|---|---|---|---|
 | From the start | Linux | PoP | — | — |
-| 1 | iOS | First client; MVP | Packet tunnel extension (layer 3) | Wi-Fi + one cellular line |
-| 2 | Android | Client | VPN service | Wi-Fi + cellular |
-| 3 | Linux | Client; grows out of the development harness | TUN/TAP | Any interface |
-| 4 | Windows | Client | Wintun | Any interface |
-| 5 | OpenWrt | Router: every device behind it benefits | TUN/TAP + bridge | SIM, tethered phone, public Wi-Fi, Ethernet |
+| 1 | iOS | MVP, built first | Packet tunnel extension (layer 3) | Wi-Fi + one cellular line |
+| 1 | Android | MVP, built right after iOS; mixed meshes with iOS | VPN service | Wi-Fi + cellular |
+| 2 | Linux | Client; grows out of the development harness | TUN/TAP | Any interface |
+| 3 | Windows | Client | Wintun | Any interface |
+| 4 | OpenWrt | Router: every device behind it benefits | TUN/TAP + bridge | SIM, tethered phone, public Wi-Fi, Ethernet |
 
 macOS is supported as a development harness from the start; a product client for it is not scheduled.
 
@@ -883,15 +885,15 @@ The data path must stay correct if the control plane stops.
 
 ## 12. Milestones and exit criteria
 
-Durations are estimates. Each milestone ends with a measurement report in `docs/reports/`. Do not start a milestone before the previous one meets its criteria. Client platforms come in a fixed order: **iOS, Android, Linux, Windows, OpenWrt**.
+Durations are estimates. Each milestone ends with a measurement report in `docs/reports/`. Do not start a milestone before the previous one meets its criteria. Client platforms come in a fixed order: **iOS and Android together in the MVP, then Linux, Windows, OpenWrt**.
 
 | Milestone | Content | Exit criterion |
 |---|---|---|
 | M0 — Baseline and harness (about 2 weeks) | Bench (`netem`, trace replay), the instability stressor suite of section 4a, command-line harness client on macOS and Linux, PoP skeleton; the iOS spikes of section 1a; measurements of every baseline, on the bench and on the phone | Spikes conclusive; one replayable Paris–Bordeaux trace; complete baseline table, including behaviour under each stressor |
-| M1 — MVP: iOS client, Linux PoP, phone pooling (8–14 weeks) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; relay mode and symmetric pooling of several phones over peer-to-peer Wi-Fi (shared access point as fallback) and, on the harness, over USB; lending tokens with delegation, reconnection and fair share decided by the scheduler within local settings; transit through the mesh over up to five local hops, with no central role; the local-link abstraction; flow pinning over N paths; header fields for the composite path reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
+| M1 — MVP: mesh with total bonding on iOS and Android, Linux PoP (5–8 months) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, Android VPN service, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; relay mode and symmetric pooling of several phones over peer-to-peer Wi-Fi (shared access point as fallback) and, on the harness, over USB; lending tokens with delegation, reconnection and fair share decided by the scheduler within local settings; transit through the mesh over up to five local hops, with no central role; the local-link abstraction; flow pinning over N paths; header fields for the composite path reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
 | M2 — Rerouting and throughput (2–3 months) | Reinjection, cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
 | M2b — TCP replacement (2–3 months) | `tresse` streams (on an existing QUIC stack or a minimal protocol, per Q27), split TCP proxy on client and anchor, freeze and instant restart, session preservation | Proxied TCP goodput above end-to-end CUBIC and BBR and above Speedify on unstable traces; no stall after an outage; bounded memory under back-pressure; semantics documented |
-| M3 — Android client (1–2 months) | VPN service, sockets bound per network, radio measurements, portal handling by the client (section 4b) | Same conformance tests as iOS; Wi-Fi + cellular aggregated; portals of known networks cleared by the client |
+| M3 — Phone clients completed (1–2 months) | What the MVP left out on iOS and Android: radio measurements, portal handling by the client (section 4b), shared portal store | Portals of known networks cleared by the client on both systems; same conformance tests on both |
 | M4 — Linux client (about 1 month) | The harness hardened into a product client: TUN/TAP, service integration, kernel WireGuard as an optional crypto module | Conformance; daily use on a laptop with Wi-Fi and a tethered phone |
 | M4b — Kernel fast path and accelerated I/O (1–2 months) | XDP ingress relay; `RT` and `BULK` in eBPF on Linux with kernel WireGuard; AF_XDP backend; capability detection; DPDK on the PoP if the hardware allows | Conformance identical to the portable core; no ordinary packet in user space in kernel mode; measured gain in latency and CPU; clean fallback when an offload is missing |
 | M5 — Windows client (1–2 months) | Wintun adapter, interface binding, service and installer | Conformance; Wi-Fi + tethered phone aggregated |
