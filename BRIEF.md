@@ -126,9 +126,9 @@ It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Lin
 - State feedback every 20 ms and a per-path log (loss, delay, outages), stamped with the phone's position when the user allows it.
 - **Pooling over the local network.** Other phones running the app lend their cellular link by acting as keyless relays for the session (relay mode of section 4d). Every phone runs `tresse`. **First local link: peer-to-peer Wi-Fi (Wi-Fi Aware)**, with no access point; **fallback: one access point the user controls** (a travel router, or one phone's personal hotspot) if spike 6 fails. Lending works identically on both.
 - **Lending by token.** A lender grants a signed token bounded in rate, total volume and duration (section 4d). Devices of one account grant each other an unlimited token automatically; anyone else gets a bounded one. The mechanism is the same for acquaintances and for strangers; unknown devices only start with stricter defaults. A token outlives the connection: within its validity, two devices that meet again reconnect without any user action.
-- **Fair share, enforced.** Nobody carries more for the others than the others carry for them, beyond a small bounded credit, including through a central device (section 4d).
+- **Fair share, enforced.** Nobody carries more for the others than the others carry for them, beyond a small bounded credit, including when packets transit through other devices (section 4d).
 - **Symmetric roles.** No device is "the borrower": every phone keeps its own session with the PoP and may both use its peers' links and relay for them (section 4d).
-- **A central device may forward.** To avoid pairing every pair, one device can forward a peer's packets to a third device's cellular link: two local hops at most, route chosen by the source, delegable tokens (section 4d).
+- **A mesh with no centre.** Any device may forward a peer's packets to a third device's cellular link, so not every pair needs pairing: two local hops at most, route chosen by the source, delegable tokens. No device holds a special role; when one leaves, the others carry on, in several separate groups if need be (section 4d).
 - **Local links behind one interface.** The core sees "a local link to a peer" with measured properties; the shared access point, peer-to-peer Wi-Fi and USB are adapters. The token, relay and scheduling logic must not depend on which adapter carries the packets.
 - **Pooling over USB-C.** Phones tethered by cable to the harness computer each appear as a network interface; no app is needed on them. This is the cleanest way to measure pooling with many phones.
 - **Scheduling over N paths.** Interactive: duplication on the two best uncorrelated paths (different carriers first). Bulk: flows spread over all healthy paths by flow pinning, with per-path rate control. No per-packet striping in the MVP.
@@ -145,7 +145,7 @@ FEC, reinjection, per-packet striping, the TCP replacement, eBPF, hardware offlo
 3. **Memory.** Footprint of the core inside the extension against the system's ceiling.
 4. **Entitlement.** File the hotspot-helper entitlement request now: it is slow, and section 4b needs it later.
 5. **Lending phone.** A phone relaying another device's packets from the local network to its cellular link, for an hour, screen locked: is it allowed, and does it survive the system's background limits?
-6. **Peer-to-peer Wi-Fi (gating for the first local link).** Can the tunnel extension, or the app on its behalf, hold peer-to-peer Wi-Fi links to several paired phones while cellular carries traffic, in the background? How many peers at once, and with what jitter? Does forwarding between two peer-to-peer links work on the central device? If the answer is no, the MVP falls back to the shared access point.
+6. **Peer-to-peer Wi-Fi (gating for the first local link).** Can the tunnel extension, or the app on its behalf, hold peer-to-peer Wi-Fi links to several paired phones while cellular carries traffic, in the background? How many peers at once, and with what jitter? Does forwarding between two peer-to-peer links work on a device in transit? If the answer is no, the MVP falls back to the shared access point.
 7. **USB pooling.** Several phones tethered by USB to the harness computer through a hub, on macOS and on Linux: are they all enumerated as usable interfaces at once, and how many?
 
 ### Size
@@ -546,7 +546,7 @@ Relay mode generalises to any number of devices. It is part of the MVP (section 
 
 - **No content keys.** A relaying device forwards opaque, authenticated `tresse` packets; it holds no session or encryption key and cannot read what it carries. It holds only a **hop key** (see lending tokens) to check who is sending.
 - **Symmetric pool.** Every device keeps its own session with the PoP and its own cellular link as first path. Each may use its peers' links and relay for them at the same time; nobody is designated borrower or lender.
-- **Two local hops at most.** A packet goes source → exit relay, or source → central device → exit relay, then out through the exit relay's cellular link. See "Central forwarding" below.
+- **Two local hops at most.** A packet goes source → exit relay, or source → transit device → exit relay, then out through the exit relay's cellular link. See "Transit and mesh" below.
 - **Fair share, enforced.** A relay queues per source, its own traffic first, and no member gives more than it receives beyond a bounded credit (see "Fair share"). A ledger of bytes carried for each peer is kept on both sides and shown to the users.
 - **Pairing**: devices of one account pair automatically; others pair by explicit, mutual consent (a code to scan, or over the local link). Either side can stop at any time.
 - **Limits set by each device** through lending tokens, plus a battery floor. Peers' schedulers treat them as path properties.
@@ -564,7 +564,7 @@ Lending is granted by a **token**: a small object signed by the lender and hande
 | Duration | Expiry: "this trip" (one hour without contact), a day, a week, or a date. The token survives disconnections until then |
 | Credit limit | How far the holder's balance may go negative (see fair share) |
 | Allowed classes | For example interactive only, or everything |
-| Delegable, and remaining depth | Whether the holder may issue sub-tokens (see central forwarding) |
+| Delegable, and remaining depth | Whether the holder may issue sub-tokens (see transit and mesh) |
 | Identifier and signature | Revocation and ledger |
 
 - **The lender is authoritative.** Its relay counts bytes and cuts at expiry; the borrower cannot cheat. The PoP does not need to know the token.
@@ -590,25 +590,27 @@ A token is durable: both sides store it with its counters. A loan granted for a 
 
 Sharing must be a share: no member of a pool gives more than the others, whatever the topology.
 
-- **What is counted.** The scarce resource is cellular data. The unit is bytes that left through a device's cellular link for someone else. Bytes merely forwarded by a central device are counted separately (they cost battery and airtime, not data).
+- **What is counted.** The scarce resource is cellular data. The unit is bytes that left through a device's cellular link for someone else. Bytes merely forwarded in transit are counted separately (they cost battery and airtime, not data).
 - **Balance per pair.** For each peer, a device keeps `carried for the peer − carried by the peer for me`. The borrower signs a receipt every few megabytes; receipts make the balance provable on both sides.
 - **Bounded credit.** A relay keeps serving a peer only while that peer's debt stays under the token's credit limit. Beyond it, the relay stops carrying for that peer until the balance recovers. This is the enforcement: tit for tat with a small tolerance.
 - **Settled over the token's life, not per second.** A device whose carrier is down cannot give back at that moment. The credit limit is what lets the pool help it now and be repaid later; the token's duration is the settlement period.
-- **Through a central device.** Balances stay pairwise along the chain: the source owes the centre, the centre owes the exit relay, by the same amount. The centre nets to zero in data and cannot be made to pay for others. Its forwarding work is tracked on its own counter and the role rotates when it becomes uneven.
+- **Through a transit device.** Balances stay pairwise along the chain: the source owes the transit device, which owes the exit relay, by the same amount. A transit device nets to zero in data and cannot be made to pay for others. Its forwarding work has its own counter and enters the scheduler's choice, so that transit spreads over the devices able to do it.
 - **Scheduling serves fairness.** Among usable peers, the scheduler prefers the one it has lent most to, and a relay serves creditors first.
 - **Unknown devices.** Identity is a key, so a new identity costs nothing: an unknown device starts with a small credit limit, raised as receipts accumulate. Keys are per relationship, so two lenders cannot correlate one borrower.
 - **Shown to the user**: balance per peer, and a plain statement when a peer is refused because it has taken more than it gave.
 
-### Central forwarding
+### Transit and mesh
 
-Pairing every pair grows quadratically: six phones need fifteen pairings for a full mesh, five through a central device. A central device may therefore forward a peer's packets to a third device it is linked to.
+Pairing every pair grows quadratically: six phones need fifteen pairings for a full mesh. So **any** device may forward a peer's packets to a third device it is linked to. There is **no central relay**: transit is a capability every node has, not a role one node holds.
 
 - **Two local hops at most**, enforced by a hop counter in the header. Each hop on the same channel roughly halves the usable rate.
-- **Source routing.** The central device advertises its neighbours and their properties (carrier, rate, remaining volume). The sender writes the exit relay into the packet. No routing protocol, hence no loops.
-- **The central device stays blind**: hop key only, like any relay.
-- **Delegated tokens.** The exit relay grants the central device a delegable token; the central device issues the source a sub-token that can only narrow its own limits, and answers for its use; fair-share balances follow the same chain. The exit relay's ledger shows the real source and can cut either party.
-- **Cost.** The central device carries everything (battery, airtime) and is a single point for the pool, not for sessions: each device keeps its own session and its own cellular path, so the centre can change at any time. One extra hop adds a few milliseconds and some jitter.
-- **Choice of the centre**: a mains-powered device or, later, the router; otherwise the device with the most neighbours and battery.
+- **Neighbour advertisement.** Each device tells its direct peers which exit relays it can reach and their properties (carrier, rate, remaining volume, its own transit load). Nothing propagates further than one hop: there is no global topology and no routing protocol.
+- **Source routing.** The sender picks the transit device and the exit relay and writes them into the packet; hence no loops. When several transit devices reach the same exit relay, they are alternative paths like any others.
+- **No election, no shared state.** Tokens, hop keys, balances and receipts are all pairwise. Nothing in the pool depends on a device that could leave.
+- **Departure and partition.** When a device leaves, the paths through it close by the ordinary path state machine, within the rerouting target, and traffic moves to the remaining ones. If the mesh splits, each part goes on as its own pool with whatever carriers it holds; parts merge again when a link reappears. No session breaks: every device keeps its own session and its own cellular path.
+- **Transit stays blind**: hop key only, like any relay.
+- **Delegated tokens.** An exit relay grants a neighbour a delegable token; that neighbour issues the source a sub-token that can only narrow its own limits, and answers for its use; fair-share balances follow the same chain.
+- **Transit load is shared.** Forwarding costs battery and airtime. Each device caps what it forwards and advertises its load; sources prefer the least loaded transit device, mains-powered devices and, later, the router.
 - **Only needed without an access point.** Through a shared access point every device reaches every other and only tokens matter.
 
 ### Local links
@@ -638,7 +640,7 @@ A laptop, a television or a guest's device needs a real IP gateway that takes th
 Relay mode ships with the MVP. The composite path comes with the router (M6), but all of these must exist in the wire format from M1, because they are painful to add afterwards:
 
 1. a discovery and authentication message between nodes, independent of the local link that carries it, and the lending token with its hop key, its rotating reconnection identifier and signed usage receipts;
-1. an exit-relay field and a hop counter for central forwarding;
+1. transit and exit-relay fields and a hop counter for transit through the mesh;
 2. the notion of a composite path with advertised properties;
 3. a scheduling rule: do not double what a path already protects;
 4. a per-device session identity at the PoP.
@@ -885,7 +887,7 @@ Durations are estimates. Each milestone ends with a measurement report in `docs/
 | Milestone | Content | Exit criterion |
 |---|---|---|
 | M0 — Baseline and harness (about 2 weeks) | Bench (`netem`, trace replay), the instability stressor suite of section 4a, command-line harness client on macOS and Linux, PoP skeleton; the iOS spikes of section 1a; measurements of every baseline, on the bench and on the phone | Spikes conclusive; one replayable Paris–Bordeaux trace; complete baseline table, including behaviour under each stressor |
-| M1 — MVP: iOS client, Linux PoP, phone pooling (8–14 weeks) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; relay mode and symmetric pooling of several phones over peer-to-peer Wi-Fi (shared access point as fallback) and, on the harness, over USB; lending tokens with delegation, reconnection and enforced fair share; central forwarding over two local hops; the local-link abstraction; flow pinning over N paths; header fields for the composite path reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
+| M1 — MVP: iOS client, Linux PoP, phone pooling (8–14 weeks) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; relay mode and symmetric pooling of several phones over peer-to-peer Wi-Fi (shared access point as fallback) and, on the harness, over USB; lending tokens with delegation, reconnection and enforced fair share; transit through the mesh over two local hops, with no central role; the local-link abstraction; flow pinning over N paths; header fields for the composite path reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
 | M2 — Rerouting and throughput (2–3 months) | Reinjection, cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
 | M2b — TCP replacement (2–3 months) | `tresse` streams (on an existing QUIC stack or a minimal protocol, per Q27), split TCP proxy on client and anchor, freeze and instant restart, session preservation | Proxied TCP goodput above end-to-end CUBIC and BBR and above Speedify on unstable traces; no stall after an outage; bounded memory under back-pressure; semantics documented |
 | M3 — Android client (1–2 months) | VPN service, sockets bound per network, radio measurements, portal handling by the client (section 4b) | Same conformance tests as iOS; Wi-Fi + cellular aggregated; portals of known networks cleared by the client |
@@ -947,7 +949,7 @@ Each question has a hypothesis, an experiment, a success measure and an abandonm
 | Q29 | Can a phone app really use Wi-Fi and cellular together, reliably, from inside its tunnel? | Yes on both systems, with explicit interface binding and without forcing all traffic into the tunnel; the system's own assistance can be coexisted with | The M0 spikes on iOS, then the same on Android; long sessions, screen locked, low-power mode, network changes; interaction with the system's own use of cellular alongside Wi-Fi | Both paths usable simultaneously for hours, in the background, with no route leak | The system refuses or silently breaks one of the two paths: reduce the phone client to fast failover, or change the first platform |
 | Q30 | Do cooperating nodes remove double redundancy without hurting continuity? | With a composite path that advertises "already redundant", data overhead behind a router drops to the router's own, and leaving the router's range causes no session break | A phone behind a `tresse` router, with and without cooperation; overhead, latency, and behaviour when walking away | Overhead close to a single layer of redundancy; no break on leaving | The advertised properties are too stale to schedule on |
 | Q31 | How does pooled capacity scale with the number of phones? | Capacity grows with the number of distinct carriers, not with the number of phones; on one carrier the gain saturates after two or three phones; the local wireless link caps the pool before USB does | 1 to 10 phones, all on one carrier, then spread over every carrier; stationary and on the train; Wi-Fi network, personal hotspot and USB as local link; simultaneous per-path measurements as reference | A scaling curve per configuration, and a rule for how many phones are worth pooling | — (the result is the deliverable, favourable or not) |
-| Q32 | Can phones pool without any access point? | Peer-to-peer Wi-Fi gives each pair a direct link good enough for relaying, alongside cellular and in the background; a sparse mesh across carriers is enough | 2 to 10 phones, peer-to-peer Wi-Fi against a shared access point: peers reachable at once, rate, jitter, battery, behaviour with the screen locked and from the tunnel extension; iOS–Android pairs | Relaying over peer-to-peer links within a stated margin of the access-point case, for an hour, unattended; cost of the second hop through a central device measured | The system limits peers or background use too much: keep the shared access point as the only supported topology |
+| Q32 | Can phones pool without any access point? | Peer-to-peer Wi-Fi gives each pair a direct link good enough for relaying, alongside cellular and in the background; a sparse mesh across carriers is enough | 2 to 10 phones, peer-to-peer Wi-Fi against a shared access point: peers reachable at once, rate, jitter, battery, behaviour with the screen locked and from the tunnel extension; iOS–Android pairs | Relaying over peer-to-peer links within a stated margin of the access-point case, for an hour, unattended; cost of the second hop measured; the pool survives the departure of any device, split included | The system limits peers or background use too much: keep the shared access point as the only supported topology |
 
 Work to read and, where possible, reproduce before innovating: XLINK (reinjection driven by perceived quality), POLYCORN (cross-layer multipath on rail), the MPTCP study on high-speed trains, Peekaboo (learned scheduling), the QUIC-FEC work, the removal of FEC from gQUIC.
 
