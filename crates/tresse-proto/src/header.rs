@@ -117,6 +117,9 @@ impl Flags {
     pub const DUPLICATE: u8 = 0x02;
     /// Padding probe (path MTU discovery); the payload carries no data.
     pub const PROBE: u8 = 0x04;
+    /// Key phase of the header MAC key (ADR 0002): flips at each rekey, so
+    /// the receiver knows which key to try without losing packets.
+    pub const KEY_PHASE: u8 = 0x08;
 
     /// Whether every bit of `mask` is set.
     pub fn contains(self, mask: u8) -> bool {

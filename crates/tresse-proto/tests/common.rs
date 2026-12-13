@@ -3,7 +3,8 @@
 
 use proptest::prelude::*;
 use tresse_proto::frame::{
-    NodeHello, PathProperties, PathStatus, Receipt, RouteAdvert, RouteSetup,
+    AckRange, AckRanges, MAX_ACK_RANGES, NodeHello, PathProperties, PathStatus, Receipt,
+    RouteAdvert, RouteSetup,
 };
 use tresse_proto::{
     Chain, Class, CompactHeader, Flags, Frag, Frame, Header, HopEnvelope, HopFlags, MAX_HOPS,
@@ -97,6 +98,21 @@ pub fn chain() -> impl Strategy<Value = Chain> {
         .prop_map(|ids| Chain::new(&ids).unwrap())
 }
 
+pub fn ack_ranges() -> impl Strategy<Value = AckRanges> {
+    (
+        any::<u32>(),
+        any::<u32>(),
+        prop::collection::vec((any::<u32>(), any::<u32>()), 0..=MAX_ACK_RANGES),
+    )
+        .prop_map(|(largest, first, more)| {
+            let mut acks = AckRanges::new(largest, first);
+            for (gap, len) in more {
+                acks.push(AckRange { gap, len }).unwrap();
+            }
+            acks
+        })
+}
+
 /// Frames with fixed-size bodies, plus owned bytes for the borrowed ones.
 #[derive(Debug, Clone)]
 pub enum OwnedFrame {
@@ -128,15 +144,14 @@ pub fn frame() -> impl Strategy<Value = OwnedFrame> {
     prop_oneof![
         any::<[u8; 8]>().prop_map(|d| OwnedFrame::Fixed(Frame::PathChallenge(d))),
         any::<[u8; 8]>().prop_map(|d| OwnedFrame::Fixed(Frame::PathResponse(d))),
-        (any::<u8>(), any::<[u32; 6]>(), any::<u64>(), any::<i32>()).prop_map(|(p, w, m, d)| {
+        (any::<u8>(), ack_ranges(), any::<[u32; 4]>(), any::<i32>()).prop_map(|(p, acks, w, d)| {
             OwnedFrame::Fixed(Frame::PathStatus(PathStatus {
                 path_id: p,
-                highest_seq: w[0],
-                loss_mask: m,
-                received: w[1],
-                echo_ts_us: w[2],
-                echo_delay_us: w[3],
-                delivery_rate_kbps: w[4],
+                acks,
+                received: w[0],
+                echo_ts_us: w[1],
+                echo_delay_us: w[2],
+                delivery_rate_kbps: w[3],
                 relative_delay_us: d,
             }))
         }),

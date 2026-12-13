@@ -90,3 +90,19 @@ fn encode_refuses_short_buffers() {
     let mut small = [0u8; HEADER_LEN - 1];
     assert!(h.encode(&mut small).is_err());
 }
+
+#[test]
+fn ack_ranges_follow_quic_encoding() {
+    use tresse_proto::frame::{AckRange, AckRanges};
+    // Received: 95..=100, 90..=92, 80..=80.
+    let mut acks = AckRanges::new(100, 5);
+    acks.push(AckRange { gap: 1, len: 2 }).unwrap(); // hi = 95 - 1 - 2 = 92, lo = 90
+    acks.push(AckRange { gap: 8, len: 0 }).unwrap(); // hi = 90 - 8 - 2 = 80
+    let ranges: Vec<_> = acks.iter().collect();
+    assert_eq!(ranges, vec![(95, 100), (90, 92), (80, 80)]);
+    assert!(acks.contains(91) && acks.contains(80) && !acks.contains(93) && !acks.contains(79));
+    assert_eq!(acks.smallest(), 80);
+    // Across the wrap.
+    let acks = AckRanges::new(2, 4);
+    assert!(acks.contains(u32::MAX - 1) && acks.contains(2) && !acks.contains(3));
+}

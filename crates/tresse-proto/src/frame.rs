@@ -115,17 +115,95 @@ impl Chain {
     }
 }
 
-/// Per-path state feedback, sent every 10–20 ms or on every observed gap.
+/// Maximum number of acknowledgement ranges in one `PATH_STATUS`, besides the first.
+pub const MAX_ACK_RANGES: usize = 16;
+
+/// One acknowledgement range below the previous one, encoded as in QUIC:
+/// the range's largest number is `previous_smallest - gap - 2`, and it
+/// covers `len + 1` numbers going down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AckRange {
+    pub gap: u32,
+    pub len: u32,
+}
+
+/// Received packet numbers of one path, as descending ranges: the first
+/// range ends at `largest` and covers `first_range + 1` numbers; each further
+/// range lies below the previous one. All arithmetic wraps (serial numbers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AckRanges {
+    pub largest: u32,
+    pub first_range: u32,
+    count: u8,
+    more: [AckRange; MAX_ACK_RANGES],
+}
+
+impl AckRanges {
+    /// Ranges with only the first one.
+    pub fn new(largest: u32, first_range: u32) -> Self {
+        Self {
+            largest,
+            first_range,
+            ..Self::default()
+        }
+    }
+
+    /// Append a range below the last one. Fails past [`MAX_ACK_RANGES`].
+    pub fn push(&mut self, range: AckRange) -> Result<()> {
+        let slot = self
+            .more
+            .get_mut(usize::from(self.count))
+            .ok_or(Error::InvalidField("ack.ranges"))?;
+        *slot = range;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Ranges after the first.
+    pub fn more(&self) -> &[AckRange] {
+        &self.more[..usize::from(self.count)]
+    }
+
+    /// Inclusive `(smallest, largest)` pairs, from the highest range down.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let first = (self.largest.wrapping_sub(self.first_range), self.largest);
+        let mut low = first.0;
+        core::iter::once(first).chain(self.more().iter().map(move |r| {
+            let hi = low.wrapping_sub(r.gap).wrapping_sub(2);
+            let lo = hi.wrapping_sub(r.len);
+            low = lo;
+            (lo, hi)
+        }))
+    }
+
+    /// Smallest number covered by the reported span.
+    pub fn smallest(&self) -> u32 {
+        self.iter().last().map_or(self.largest, |(lo, _)| lo)
+    }
+
+    /// Whether `n` is acknowledged by these ranges.
+    pub fn contains(&self, n: u32) -> bool {
+        use crate::seq::diff;
+        self.iter()
+            .any(|(lo, hi)| diff(n, lo) >= 0 && diff(hi, n) >= 0)
+    }
+
+    fn encoded_len(&self) -> usize {
+        4 + 4 + 1 + 8 * usize::from(self.count)
+    }
+}
+
+/// Per-path state feedback. Sent every 10–20 ms while traffic flows on the
+/// path, slower when idle, and at once on every observed gap. It may travel
+/// on any path of the session: `path_id` names the path it describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PathStatus {
     pub path_id: u8,
-    /// Highest `path_seq` received on this path.
-    pub highest_seq: u32,
-    /// Bit `i` set: `highest_seq - 1 - i` was received.
-    pub loss_mask: u64,
+    /// Received `path_seq` numbers.
+    pub acks: AckRanges,
     /// Packets received on this path since it opened (wrapping).
     pub received: u32,
-    /// `ts_tx_us` of the packet that carried `highest_seq`, echoed for RTT.
+    /// `ts_tx_us` of the packet that carried `acks.largest`, echoed for RTT.
     pub echo_ts_us: u32,
     /// Time between receiving that packet and sending this frame.
     pub echo_delay_us: u32,
@@ -136,7 +214,9 @@ pub struct PathStatus {
 }
 
 impl PathStatus {
-    const LEN: usize = 1 + 4 + 8 + 4 + 4 + 4 + 4 + 4;
+    fn encoded_len(&self) -> usize {
+        1 + self.acks.encoded_len() + 4 + 4 + 4 + 4 + 4
+    }
 }
 
 /// Announcement of a node on a local link. Never trusted before mutual
@@ -285,7 +365,7 @@ impl Frame<'_> {
     fn body_len(&self) -> usize {
         match self {
             Frame::PathChallenge(_) | Frame::PathResponse(_) => 8,
-            Frame::PathStatus(_) => PathStatus::LEN,
+            Frame::PathStatus(s) => s.encoded_len(),
             Frame::Keepalive => 0,
             Frame::Close { .. } => 1,
             Frame::NodeHello(_) => NodeHello::LEN,
@@ -316,8 +396,13 @@ impl Frame<'_> {
             Frame::PathChallenge(d) | Frame::PathResponse(d) => w.put(d)?,
             Frame::PathStatus(s) => {
                 w.u8(s.path_id)?;
-                w.u32(s.highest_seq)?;
-                w.u64(s.loss_mask)?;
+                w.u32(s.acks.largest)?;
+                w.u32(s.acks.first_range)?;
+                w.u8(s.acks.count)?;
+                for r in s.acks.more() {
+                    w.u32(r.gap)?;
+                    w.u32(r.len)?;
+                }
                 w.u32(s.received)?;
                 w.u32(s.echo_ts_us)?;
                 w.u32(s.echo_delay_us)?;
@@ -387,8 +472,20 @@ fn decode_body<'a>(frame_type: u8, body: &'a [u8]) -> Result<Frame<'a>> {
         PATH_RESPONSE => Frame::PathResponse(r.array()?),
         PATH_STATUS => Frame::PathStatus(PathStatus {
             path_id: r.u8()?,
-            highest_seq: r.u32()?,
-            loss_mask: r.u64()?,
+            acks: {
+                let mut acks = AckRanges::new(r.u32()?, r.u32()?);
+                let count = r.u8()?;
+                if usize::from(count) > MAX_ACK_RANGES {
+                    return Err(Error::InvalidField("ack.ranges"));
+                }
+                for _ in 0..count {
+                    acks.push(AckRange {
+                        gap: r.u32()?,
+                        len: r.u32()?,
+                    })?;
+                }
+                acks
+            },
             received: r.u32()?,
             echo_ts_us: r.u32()?,
             echo_delay_us: r.u32()?,
