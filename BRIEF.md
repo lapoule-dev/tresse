@@ -9,8 +9,10 @@ A portable, low-latency multipath / bonding layer.
 
 - **Cryptography is off the data path.** `tresse` is a multipath transport for opaque payloads. Encryption is a separate, replaceable module that may reuse WireGuard's as is.
 - **What is optimised**: latency, throughput, and very fast rerouting as soon as loss or degradation appears.
+- **Design focus: highly unstable networks.** The core is general, but every mechanism is designed and judged first on links that fail often, change capacity within seconds and sometimes fail together (section 4a). A high-speed train is the reference worst case.
 - **Runs everywhere**: one core, usable on OpenWrt, Linux, macOS, iOS, later Android and Windows.
 - **Routable over the public Internet**: everything on the wire is UDP over IPv4 or IPv6.
+- **Automatic sign-in on recognised public Wi-Fi**: captive portals of known networks are cleared without user action (section 4b).
 - **Multi-PoP** is part of the design from the start.
 - **Generic layer 2**: the layer offers a link service independent of the carried protocol. Ethernet is one profile among others; a native link layer may be designed if it proves worthwhile.
 - **Programmable kernel data path**: on Linux the fast path must be able to run entirely in the kernel with eBPF.
@@ -51,6 +53,10 @@ Build a multipath / bonding layer **of higher quality than what exists**, measur
 | Bulk throughput, stationary | ≥ 90 % of the sum of paths |
 | Bulk throughput, fast mobility | > best single path, with no p99 regression |
 | Latency added by the layer itself (excluding network detour) | < 1 ms at p99 on the router |
+| Usable interactive link, share of time on unstable traces | Higher than every baseline |
+| Outage added by the layer on top of the physical outage (all paths down) | As close to zero as measurable |
+| Recovery after a common outage | Sessions alive; pre-outage rate regained in < 1 s |
+| Never-worse guarantee | At no time worse than the best single path by more than measurement noise |
 
 The fast-mobility target contradicts published train measurements (aggregation there does worse than the best single path). It is an open problem and is treated as such in section 14.
 
@@ -185,6 +191,89 @@ Note: WireGuard's anti-replay window (8,128 packets in the Linux kernel) bounds 
 - Captive portals: only on networks the user is entitled to use, accepting their terms as a person would. No quota circumvention, no MAC address spoofing.
 - Position data is personal: stored locally, encrypted at rest, never sent to a third party.
 
+## 4a. Specialisation for highly unstable networks
+
+The architecture stays general. The specialisation lies in what the layer assumes about its links: **instability is the normal regime, not the exception.** Outage, not isolated loss, is the event every mechanism must handle explicitly.
+
+### Instability regimes and the intended response
+
+| Regime | Signature | Typical cause | Response |
+|---|---|---|---|
+| Random loss | Isolated losses at low signal-to-noise ratio | Weak signal behind coated glass, cell edge | Light cross-path FEC |
+| Bursty loss | Clusters of consecutive losses | Fading, interference | Reinjection, cross-path FEC |
+| Short outage (100 ms – 2 s) | One path silent, others fine | Failed handover, radio link failure | Duplication on an uncorrelated path, immediate reinjection |
+| Common outage (seconds to minutes) | All paths silent together | Tunnel, dead zone, power cut | Session preservation (below); no thrashing |
+| Capacity swing | Throughput varies tenfold within seconds | Crossing a cell from edge to centre and out again | Feed-forward pacing, remembered rate, no slow start |
+| Delay spike | RTT inflates without loss | Queue build-up at the base station | Cap on bytes in flight, delay-based control |
+| Address churn | Source address or port changes | CGNAT rebinding, expired mapping, network change | Fast path revalidation, keepalives |
+| Link flapping | A path appears and disappears repeatedly | Wi-Fi reassociation, portal re-authentication, tethering drops | Flap damping: fast demotion, slow promotion |
+| Asymmetry | Uplink far weaker than downlink | Device transmit power, attenuation | Uplink always protected; lean control traffic upstream |
+
+### Mechanisms specific to this focus
+
+1. **Outage-first design.** Each component defines its behaviour during a total blackout: what is held, what is dropped, what is sent first on recovery.
+2. **Session preservation.** During a common outage the anchor PoP keeps outer connections alive and holds a bounded amount of downlink traffic; the client holds uplink traffic within each packet's deadline. On recovery, a controlled burst. This is opt-in per traffic type and must not silently change end-to-end semantics: document precisely what is preserved for TCP, and what cannot be for end-to-end encrypted transports.
+3. **Reactive first, predictive when possible.** The layer must work with no prior knowledge. Where context exists (position, time, history, radio measurements), it switches to prediction: scheduling around expected handovers, preventive duplication before a known dead zone, flushing queues before a predicted outage.
+4. **Instant restart.** Per-path parameters (rate, delay, loss profile) are remembered and keyed by context (cell, location, time of day). After a handover or an outage, the path resumes near its remembered rate, checked by a short validation, instead of probing from scratch.
+5. **Correlation awareness.** Learn which paths fail together. Choose duplicates on the least correlated paths. Recognise a common outage quickly and enter preservation mode rather than oscillating between dead paths.
+6. **Flap damping and hysteresis.** Demote a path fast, promote it slowly, with a penalty that grows with repeated flaps. Bound the rate of control-plane decisions.
+7. **Degradation ladder.** An explicit session-level regime: full bonding → duplication only → best single path → preservation. Each step down is immediate; each step up is earned.
+8. **Never-worse guard rail.** Continuously compare against the best single path; when aggregation or a learned decision hurts, fall back automatically and log why.
+9. **Fast cold start.** After a reboot or a power cut the client is usable again within seconds: one round trip to re-establish, no long warm-up, no dependence on state that a power loss can corrupt.
+
+### Reference environments
+
+| Environment | What makes it hard |
+|---|---|
+| High-speed train | Handover every ~14 s, failed handovers, tunnels, heavy attenuation; fully predictable trajectory |
+| Stationary, edge of coverage | Persistent low signal, slow fading, one weak carrier |
+| West Africa | Power cuts, congested backhaul, ~100 ms to a European PoP, cable incidents |
+| Crowded public Wi-Fi | Contention, captive portals, quotas, filtering |
+
+The bench must reproduce these with synthetic stressors as well as real traces: Gilbert–Elliott loss, injected outages of chosen length, capacity sawtooth, simultaneous blackout of all paths, flapping, address change.
+
+## 4b. Automatic sign-in on recognised public Wi-Fi
+
+**Requirement**: when the client joins a public Wi-Fi network it recognises (train, station, hotel, airport…), it clears the captive portal by itself, so that the path becomes usable with no user action, and keeps it usable for the duration of the session.
+
+### Detection
+
+- Connectivity probe on the Wi-Fi interface (expected empty reply versus redirect).
+- Standard signals when the network offers them: captive-portal identification in DHCP and router advertisements (RFC 8910) and the Captive Portal API (RFC 8908).
+- Until the portal is cleared the path stays in `portal_required` and carries no tunnel traffic.
+
+### Recognition
+
+- A network is recognised by a **fingerprint**, never by its name alone: SSID, portal host name, TLS certificate, and structure of the portal page. A network name is trivial to imitate.
+- If the fingerprint does not match, the network is treated as unknown, whatever its name.
+
+### Connectors
+
+- One **declarative connector** per portal, in a versioned registry inside the repository: match rules, ordered steps (fetch, extract a token or form field, submit), success check, re-authentication interval, and optional endpoints for remaining quota and position.
+- A sandboxed scripting escape hatch for portals that a declarative description cannot express.
+- No script execution from the portal page by default. A portal that requires a full browser is marked manual, or delegated to a companion device.
+- The first connectors target the train and station networks of the reference use case.
+
+### Unknown portals: learning mode
+
+- The client notifies the user, who completes the portal once from a phone or laptop, through the router.
+- The exchange can be recorded to draft a connector. A drafted connector is inactive until the user has reviewed and enabled it.
+
+### Session upkeep
+
+- Re-authenticate before expiry; follow time limits and quotas; raise `quota_low` so the control plane can hold the link in reserve.
+- Portal traffic is bound to the Wi-Fi interface and uses that network's resolver; it never goes through the tunnel, and tunnel traffic never goes out before the portal is cleared.
+
+### Rules
+
+- **Opt-in per network.** Accepting a network's terms on the user's behalf requires that the user has enabled that connector once, knowingly. Nothing is accepted on a network the user has not approved.
+- Only networks the user is entitled to use. No quota or time-limit circumvention, no MAC address rotation, no bypass of payment or registration.
+- **Credentials** (when a portal needs any) are stored encrypted, are sent only over HTTPS to a host matching the connector's fingerprint, and never appear in logs.
+- Portal pages are untrusted input: parse defensively, bound sizes and redirects, and fuzz the connector engine.
+- On iOS and macOS the operating system handles captive portals itself; there the feature is limited to reporting the state.
+
+Scheduled with M2; the `portal_required` state exists from M1.
+
 ## 5. Transport specification
 
 ### Header (32 bytes, clear, authenticated)
@@ -217,7 +306,7 @@ This format is a starting proposal: evolve it through an architecture decision r
 
 ### Per-path state machine
 
-`Probing → Active → Suspect → Standby → Closed`, with `portal_required` as a waiting state for Wi-Fi networks behind a captive portal. A path behind a portal is unusable until the portal is cleared; portal handling is done by declarative per-portal connectors, with a user notification as fallback.
+`Probing → Active → Suspect → Standby → Closed`, with `portal_required` as a waiting state for Wi-Fi networks behind a captive portal. A path behind a portal is unusable until the portal is cleared; portal handling is described in section 4b.
 
 ### Scheduler by class
 
@@ -400,8 +489,9 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 | `tresse-kplane` | Loader, slow path, and bridge between maps and the control plane |
 | `tresse-ffi` | C interface and Swift/Kotlin bindings |
 | `tresse-client` | Client daemon (OpenWrt, Linux, macOS) |
-| `tresse-pop` | PoP daemon, relay and anchor roles |
+| `tresse-pop` | PoP daemon, relay and anchor roles, session preservation |
 | `tresse-probe` | Collection: radio, position, Wi-Fi, per-link statistics, Speedify statistics |
+| `tresse-portal` | Captive-portal detection, network fingerprinting, connector engine and registry, learning mode |
 | `tresse-pilot` | Control plane: heuristics, prediction, learning |
 | `tresse-ctl` | CLI and local API (JSON, Prometheus, event stream) |
 | `tresse-bench` | Test bench, trace replay, comparative reports |
@@ -416,7 +506,7 @@ Durations are estimates. Each milestone ends with a measurement report in `docs/
 
 | Milestone | Content | Exit criterion |
 |---|---|---|
-| M0 — Baseline (1–2 weeks) | `tresse-probe`, replayable traces, `netem` bench + replay, measurements of every baseline of section 1 | One replayable Paris–Bordeaux trace; complete baseline table |
+| M0 — Baseline (1–2 weeks) | `tresse-probe`, replayable traces, `netem` bench + replay, the instability stressor suite of section 4a, measurements of every baseline of section 1 | One replayable Paris–Bordeaux trace; complete baseline table, including every baseline's behaviour under each stressor |
 | M1 — Core and Linux/OpenWrt (4–6 weeks) | `tresse-proto`, `tresse-core`, Linux adapter, batched socket backend, single PoP, `wg-external` module; classes `RT` and `BULK`; detection, suspect path, reinjection | Perceived outage < 200 ms on the train trace; rerouting < 50 ms on the bench; no amplification possible |
 | M2 — Rerouting and throughput (2–3 months) | Cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class, `noise-wg` module | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
 | M3 — Kernel fast path and accelerated I/O (1–2 months) | XDP ingress relay; `RT` and `BULK` in eBPF on Linux with kernel WireGuard; slow path for the rest; AF_XDP backend; capability detection; DPDK backend on the PoP if the hardware allows | Conformance identical to the portable core; no ordinary packet in user space in kernel mode; measured gain in latency and CPU; clean fallback when an offload is missing |
@@ -464,6 +554,10 @@ Each question has a hypothesis, an experiment, a success measure and an abandonm
 | Q18 | Does a native layer 2 designed for multipath beat carried Ethernet? | Without ARP or flooding, with class and flow label supplied by the sender, the native link reduces overhead and tail latency | Same traffic over native multipoint and over the Ethernet profile; overhead, setup time and p99 | Measurable gain and a service sufficient for the intended uses | Applications require Ethernet anyway: keep the native link point-to-point only |
 | Q19 | Can Ethernet be translated into the native link without breaking uses? | A gateway answering ARP locally and relaying broadcast per type stays invisible to common devices while removing most parasitic traffic | Real LAN behind the gateway: DHCP, printing, file sharing, audio and video streaming, games; broadcast traffic avoided and protocols that fail | Common uses work; parasitic traffic reduced by more than 80 % | Too many protocols need raw broadcast: keep to the carried Ethernet profile |
 | Q20 | Which I/O backend and which offloads pay off, and at what rate? | Below a few hundred Mbit/s batched sockets suffice; AF_XDP and DPDK mainly cut jitter and CPU on loaded PoPs; hardware timestamps sharpen loss detection | Same workload on every backend, on bare metal and on a VM; offloads toggled one by one; detection accuracy with hardware versus software timestamps | A decision table: backend and offloads per platform and rate, with measured gains | Gains below measurement variability, or an offload that breaks the latency principles |
+| Q21 | How much of a common outage can be made invisible to sessions? | Holding connections at the anchor and resuming in a controlled burst keeps most TCP sessions alive through outages of tens of seconds | Injected blackouts of 1 s to 2 min; inventory of which protocols and applications survive, with and without preservation | Clear survival table; no added stall after recovery | Preservation changes end-to-end behaviour in ways applications cannot tolerate |
+| Q22 | Does remembered, context-keyed state beat probing after each disruption? | Resuming at the rate remembered for this cell or location regains throughput several times faster than a standard restart, without overshoot | Train and edge-of-coverage traces; remembered rate versus slow start versus BBR-style probing | Time to regain pre-disruption rate; overshoot and induced delay | Remembered values go stale too fast to be useful |
+| Q23 | Can scheduling around predicted handovers remove the outages that duplication still leaves? | When cell boundaries are known, steering traffic away from a path during its handover window cuts interactive tail latency at lower overhead than blind duplication | Traces with annotated handovers; predicted-window steering versus duplication versus both | Lower p99 at lower overhead | Prediction error exceeds the handover duration |
+| Q24 | Do correlation awareness and flap damping stabilise the layer? | Choosing uncorrelated duplicates and damping flapping paths removes oscillation without slowing real failover | Stressor suite with flapping and common-mode failures; decision counts and failover delay | Fewer path switches, unchanged rerouting delay | Damping delays legitimate recovery |
 
 Work to read and, where possible, reproduce before innovating: XLINK (reinjection driven by perceived quality), POLYCORN (cross-layer multipath on rail), the MPTCP study on high-speed trains, Peekaboo (learned scheduling), the QUIC-FEC work, the removal of FEC from gQUIC.
 
@@ -494,7 +588,7 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Offloads: what each NIC and driver exposes (on the router, on the PoP, bare metal versus VM), AF_XDP zero-copy support, hardware timestamping, DPDK driver support, SR-IOV availability at the chosen host.
 - iOS: number of cellular lines active for data, memory ceiling of the tunnel extension, binding a socket to an interface, background behaviour.
 - macOS: layer-2 possibilities.
-- Networks: UDP NAT mapping lifetime per carrier; ports filtered on train Wi-Fi; position API of the train portal.
+- Networks: UDP NAT mapping lifetime per carrier; ports filtered on train Wi-Fi; position API of the train portal; the actual sign-in flow of each targeted portal and whether it can be completed without a browser.
 - Speedify: presence of the command line in the router version, format of its statistics.
 - Implementations: anti-replay window and maintenance state of boringtun and GotaTun; maturity of the Multipath QUIC stacks used as baselines.
 
@@ -513,5 +607,5 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Tailscale, UDP throughput in user space: https://tailscale.com/blog/quic-udp-throughput
 - Cloudflare WARP over MASQUE: https://blog.cloudflare.com/zero-trust-warp-with-a-masque/
 - Speedify command line: https://support.speedify.com/article/285-speedify-cli
-- RFCs: 8681 (sliding-window FEC), 6330 (RaptorQ), 8985 (RACK-TLP), 9221, 9298, 9484, 3550, 4271 (BGP-4).
+- RFCs: 8681 (sliding-window FEC), 6330 (RaptorQ), 8985 (RACK-TLP), 9221, 9298, 9484, 3550, 4271 (BGP-4), 8908 and 8910 (captive portals; numbers to be confirmed).
 - eBPF and I/O: Linux kernel documentation (`Documentation/bpf`, AF_XDP, `io_uring`), the `aya` project for Rust, DPDK documentation, BIRD and GoBGP for BGP. Locations to be looked up by Claude Code; not verified here.
