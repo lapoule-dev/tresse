@@ -1,0 +1,22 @@
+[package]
+name = "tresse-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tresse-proto = { path = "../crates/tresse-proto" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+# Not a member of the main workspace: it needs a nightly toolchain.
+[workspace]

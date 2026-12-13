@@ -1,0 +1,92 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::*;
+use proptest::prelude::*;
+use tresse_proto::frame::encode_all;
+use tresse_proto::{
+    COMPACT_HEADER_LEN, CompactHeader, Frames, HEADER_LEN, HOP_ENVELOPE_LEN, Header, HopEnvelope,
+    PacketKind, peek_kind, seq,
+};
+
+proptest! {
+    #[test]
+    fn header_round_trip(h in header(), payload in prop::collection::vec(any::<u8>(), 0..64)) {
+        let mut buf = vec![0u8; HEADER_LEN + payload.len()];
+        prop_assert_eq!(h.encode(&mut buf).unwrap(), HEADER_LEN);
+        buf[HEADER_LEN..].copy_from_slice(&payload);
+        prop_assert_eq!(peek_kind(&buf).unwrap(), h.kind);
+        let (decoded, rest) = Header::decode(&buf).unwrap();
+        prop_assert_eq!(decoded, h);
+        prop_assert_eq!(rest, &payload[..]);
+    }
+
+    #[test]
+    fn compact_round_trip(h in compact()) {
+        let mut buf = [0u8; COMPACT_HEADER_LEN];
+        h.encode(&mut buf).unwrap();
+        prop_assert_eq!(peek_kind(&buf).unwrap(), PacketKind::Compact);
+        let (decoded, rest) = CompactHeader::decode(&buf).unwrap();
+        prop_assert_eq!(decoded, h);
+        prop_assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn hop_round_trip(env in hop(), inner in header()) {
+        let mut buf = vec![0u8; HOP_ENVELOPE_LEN + HEADER_LEN];
+        env.encode(&mut buf).unwrap();
+        inner.encode(&mut buf[HOP_ENVELOPE_LEN..]).unwrap();
+        let (decoded, rest) = HopEnvelope::decode(&buf).unwrap();
+        prop_assert_eq!(decoded, env);
+        prop_assert_eq!(Header::decode(rest).unwrap().0, inner);
+    }
+
+    #[test]
+    fn frames_round_trip(frames in prop::collection::vec(frame(), 0..8)) {
+        let borrowed: Vec<_> = frames.iter().map(OwnedFrame::as_frame).collect();
+        let total: usize = borrowed.iter().map(|f| f.encoded_len()).sum();
+        let mut buf = vec![0u8; total];
+        prop_assert_eq!(encode_all(&borrowed, &mut buf).unwrap(), total);
+        let decoded: Vec<_> = Frames::new(&buf).collect::<Result<_, _>>().unwrap();
+        prop_assert_eq!(decoded, borrowed);
+    }
+
+    /// Expanding the compact form against references within half a window
+    /// gives back the full values (timestamp to 128 µs).
+    #[test]
+    fn compact_expansion(h in header(), dp in -30_000i32..30_000, dg in -30_000i32..30_000, dt in -4_000_000i32..4_000_000) {
+        let mut h = h;
+        h.kind = PacketKind::Data;
+        h.frag = tresse_proto::Frag::NONE;
+        h.payload_type = tresse_proto::PayloadType(h.payload_type.0 & 0x0F);
+        let c = CompactHeader::from_header(&h).unwrap();
+        let e = c.expand(
+            h.path_seq.wrapping_add_signed(dp),
+            h.global_seq.wrapping_add_signed(dg),
+            h.ts_tx_us.wrapping_add_signed(dt),
+        );
+        prop_assert_eq!(e.path_seq, h.path_seq);
+        prop_assert_eq!(e.global_seq, h.global_seq);
+        prop_assert_eq!(e.ts_tx_us, h.ts_tx_us & !0x7F);
+    }
+
+    #[test]
+    fn expand_is_inverse_of_truncation(value: u32, offset in -32_768i32..32_767) {
+        let reference = value.wrapping_add_signed(offset);
+        prop_assert_eq!(seq::expand(reference, value & 0xFFFF, 16), value);
+    }
+}
+
+#[test]
+fn encode_refuses_short_buffers() {
+    let h = Header::decode(&{
+        let mut b = [0u8; HEADER_LEN];
+        b[0] = 0x10;
+        b
+    })
+    .unwrap()
+    .0;
+    let mut small = [0u8; HEADER_LEN - 1];
+    assert!(h.encode(&mut small).is_err());
+}
