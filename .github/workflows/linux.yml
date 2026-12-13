@@ -73,7 +73,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install network tools
         run: |
-          sudo apt-get update -q
+          # Third-party sources of the runner image are not needed and break
+          # `apt-get update` when one of them fails (seen with Microsoft's).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q || true
           sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go
           sudo modprobe sch_netem 2>/dev/null \
             || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) \
