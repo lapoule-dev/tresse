@@ -1,0 +1,608 @@
+//! The event loop: drives one I/O-free [`Session`] with real sockets, a
+//! packet device, a crypto module and the clock.
+//!
+//! ```text
+//!  device ─recv─▶ classify ─▶ crypto.seal ─▶ session.send ─▶ outbox ─▶ sockets
+//!  sockets ─recv─▶ session.on_datagram ─▶ inbox ─▶ crypto.open ─▶ device.send
+//!  clock ───────▶ session.on_timeout, crypto.tick
+//! ```
+//!
+//! The core's callbacks are synchronous; the driver collects what they
+//! produce in a bounded outbox (datagrams) and inbox (deliveries), then
+//! carries it out. A full socket buffer drops the datagram (UDP semantics);
+//! every drop is counted.
+//!
+//! Remote addresses: a path either has a fixed remote (client: the PoP) or
+//! learns it from the last authenticated datagram that the session accepted
+//! on it (PoP: the device behind NAT). A replayed or forged datagram is
+//! rejected by the session before any address changes.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant as TokioInstant;
+use tresse_adapt::{Classifier, Policy};
+use tresse_core::{
+    Deliver, Delivery, Event, Instant, PathConfig, PathMeta, PathState, Role, Session,
+    SessionConfig, SessionError, SessionKeys, Transmit,
+};
+use tresse_crypto::{CryptoError, CryptoModule, Opened, Sealed};
+use tresse_proto::{Class, PayloadType};
+
+use crate::device::PacketDevice;
+
+/// Largest inner packet or datagram handled.
+const BUF: usize = 2048;
+/// Datagrams queued between socket reader tasks and the loop.
+const INBOUND_QUEUE: usize = 1024;
+/// Datagrams one core call may produce before the outbox drops.
+const OUTBOX_ITEMS: usize = 64;
+/// Deliveries one datagram may produce (one, in practice).
+const INBOX_ITEMS: usize = 8;
+
+/// Static configuration of one driver (one session).
+#[derive(Debug, Clone)]
+pub struct DriverConfig {
+    pub role: Role,
+    pub session_id: u32,
+    pub keys: SessionKeys,
+    /// Secret randomness for path challenges.
+    pub seed: [u8; 16],
+    /// Key of flow labels, secret per session.
+    pub label_key: [u8; 16],
+    pub policy: Policy,
+    pub path: PathConfig,
+    pub session: SessionConfig,
+    /// Period of the crypto module's timers.
+    pub crypto_tick: Duration,
+}
+
+/// Where the datagrams of one path go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathBinding {
+    /// Index of the socket in the driver's socket list.
+    pub socket: usize,
+    /// Remote address; `None` until learnt.
+    pub remote: Option<SocketAddr>,
+    /// Follow the source address of accepted datagrams (PoP side).
+    pub learn: bool,
+}
+
+/// Snapshot of one path, for `tresse-ctl` and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathInfo {
+    pub path_id: u8,
+    pub state: PathState,
+    pub srtt: Duration,
+    pub loss_q16: u32,
+    /// Packets acknowledged and declared lost since the path opened.
+    pub acked: u64,
+    pub lost: u64,
+    pub remote: Option<SocketAddr>,
+}
+
+/// Counters of one driver.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub device_rx: u64,
+    pub device_tx: u64,
+    pub udp_rx: u64,
+    pub udp_tx: u64,
+    /// Datagrams the session rejected (bad MAC, replay, malformed).
+    pub rejected: u64,
+    /// Inner packets dropped: no usable path, too large, crypto refusal.
+    pub send_dropped: u64,
+    /// Datagrams dropped on a full socket or outbox, or with no remote.
+    pub udp_dropped: u64,
+    /// Payloads the crypto module refused.
+    pub open_rejected: u64,
+    pub paths: Vec<PathInfo>,
+}
+
+/// Requests to a running driver.
+#[derive(Debug)]
+pub enum Command {
+    /// Add a socket; answers its index.
+    AddSocket(Arc<UdpSocket>, oneshot::Sender<usize>),
+    /// Open a path on a socket.
+    AddPath {
+        path_id: u8,
+        binding: PathBinding,
+        meta: PathMeta,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    /// Forget a path's socket: its datagrams are dropped from now on. The
+    /// session notices the silence and reroutes, as for a cut link.
+    Unbind(u8),
+    Stats(oneshot::Sender<Stats>),
+    Shutdown,
+}
+
+/// Handle to a running driver.
+#[derive(Debug, Clone)]
+pub struct DriverHandle {
+    tx: mpsc::Sender<Command>,
+}
+
+impl DriverHandle {
+    async fn ask<T>(&self, f: impl FnOnce(oneshot::Sender<T>) -> Command) -> io::Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(f(tx))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        rx.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    pub async fn add_socket(&self, socket: Arc<UdpSocket>) -> io::Result<usize> {
+        self.ask(|r| Command::AddSocket(socket, r)).await
+    }
+
+    pub async fn add_path(
+        &self,
+        path_id: u8,
+        binding: PathBinding,
+        meta: PathMeta,
+    ) -> io::Result<Result<(), SessionError>> {
+        self.ask(|reply| Command::AddPath {
+            path_id,
+            binding,
+            meta,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn unbind(&self, path_id: u8) -> io::Result<()> {
+        self.tx
+            .send(Command::Unbind(path_id))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    pub async fn stats(&self) -> io::Result<Stats> {
+        self.ask(Command::Stats).await
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.tx.send(Command::Shutdown).await;
+    }
+}
+
+/// A datagram read by a socket task.
+#[derive(Debug)]
+struct Inbound {
+    socket: usize,
+    from: SocketAddr,
+    data: Vec<u8>,
+}
+
+/// Datagrams produced by one core call, in one buffer.
+struct Outbox {
+    buf: Vec<u8>,
+    items: Vec<(u8, usize, usize)>,
+    dropped: u64,
+}
+
+impl Outbox {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(OUTBOX_ITEMS * 256),
+            items: Vec::with_capacity(OUTBOX_ITEMS),
+            dropped: 0,
+        }
+    }
+}
+
+impl Transmit for Outbox {
+    fn transmit(&mut self, path_id: u8, datagram: &[u8]) {
+        if self.items.len() >= OUTBOX_ITEMS {
+            self.dropped += 1;
+            return;
+        }
+        let start = self.buf.len();
+        self.buf.extend_from_slice(datagram);
+        self.items.push((path_id, start, datagram.len()));
+    }
+}
+
+/// Payloads delivered by one core call.
+struct Inbox {
+    buf: Vec<u8>,
+    items: Vec<(PayloadType, usize, usize)>,
+}
+
+impl Deliver for Inbox {
+    fn deliver(&mut self, d: Delivery<'_>) {
+        if self.items.len() >= INBOX_ITEMS {
+            return;
+        }
+        let start = self.buf.len();
+        self.buf.extend_from_slice(d.payload);
+        self.items.push((d.payload_type, start, d.payload.len()));
+    }
+}
+
+/// One session's event loop.
+pub struct Driver<D: PacketDevice, C: CryptoModule> {
+    session: Box<Session>,
+    crypto: C,
+    classifier: Classifier,
+    device: Arc<D>,
+    sockets: Vec<Arc<UdpSocket>>,
+    bindings: [Option<PathBinding>; 256],
+    origin: TokioInstant,
+    crypto_tick: Duration,
+    inbound_tx: mpsc::Sender<Inbound>,
+    inbound_rx: mpsc::Receiver<Inbound>,
+    commands: mpsc::Receiver<Command>,
+    outbox: Outbox,
+    inbox: Inbox,
+    stats: Stats,
+    readers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl<D: PacketDevice, C: CryptoModule> std::fmt::Debug for Driver<D, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Driver")
+            .field("session", &self.session.id())
+            .field("sockets", &self.sockets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
+    /// Build a driver; run it with [`Driver::run`].
+    pub fn new(cfg: DriverConfig, device: Arc<D>, crypto: C) -> (Self, DriverHandle) {
+        let session = Box::new(Session::new(
+            cfg.role,
+            cfg.session_id,
+            cfg.keys,
+            cfg.seed,
+            cfg.path,
+            cfg.session,
+        ));
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
+        let (cmd_tx, commands) = mpsc::channel(16);
+        let driver = Self {
+            session,
+            crypto,
+            classifier: Classifier::new(cfg.label_key, cfg.policy),
+            device,
+            sockets: Vec::new(),
+            bindings: [None; 256],
+            origin: TokioInstant::now(),
+            crypto_tick: cfg.crypto_tick,
+            inbound_tx,
+            inbound_rx,
+            commands,
+            outbox: Outbox::new(),
+            inbox: Inbox {
+                buf: Vec::with_capacity(BUF),
+                items: Vec::new(),
+            },
+            stats: Stats::default(),
+            readers: Vec::new(),
+        };
+        (driver, DriverHandle { tx: cmd_tx })
+    }
+
+    fn now(&self) -> Instant {
+        let us = self.origin.elapsed().as_micros();
+        Instant::from_micros(u64::try_from(us).unwrap_or(u64::MAX))
+    }
+
+    fn to_tokio(&self, t: Instant) -> TokioInstant {
+        self.origin + Duration::from_micros(t.as_micros())
+    }
+
+    fn add_socket(&mut self, socket: Arc<UdpSocket>) -> usize {
+        let index = self.sockets.len();
+        let tx = self.inbound_tx.clone();
+        let reader = Arc::clone(&socket);
+        self.readers.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; BUF];
+            loop {
+                let Ok((n, from)) = reader.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let data = buf.get(..n).unwrap_or_default().to_vec();
+                if tx
+                    .send(Inbound {
+                        socket: index,
+                        from,
+                        data,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+        self.sockets.push(socket);
+        index
+    }
+
+    /// Send everything the last core call produced.
+    fn flush_outbox(&mut self) {
+        for &(path_id, start, len) in &self.outbox.items {
+            let Some(binding) = self.bindings.get(usize::from(path_id)).copied().flatten() else {
+                self.stats.udp_dropped += 1;
+                continue;
+            };
+            let (Some(socket), Some(remote)) = (self.sockets.get(binding.socket), binding.remote)
+            else {
+                self.stats.udp_dropped += 1;
+                continue;
+            };
+            let Some(bytes) = self.outbox.buf.get(start..start + len) else {
+                continue;
+            };
+            match socket.try_send_to(bytes, remote) {
+                Ok(_) => self.stats.udp_tx += 1,
+                Err(_) => self.stats.udp_dropped += 1,
+            }
+        }
+        self.stats.udp_dropped += self.outbox.dropped;
+        self.outbox.buf.clear();
+        self.outbox.items.clear();
+        self.outbox.dropped = 0;
+    }
+
+    /// Hand a sealed payload to the session.
+    fn send_payload(&mut self, class: Class, flow_label: u16, payload: &[u8]) {
+        let now = self.now();
+        let ptype = self.crypto.payload_type();
+        if self
+            .session
+            .send(now, class, flow_label, ptype, payload, &mut self.outbox)
+            .is_err()
+        {
+            self.stats.send_dropped += 1;
+        }
+        self.flush_outbox();
+    }
+
+    fn handle_sealed(
+        &mut self,
+        r: Result<Sealed, CryptoError>,
+        buf: &[u8],
+        class: Class,
+        label: u16,
+    ) {
+        match r {
+            Ok(Sealed::Payload(n)) => {
+                if let Some(p) = buf.get(..n) {
+                    self.send_payload(class, label, p);
+                }
+            }
+            // Handshake messages go everywhere, as control traffic.
+            Ok(Sealed::Handshake(n)) => {
+                if let Some(p) = buf.get(..n) {
+                    self.send_payload(Class::Ctrl, 0, p);
+                }
+            }
+            Ok(Sealed::Nothing) => {}
+            Err(_) => self.stats.send_dropped += 1,
+        }
+    }
+
+    /// One inner packet from the device.
+    fn on_device_packet(&mut self, pkt: &[u8], sealed: &mut [u8]) {
+        self.stats.device_rx += 1;
+        let c = self.classifier.classify(pkt);
+        let r = self.crypto.seal(pkt, sealed);
+        self.handle_sealed(r, sealed, c.class, c.flow_label);
+    }
+
+    /// One datagram from a socket. Returns inner packets to write.
+    fn on_inbound(&mut self, inbound: &Inbound, opened: &mut [u8], frames: &mut Vec<Vec<u8>>) {
+        self.stats.udp_rx += 1;
+        let now = self.now();
+        let accepted =
+            self.session
+                .on_datagram(now, &inbound.data, &mut self.outbox, &mut self.inbox);
+        match accepted {
+            Ok(path_id) => {
+                if let Some(Some(b)) = self.bindings.get_mut(usize::from(path_id)) {
+                    if b.learn {
+                        b.socket = inbound.socket;
+                        b.remote = Some(inbound.from);
+                    }
+                } else if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
+                    // A path the peer opened (PoP side): it lives on the
+                    // socket it arrived on, at the address it came from.
+                    *slot = Some(PathBinding {
+                        socket: inbound.socket,
+                        remote: Some(inbound.from),
+                        learn: true,
+                    });
+                }
+            }
+            Err(_) => self.stats.rejected += 1,
+        }
+        self.flush_outbox();
+
+        let items = std::mem::take(&mut self.inbox.items);
+        let buf = std::mem::take(&mut self.inbox.buf);
+        for &(_ptype, start, len) in &items {
+            let Some(payload) = buf.get(start..start + len) else {
+                continue;
+            };
+            match self.crypto.open(payload, opened) {
+                Ok(Opened::Frame(n)) => {
+                    if let Some(f) = opened.get(..n) {
+                        frames.push(f.to_vec());
+                    }
+                }
+                Ok(Opened::Reply(n)) => {
+                    if let Some(reply) = opened.get(..n) {
+                        self.send_payload(Class::Ctrl, 0, reply);
+                    }
+                    // A completed handshake may release queued packets.
+                    self.drain_crypto(opened);
+                }
+                Ok(Opened::Nothing) => self.drain_crypto(opened),
+                Err(_) => self.stats.open_rejected += 1,
+            }
+        }
+        let mut items = items;
+        let mut buf = buf;
+        items.clear();
+        buf.clear();
+        self.inbox.items = items;
+        self.inbox.buf = buf;
+    }
+
+    fn drain_crypto(&mut self, scratch: &mut [u8]) {
+        // Bounded: the crypto module's own queue is bounded.
+        for _ in 0..256 {
+            match self.crypto.drain(scratch) {
+                Ok(Sealed::Nothing) | Err(_) => return,
+                // Packets queued during a handshake lost their class; they
+                // are few and go as bulk.
+                r => self.handle_sealed(r, scratch, Class::Bulk, 0),
+            }
+        }
+    }
+
+    fn on_timer(&mut self) {
+        let now = self.now();
+        self.session.on_timeout(now, &mut self.outbox);
+        self.flush_outbox();
+        while let Some(e) = self.session.poll_event() {
+            match e {
+                Event::PathAdded(id) => tracing::debug!(path = id, "path added"),
+                Event::Path(t) => tracing::info!(?t, "path transition"),
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Stats {
+        let mut s = self.stats.clone();
+        s.paths = self
+            .session
+            .paths()
+            .map(|p| PathInfo {
+                path_id: p.id(),
+                state: p.state(),
+                srtt: p.rtt().srtt(),
+                loss_q16: p.loss_q16(),
+                acked: p.counters().0,
+                lost: p.counters().1,
+                remote: self
+                    .bindings
+                    .get(usize::from(p.id()))
+                    .copied()
+                    .flatten()
+                    .and_then(|b| b.remote),
+            })
+            .collect();
+        s
+    }
+
+    fn on_command(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::AddSocket(socket, reply) => {
+                let i = self.add_socket(socket);
+                let _ = reply.send(i);
+            }
+            Command::AddPath {
+                path_id,
+                binding,
+                meta,
+                reply,
+            } => {
+                let now = self.now();
+                let r = self.session.add_path(now, path_id, meta);
+                if r.is_ok() {
+                    if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
+                        *slot = Some(binding);
+                    }
+                    // Start probing at once.
+                    self.on_timer();
+                }
+                let _ = reply.send(r);
+            }
+            Command::Unbind(path_id) => {
+                if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
+                    *slot = None;
+                }
+            }
+            Command::Stats(reply) => {
+                let _ = reply.send(self.snapshot());
+            }
+            Command::Shutdown => return false,
+        }
+        true
+    }
+
+    /// Run until [`Command::Shutdown`], all handles dropped, or the device fails.
+    pub async fn run(mut self) -> io::Result<()> {
+        let device = Arc::clone(&self.device);
+        let mut dev_buf = vec![0u8; BUF];
+        let mut sealed = vec![0u8; BUF];
+        let mut opened = vec![0u8; BUF];
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(INBOX_ITEMS);
+        let mut next_tick = TokioInstant::now() + self.crypto_tick;
+
+        let result = loop {
+            let now = self.now();
+            let wake = self
+                .session
+                .poll_timeout(now)
+                .map(|t| self.to_tokio(t))
+                .map_or(next_tick, |t| t.min(next_tick));
+
+            tokio::select! {
+                biased;
+                cmd = self.commands.recv() => {
+                    match cmd {
+                        Some(c) => if !self.on_command(c) { break Ok(()) },
+                        None => break Ok(()),
+                    }
+                }
+                Some(inbound) = self.inbound_rx.recv() => {
+                    self.on_inbound(&inbound, &mut opened, &mut frames);
+                    for f in frames.drain(..) {
+                        match device.send(&f).await {
+                            Ok(_) => self.stats.device_tx += 1,
+                            Err(e) => log_device_error(&e),
+                        }
+                    }
+                }
+                r = device.recv(&mut dev_buf) => {
+                    match r {
+                        Ok(n) => {
+                            if let Some(pkt) = dev_buf.get(..n) {
+                                self.on_device_packet(pkt, &mut sealed);
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    }
+                }
+                () = tokio::time::sleep_until(wake) => {
+                    if TokioInstant::now() >= next_tick {
+                        next_tick = TokioInstant::now() + self.crypto_tick;
+                        let r = self.crypto.tick(&mut sealed);
+                        self.handle_sealed(r, &sealed, Class::Ctrl, 0);
+                    }
+                    self.on_timer();
+                }
+            }
+        };
+        for r in &self.readers {
+            r.abort();
+        }
+        result
+    }
+}
+
+fn log_device_error(e: &io::Error) {
+    tracing::warn!(error = %e, "device write failed");
+}

@@ -1,0 +1,19 @@
+[package]
+name = "tresse-adapt"
+description = "tresse adaptation: classification and flow labels of inner packets; no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresse-proto = { path = "../tresse-proto" }
+siphasher = { version = "1", default-features = false }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
