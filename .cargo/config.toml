@@ -1,0 +1,4 @@
+[env]
+# Test threads: a `Session` with default capacities is about 212 KB, and
+# debug builds copy it on the stack before boxing it (ADR 0003).
+RUST_MIN_STACK = "8388608"
