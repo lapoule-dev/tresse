@@ -16,14 +16,15 @@ The network stack for travellers and unstable networks.
 | Go fast on bad links | A replacement for TCP on the unstable segment; error correction | 4c |
 | Get on the network | No portal where Passpoint exists; accept once, then never again, where it does not | 4b |
 | See trouble coming | A radio map of the routes travelled and prediction of outages | 13 |
-| Every device, everywhere | A router first, so that everything behind it benefits; then a portable core | 8 |
+| Every device, everywhere | The phone first, then Android, Linux and Windows clients, then a router so that everything behind it benefits | 2, 8 |
 | Private by construction | Standard encryption, self-hosted PoPs, data kept locally | 3, 7 |
 
 What the promise implies for this brief:
 
 - **Judged from the traveller's seat.** The metrics that matter are the share of a trip with a usable link, the number of dropped calls, and the number of actions the user had to take.
 - **Zero touch.** After first setup, a trip should require no network management at all.
-- **The router is the first product form**: one device that carries the stack for all the others.
+- **The phone is the first product form**: it is what every traveller already carries. The router comes last, as the one device that carries the stack for all the others.
+- **Nodes cooperate.** A phone that joins a router running `tresse` recognises it and does not double its work (section 4d).
 - **Anything that does not serve the promise is parked**, however interesting.
 
 ## 0. Design decisions at a glance
@@ -31,11 +32,11 @@ What the promise implies for this brief:
 - **Cryptography is off the data path.** `tresse` is a multipath transport for opaque payloads. Encryption is a separate, replaceable module that may reuse WireGuard's as is.
 - **What is optimised**: latency, throughput, and very fast rerouting as soon as loss or degradation appears.
 - **Design focus: highly unstable networks.** The core is general, but every mechanism is designed and judged first on links that fail often, change capacity within seconds and sometimes fail together (section 4a). A high-speed train is the reference worst case.
-- **Runs everywhere**: one core, usable on OpenWrt, Linux, macOS, iOS, later Android and Windows.
+- **Runs everywhere, in a fixed order**: one core; clients on iOS first, then Android, Linux, Windows, and finally OpenWrt. The PoP runs on Linux from the start.
 - **Routable over the public Internet**: everything on the wire is UDP over IPv4 or IPv6.
-- **Automatic sign-in on recognised public Wi-Fi**: captive portals of known networks are cleared without user action (section 4b).
+- **Automatic sign-in on recognised public Wi-Fi**: the client itself clears the captive portals of known networks and enrols the connection, without user action (section 4b).
 - **A TCP alternative for the unstable segment**: between client and PoP, application TCP is replaced by a reliable transport built for links that fail (section 4c).
-- **Start with an MVP** that tests one hypothesis before anything else is built (section 1a).
+- **Start with an MVP** that tests one hypothesis before anything else is built: an iOS client and a Linux PoP (section 1a).
 - **Multi-PoP** is part of the design from the start.
 - **Generic layer 2**: the layer offers a link service independent of the carried protocol. Ethernet is one profile among others; a native link layer may be designed if it proves worthwhile.
 - **Programmable kernel data path**: on Linux the fast path must be able to run entirely in the kernel with eBPF.
@@ -59,7 +60,8 @@ Build a multipath / bonding layer **of higher quality than what exists**, measur
 |---|---|
 | Single link | Floor |
 | WireGuard with failover | Continuity floor |
-| Speedify, speed and redundant modes | Commercial reference, already installed on the router |
+| Speedify, speed and redundant modes | Commercial reference: on the phone first, later on the router |
+| The system's own Wi-Fi and cellular assistance | What a phone does with no extra software |
 | Kernel MPTCP (minRTT, BLEST) | Academic reference for throughput |
 | An existing Multipath QUIC stack | Recent standard reference |
 | engarde | Pure duplication reference |
@@ -90,79 +92,102 @@ The fast-mobility target contradicts published train measurements (aggregation t
 
 The MVP exists to answer **one question** before the rest of this brief is undertaken:
 
-> On a high-speed train, does duplication with fast rerouting, on top of standard WireGuard and a PoP in Paris, hold a video call better than Speedify?
+> On a phone, do Wi-Fi and cellular used together — duplication and fast rerouting, on top of an embedded WireGuard and a PoP in Paris — hold a video call better than Speedify on the same phone, and better than the system's own behaviour?
 
-It corresponds to M0 plus a reduced M1.
+It corresponds to M0 plus M1. The first client is **iOS**; the PoP runs on **Linux**.
 
 ### In
 
-- A Linux or OpenWrt client and one PoP on a Paris VPS; Rust, user space, UDP.
-- Two kernel WireGuard tunnels on top: one for interactive traffic, one for everything else (`wg-external`).
-- The minimal authenticated header: path identifier, per-path sequence number, timestamp, MAC.
-- Path validation and the anti-amplification cap, from day one.
-- Interactive: duplication on every healthy path, first copy delivered.
+- An iOS app with a packet tunnel extension: the Rust core behind a C interface, and a thin Swift shell.
+- One PoP on a Paris VPS: Linux, Rust, user space, UDP.
+- An embedded user-space WireGuard library as the crypto module, on top of `tresse` (no kernel WireGuard on a phone).
+- The minimal authenticated header: path identifier, per-path sequence number, timestamp, MAC. Path validation and the anti-amplification cap, from day one.
+- Two paths, each bound explicitly to its interface: Wi-Fi and cellular.
+- Interactive: duplication on both paths while healthy, first copy delivered.
 - Bulk: best path, switched as soon as it becomes suspect.
-- State feedback every 20 ms and a per-path log (loss, delay, outages).
-- Two links: the SIM and a phone in USB tethering. Train Wi-Fi signed in by hand.
+- State feedback every 20 ms and a per-path log (loss, delay, outages), stamped with the phone's position when the user allows it.
+- A command-line client for macOS and Linux as **development harness**: bench, `netem`, trace replay. It is not a product at this stage; it later becomes the Linux client.
 
 ### Out
 
-FEC, reinjection, striping, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, iOS, automatic portals, model-assisted sign-in, prediction, learning.
+FEC, reinjection, striping, the TCP replacement, eBPF, hardware offload, layer 2, multi-PoP, cooperating nodes, every other platform, automatic portals (on iOS the system handles them during the MVP), model-assisted sign-in, prediction, learning.
 
-### Size and hardware
+### Spikes before anything else (about three days)
 
-Roughly two to three thousand lines of Rust: three to four weeks, after one to two weeks of collection and Speedify measurement. These are estimates. The router is not required: a Linux laptop or a small single-board computer with Wi-Fi and a tethered phone is enough.
+1. **Two flows from inside the extension.** Two UDP flows from the packet tunnel extension, one required on Wi-Fi and one on cellular, at the same time, with the tunnel up, and without the option that forces all traffic into the tunnel. If this cannot be done, the MVP design changes.
+2. **Coexistence with the system.** Recent iOS versions use cellular alongside Wi-Fi on their own. Establish whether this interferes with the tunnel's routes and how to coexist with it.
+3. **Memory.** Footprint of the core inside the extension against the system's ceiling.
+4. **Entitlement.** File the hotspot-helper entitlement request now: it is slow, and section 4b needs it later.
+
+### Size
+
+Six to ten weeks, baseline collection included. This is an estimate, and iOS is the main source of uncertainty.
 
 ### Decision gate
 
-On three Paris–Bordeaux trips, or their replayed traces, against Speedify in redundant mode and against WireGuard with plain failover:
+On real use — three Paris–Bordeaux trips (train Wi-Fi + cellular), hotel and public Wi-Fi sessions, and walking out of Wi-Fi range — against Speedify on iOS, the system's native behaviour, and plain WireGuard:
 
 - perceived outage in a video call;
 - interactive one-way latency at p99;
-- data overhead.
+- data overhead;
+- battery drain per hour.
 
 If the MVP does not do better on continuity, stop or rethink the approach. If it does, reinjection, the TCP replacement, FEC and prediction become legitimate, in that order.
 
+### A limit to keep in mind
+
+A single phone has one cellular data line. Two-carrier diversity exists on a phone only when the Wi-Fi it joins is itself a hotspot on another carrier. The two-carrier case is fully covered when the router arrives (last platform).
+
 ## 2. Scope, platforms and context
 
-### Platforms
+### Platforms, in order
 
-| Platform | Role | Layer 3 | Layer 2 | Links that can be combined |
+| Order | Platform | Role | Virtual interface | Links that can be combined |
 |---|---|---|---|---|
-| OpenWrt (reference router, aarch64) | Reference client | Yes | Yes (TAP + bridge) | SIM, iPhone USB tethering, Wi-Fi, Ethernet |
-| Linux | Client and PoP | Yes | Yes | Any interface |
-| macOS | Client | Yes (utun) | To be studied | Wi-Fi, Ethernet, USB tethering |
-| iOS | Client | Yes (packet tunnel extension) | Native point-to-point link; no Ethernet | Wi-Fi + cellular |
-| Android, Windows | Later | Yes | To be studied | — |
+| From the start | Linux | PoP | — | — |
+| 1 | iOS | First client; MVP | Packet tunnel extension (layer 3) | Wi-Fi + one cellular line |
+| 2 | Android | Client | VPN service | Wi-Fi + cellular |
+| 3 | Linux | Client; grows out of the development harness | TUN/TAP | Any interface |
+| 4 | Windows | Client | Wintun | Any interface |
+| 5 | OpenWrt | Router: every device behind it benefits | TUN/TAP + bridge | SIM, tethered phone, public Wi-Fi, Ethernet |
+
+macOS is supported as a development harness from the start; a product client for it is not scheduled.
 
 Known constraints, **to be verified before relying on them**:
 
-- iOS activates only one cellular data line at a time: "Wi-Fi + carrier 1 + carrier 2" on a single iPhone is probably not possible. Wi-Fi + one line is.
-- The iOS packet tunnel extension is layer 3 only, with a strict memory ceiling and background restrictions.
-- macOS has no native TAP. Neither iOS nor macOS has eBPF.
+- iOS activates only one cellular data line at a time.
+- The iOS packet tunnel extension is layer 3 only, with a strict memory ceiling and background restrictions. Binding flows to a given interface from inside the extension is possible in principle but reported as delicate, and is incompatible with forcing all traffic into the tunnel.
+- Recent iOS versions bring their own use of cellular alongside Wi-Fi, which may interfere with tunnels.
+- Phones offer neither kernel WireGuard nor eBPF: encryption is embedded in the app, and the kernel data path concerns the PoP, then Linux and OpenWrt clients.
+- The Ethernet profile of the link layer exists only where a TAP-like interface does (Linux, OpenWrt, to be studied on Windows); phones use the native point-to-point link.
 
-### Reference client hardware
+### Reference devices
 
-GL.iNet Mudi 7 (GL-E5800, EU version):
-
-- aarch64, quad-core 2.2 GHz, 2 GB RAM, 8 GB eMMC, battery powered.
-- GL.iNet firmware 4.10 on an OpenWrt 23.05 base with a Qualcomm vendor kernel. Kernel modules missing from the GL.iNet feed are not guaranteed.
-- Qualcomm X72 modem. Two nano-SIMs + eSIM in dual standby: **only one SIM carries data at a time**.
-- Speedify for routers is installed and scriptable through `speedify_cli` (JSON output).
-- Stock multi-WAN is handled by GL.iNet's own engine (`kmwan`): coexist with it, do not break it.
+- **First: an iPhone 17 Pro** (Qualcomm X80 modem), on the current iOS.
+- **Last phase: a GL.iNet Mudi 7** (GL-E5800, EU version): aarch64, quad-core 2.2 GHz, 2 GB RAM, battery powered; GL.iNet firmware 4.10 on an OpenWrt 23.05 base with a Qualcomm vendor kernel (kernel modules missing from the GL.iNet feed are not guaranteed); Qualcomm X72 modem; two nano-SIMs + eSIM in dual standby, **one SIM carrying data at a time**; Speedify for routers installed and scriptable through `speedify_cli`; stock multi-WAN handled by GL.iNet's own engine (`kmwan`), to coexist with.
 
 ### Links to combine
+
+On a phone:
+
+| Link | Notes |
+|---|---|
+| Wi-Fi | Home, hotel, train, station — or a hotspot on another carrier |
+| Cellular, 4G/5G | CGNAT, short UDP mappings, handovers |
+
+On the router (last platform):
 
 | Link | Interface (to be discovered on the device) | Notes |
 |---|---|---|
 | Active SIM, 4G/5G | modem interface | CGNAT, short UDP mappings, handovers |
-| iPhone 17 Pro, USB tethering | USB Ethernet interface | A different carrier, uncorrelated with the first |
+| Tethered phone, USB | USB Ethernet interface | A different carrier, uncorrelated with the first |
 | Public Wi-Fi (trains, stations) | Wi-Fi client in repeater mode | Captive portal, quota, sometimes filtered ports |
 | Ethernet | 2.5 GbE port as WAN | Stationary use |
 
 ### Use cases
 
-- High-speed train (Paris–Bordeaux, 300–320 km/h): a handover roughly every 14 s, about 12 % handover failures, coated windows attenuating 25–30 dB, tunnels.
+- High-speed train (Paris–Bordeaux, 300–320 km/h): a handover roughly every 14 s, about 12 % handover failures, coated windows attenuating 25–30 dB, tunnels; on-board Wi-Fi behind a portal.
+- Hotels and public Wi-Fi: portals, filtering, contention; leaving Wi-Fi range mid-call.
 - Stationary use with mediocre coverage, and West Africa (unstable networks, power cuts).
 - Traffic: video calls, SSH, VPN, browsing, large transfers.
 
@@ -178,7 +203,7 @@ A Debian VPS in Paris to start with, as a systemd service. More PoPs later (sect
 |             classification, flow label, fragmentation        |
 +--------------------------------------------------------------+
 | Crypto module (off-path, replaceable):                       |
-|   wg-external | noise-wg | null                              |
+|   wg-external | wg-embedded | noise-wg | null                |
 +--------------------------------------------------------------+
 | TRESSE: multipath transport of opaque payloads               |
 |   paths, scheduling, rerouting, reinjection, FEC,            |
@@ -206,6 +231,7 @@ A transport with no authentication at all would be an amplifier and would allow 
 |---|---|---|
 | `wg-external` | Standard WireGuard (kernel or system) on top of `tresse`, which acts as its UDP transport | 3 |
 | `noise-wg` | Noise IKpsk2 handshake and AEAD taken from an existing WireGuard implementation, applied to arbitrary frames | 2 and 3 |
+| `wg-embedded` | A user-space WireGuard library linked into the client, for platforms with no kernel WireGuard available to apps (phones, Windows); the tunnel it produces is carried by `tresse`. The MVP uses this module | 3 |
 | `null` | No encryption; test bench and trusted networks only | 2 and 3 |
 
 Common interface: `seal(frame) -> payload`, `open(payload) -> frame`, plus derivation of the header MAC key. No hand-written cryptographic primitive; the Noise handshake is not modified.
@@ -306,6 +332,19 @@ The bench must reproduce these with synthetic stressors as well as real traces: 
 3. **Notification.** One tap on a companion device to approve what the portal asks.
 4. **Manual**, through the router.
 
+### The client handles the portal itself
+
+The software that owns the paths is best placed to clear the portal and enrol the connection: it knows when a Wi-Fi path appears, it holds the other paths, and it decides when the new path may carry traffic. Portal handling therefore lives in the client, next to the tunnel, on every platform that allows it.
+
+| Platform | What is possible | By what means |
+|---|---|---|
+| iOS | Joining known networks and installing Passpoint profiles: yes. Clearing a portal on the user's behalf: only with Apple's approval | Wi-Fi configuration interface open to any developer; hotspot-helper interface under a managed entitlement that Apple must grant, a component distinct from the tunnel extension |
+| Android | Expected: yes (to be verified) | Binding to the captive Wi-Fi network and replaying the exchange; the system also implements the standard portal API |
+| Linux, Windows | Yes | The client controls or cooperates with the Wi-Fi stack |
+| OpenWrt | Yes, without restriction | The router owns the Wi-Fi association |
+
+On iOS, until the entitlement is granted, the system's own assistant clears the portal and the client only reports the state. The request is filed during M0.
+
 ### Default mode: accept once, then re-accept
 
 - **First visit**: the client detects the portal and notifies the user, showing what the portal asks for (terms, fields). The user accepts once. The exchange and the network fingerprint are recorded.
@@ -321,7 +360,7 @@ The bench must reproduce these with synthetic stressors as well as real traces: 
 
 ### One portal for all devices
 
-Because the router holds the Wi-Fi association, devices behind it never see the portal. For the user's own equipment the router is, in effect, the system-level replacement for captive-portal handling. On phones and laptops used directly, the operating system keeps control (see Rules); the realistic system-level route there is a Passpoint profile, not a replacement of the built-in portal assistant.
+Because the router holds the Wi-Fi association, devices behind it never see the portal. For the user's own equipment the router is, in effect, the system-level replacement for captive-portal handling. This applies once the router platform exists; until then each client handles its own portals as far as its system allows (table above).
 
 ### Detection
 
@@ -373,9 +412,9 @@ This is an option evaluated by Q25, not a dependency: the feature must work with
 - Only networks the user is entitled to use. No quota or time-limit circumvention, no MAC address rotation, no bypass of payment or registration.
 - **Credentials** (when a portal needs any) are stored encrypted, are sent only over HTTPS to a host matching the connector's fingerprint, and never appear in logs.
 - Portal pages are untrusted input: parse defensively, bound sizes and redirects, and fuzz the connector engine.
-- On iOS and macOS the operating system handles captive portals itself; there the feature is limited to reporting the state.
+- What each operating system permits is a hard limit: never work around a platform's portal handling by unsupported means.
 
-Scheduled with M2; the `portal_required` state exists from M1.
+The `portal_required` state exists from M1. Portal handling by the client is scheduled with M3 (Android) and M6 (router); on iOS it depends on the entitlement.
 
 ## 4c. Replacing TCP on the unstable segment
 
@@ -429,6 +468,40 @@ Do not write a reliable transport from scratch before measuring the alternative.
 
 Scheduled after the MVP, as milestone M2b.
 
+## 4d. Cooperating nodes: discovery and composite paths
+
+A user will often run `tresse` on several devices at once: a phone that joins the Wi-Fi of a router which itself bonds several links. Without cooperation the phone duplicates over Wi-Fi and cellular, the router duplicates again what it receives, and one packet leaves three or four times. Nodes must recognise each other and share the work.
+
+### Discovery and authentication
+
+- A node announces itself on the local network (local service discovery, or a probe to the gateway on an agreed port).
+- **Discovery alone is never trusted.** Nodes authenticate each other with the keys of the same account before changing any behaviour. Otherwise any public Wi-Fi could pose as a `tresse` router to make a client lower its guard.
+- On platforms that gate local-network access behind a user permission, request it once and degrade cleanly if it is refused.
+
+### Cooperation modes
+
+| Mode | Principle | Benefit | Limit |
+|---|---|---|---|
+| **Composite path (default)** | The phone keeps its own session with the PoP. The router offers itself as one path, already protected, and carries the phone's `tresse` packets as opaque payloads over its own links | Continuity when the phone leaves the router's range; no double redundancy; no double encryption | One extra header per packet |
+| Relay | The router keeps the session; the phone lends its cellular link by acting as a keyless ingress relay for the router | One more carrier for the router | The app must stay active on the phone |
+| Delegation | The phone suspends its tunnel and lets the router do everything | Lowest battery use | The phone's cellular link is unused; sessions break when it leaves the Wi-Fi |
+
+### Composite path, in detail
+
+- The device always owns its session; only its set of paths changes. Leaving the router's range removes one path and nothing else.
+- The router advertises the properties of the path it offers: capacity, loss, delay, and above all **"already redundant"**. The phone's scheduler then stops duplicating onto its own cellular link and holds it in reserve.
+- The router recognises `tresse` traffic by its clear header, reads its class, and applies an "already protected" policy without decrypting anything. It does not duplicate what the phone has already duplicated.
+- The PoP keeps a stable session identity per device, whatever the paths in use.
+
+### To reserve in the format from the first version
+
+Implementation comes with the router (M6), but these must exist in the wire format from M1, because they are painful to add afterwards:
+
+1. a discovery and authentication message between nodes of one account;
+2. the notion of a composite path with advertised properties;
+3. a scheduling rule: do not double what a path already protects;
+4. a per-device session identity at the PoP.
+
 ## 5. Transport specification
 
 ### Header (32 bytes, clear, authenticated)
@@ -455,9 +528,14 @@ Scheduled after the MVP, as milestone M2b.
 
 This format is a starting proposal: evolve it through an architecture decision record, not silently. Handle 32-bit counter wrap-around explicitly.
 
+Two things to settle before the format is frozen:
+
+- **A compact form of the header.** Thirty-two bytes on top of the encryption layer and UDP weigh heavily on a 150-byte voice packet, twice over when it is duplicated. Define a short form for small interactive packets (truncated sequence numbers, implicit fields).
+- **A flag marking a payload as already protected** by another `tresse` node (section 4d).
+
 ### Control frames
 
-`PATH_CHALLENGE`, `PATH_RESPONSE`, `PATH_STATUS` (highest number received per path, loss mask, relative delay, delivery rate, radio measurements, predicted outage), `NACK`, `FEC_REPAIR`, `KEEPALIVE`, `POP_HANDOVER`.
+`PATH_CHALLENGE`, `PATH_RESPONSE`, `PATH_STATUS` (highest number received per path, loss mask, relative delay, delivery rate, radio measurements, predicted outage), `NACK`, `FEC_REPAIR`, `KEEPALIVE`, `POP_HANDOVER`, `NODE_HELLO` and `PATH_PROPERTIES` (section 4d).
 
 ### Per-path state machine
 
@@ -564,7 +642,7 @@ The relay-to-anchor leg uses `tresse` itself. Measure the cost of each hop.
 
 **Requirement**: on Linux the fast path must be able to run entirely in the kernel, as eBPF programs (TC and XDP), with no trip to user space for ordinary packets. Same wire format and same observable behaviour as the portable core: both data paths pass the same conformance tests.
 
-The user-space core remains the reference implementation, and the only data path on iOS and macOS.
+The user-space core remains the reference implementation, and the only data path on iOS, Android, Windows and macOS. The kernel data path therefore concerns the PoP first, then the Linux and OpenWrt clients.
 
 **Target "all-kernel" configuration**: kernel WireGuard for encryption, with `tresse` in eBPF hooked on WireGuard's UDP transport. Off-path cryptography makes this combination natural.
 
@@ -635,7 +713,8 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 |---|---|
 | `tresse-proto` | Wire format, encoding and decoding; no I/O |
 | `tresse-core` | Session, paths, scheduler, rerouting, FEC, congestion; no I/O |
-| `tresse-crypto` | Crypto module trait and its three implementations |
+| `tresse-crypto` | Crypto module trait and its implementations |
+| `tresse-node` | Discovery and authentication between nodes of one account, composite paths, relay mode |
 | `tresse-stream` | Reliable streams for unstable links: rate control, freeze, instant restart, deadlines; native library interface |
 | `tresse-tcp` | TCP capture and termination, split proxy on client and anchor, back-pressure |
 | `tresse-adapt` | TUN/TAP, native link, classification, flow label, fragmentation, link profiles |
@@ -645,6 +724,7 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 | `tresse-ebpf` | eBPF programs of the fast path (TC, XDP) and shared map layouts |
 | `tresse-kplane` | Loader, slow path, and bridge between maps and the control plane |
 | `tresse-ffi` | C interface and Swift/Kotlin bindings |
+| `apps/ios`, `apps/android`, `apps/windows` | Native shells: tunnel extension or VPN service, settings, notifications. Kept as thin as possible |
 | `tresse-client` | Client daemon (OpenWrt, Linux, macOS) |
 | `tresse-pop` | PoP daemon, relay and anchor roles, session preservation |
 | `tresse-probe` | Collection: radio, position, Wi-Fi, per-link statistics, Speedify statistics |
@@ -659,19 +739,22 @@ The data path must stay correct if the control plane stops.
 
 ## 12. Milestones and exit criteria
 
-Durations are estimates. Each milestone ends with a measurement report in `docs/reports/`. Do not start a milestone before the previous one meets its criteria.
+Durations are estimates. Each milestone ends with a measurement report in `docs/reports/`. Do not start a milestone before the previous one meets its criteria. Client platforms come in a fixed order: **iOS, Android, Linux, Windows, OpenWrt**.
 
 | Milestone | Content | Exit criterion |
 |---|---|---|
-| M0 — Baseline (1–2 weeks) | `tresse-probe`, replayable traces, `netem` bench + replay, the instability stressor suite of section 4a, measurements of every baseline of section 1 | One replayable Paris–Bordeaux trace; complete baseline table, including every baseline's behaviour under each stressor |
-| M1 — Core and Linux/OpenWrt (4–6 weeks) | `tresse-proto`, `tresse-core`, Linux adapter, batched socket backend, single PoP, `wg-external` module; classes `RT` and `BULK`; detection, suspect path, reinjection | Perceived outage < 200 ms on the train trace; rerouting < 50 ms on the bench; no amplification possible |
-| M2 — Rerouting and throughput (2–3 months) | Cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class, `noise-wg` module | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
+| M0 — Baseline and harness (about 2 weeks) | Bench (`netem`, trace replay), the instability stressor suite of section 4a, command-line harness client on macOS and Linux, PoP skeleton; the three iOS spikes of section 1a; measurements of every baseline, on the bench and on the phone | Spikes conclusive; one replayable Paris–Bordeaux trace; complete baseline table, including behaviour under each stressor |
+| M1 — MVP: iOS client and Linux PoP (4–8 weeks) | Section 1a: `tresse-proto`, `tresse-core`, C interface, iOS packet tunnel extension, embedded WireGuard, Wi-Fi + cellular, classes `RT` and `BULK`, detection and suspect path; header fields for cooperating nodes reserved | The decision gate of section 1a; rerouting < 50 ms on the bench; no amplification possible; within the extension's memory ceiling |
+| M2 — Rerouting and throughput (2–3 months) | Reinjection, cross-path NACK, sliding-window FEC, per-path congestion control, `STRIPE` class | Latency and rerouting targets of section 1; stationary throughput ≥ 90 % of the sum |
 | M2b — TCP replacement (2–3 months) | `tresse` streams (on an existing QUIC stack or a minimal protocol, per Q27), split TCP proxy on client and anchor, freeze and instant restart, session preservation | Proxied TCP goodput above end-to-end CUBIC and BBR and above Speedify on unstable traces; no stall after an outage; bounded memory under back-pressure; semantics documented |
-| M3 — Kernel fast path and accelerated I/O (1–2 months) | XDP ingress relay; `RT` and `BULK` in eBPF on Linux with kernel WireGuard; slow path for the rest; AF_XDP backend; capability detection; DPDK backend on the PoP if the hardware allows | Conformance identical to the portable core; no ordinary packet in user space in kernel mode; measured gain in latency and CPU; clean fallback when an offload is missing |
-| M4 — Generic link layer (4–6 weeks) | Link service, fragmentation, protocol registry; native point-to-point profile; Ethernet profile (TAP, bridge, VLAN, broadcast control); native multipoint only if Q18 is conclusive | Native link carrying IPv4 and IPv6 on every platform; stable Ethernet bridge between router and PoP, DHCP and ARP working, no storm; a profile added without modifying the core |
-| M5 — Portability (1–2 months) | C interface, macOS client, iOS packet tunnel extension | Same core and same conformance tests on every platform; Wi-Fi + cellular aggregated on an iPhone |
-| M6 — Multi-PoP (1–2 months) | Ingress relays, anchor, warm standby, `POP_HANDOVER` | Stable egress address with two relays; anchor switch measured and documented |
-| M7 — Learned control plane (ongoing) | Outage predictor, contextual bandit, offline learning | p95 gain on unseen traces, with no p99 regression |
+| M3 — Android client (1–2 months) | VPN service, sockets bound per network, radio measurements, portal handling by the client (section 4b) | Same conformance tests as iOS; Wi-Fi + cellular aggregated; portals of known networks cleared by the client |
+| M4 — Linux client (about 1 month) | The harness hardened into a product client: TUN/TAP, service integration, kernel WireGuard as an optional crypto module | Conformance; daily use on a laptop with Wi-Fi and a tethered phone |
+| M4b — Kernel fast path and accelerated I/O (1–2 months) | XDP ingress relay; `RT` and `BULK` in eBPF on Linux with kernel WireGuard; AF_XDP backend; capability detection; DPDK on the PoP if the hardware allows | Conformance identical to the portable core; no ordinary packet in user space in kernel mode; measured gain in latency and CPU; clean fallback when an offload is missing |
+| M5 — Windows client (1–2 months) | Wintun adapter, interface binding, service and installer | Conformance; Wi-Fi + tethered phone aggregated |
+| M6 — OpenWrt router and cooperating nodes (2–3 months) | Router build on the reference device, portals handled by the router, stock multi-WAN coexistence; discovery, composite path and relay mode of section 4d | A phone behind the router keeps its session, does not double the router's redundancy, and continues without a break when it leaves the router's range |
+| M7 — Generic link layer (4–6 weeks) | Link service, fragmentation, protocol registry; native point-to-point profile; Ethernet profile; native multipoint only if Q18 is conclusive | Native link carrying IPv4 and IPv6 on every platform; stable Ethernet bridge between router and PoP; a profile added without modifying the core |
+| M8 — Multi-PoP (1–2 months) | Ingress relays, anchor, warm standby, `POP_HANDOVER` | Stable egress address with two relays; anchor switch measured and documented |
+| M9 — Learned control plane (ongoing) | Outage predictor, contextual bandit, offline learning. Position logging starts at M1, so the predictor can begin early | p95 gain on unseen traces, with no p99 regression |
 
 ## 13. Control plane
 
@@ -684,7 +767,7 @@ Imposed order, from most profitable to most speculative:
 
 Available context: position, speed, heading, cell, RSRP/SINR, time, Wi-Fi network type, remaining quota, current traffic class. Position sources behind a `PositionSource` interface: the train Wi-Fi portal's local API if it exists (to be verified), a phone companion app, a USB GPS receiver.
 
-The local API exposes state, metrics and an event stream (`outage_predicted`, `path_changed`, `portal_required`, `quota_low`, `pop_changed`). Companion apps (macOS menu bar, iOS) are out of scope; only their interface must be stabilised.
+The local API exposes state, metrics and an event stream (`outage_predicted`, `path_changed`, `portal_required`, `quota_low`, `pop_changed`). On phones the client app consumes this stream itself (notifications, status). A desktop companion (menu bar) is out of scope; only its interface must be stabilised.
 
 ## 14. Research plan
 
@@ -720,6 +803,8 @@ Each question has a hypothesis, an experiment, a success measure and an abandonm
 | Q26 | How much does replacing TCP on the unstable segment gain? | Streams that do not treat loss as congestion, freeze through outages and restart at a remembered rate deliver several times the goodput of end-to-end TCP at 1–2 % loss, and remove the post-outage stall | Unstable traces and the stressor suite; end-to-end CUBIC and BBR, QUIC end to end, MPTCP proxy, Speedify, and `tresse` streams; goodput, stall after outage, fairness towards other traffic | Clear goodput gain; stall after outage near zero; no harm to competing flows beyond an agreed bound | Gain within noise of BBR or QUIC end to end, or unfair behaviour that cannot be bounded |
 | Q27 | Build the reliable transport on an existing QUIC stack, or write a minimal one? | An existing stack with a custom rate controller and freeze logic is sufficient and far cheaper to maintain | Prototype on a Rust QUIC implementation; measure CPU and memory on the router, and whether freeze, instant restart and multipath recovery can be expressed | QUIC-based version meets the targets within the router's budget | It cannot express the outage behaviour, or costs too much on the router: write the minimal protocol |
 | Q28 | How far can captive portals be avoided altogether? | Passpoint and roaming federations cover a useful share of the networks actually visited; where they do not, accept-once replay covers almost all the rest | Inventory of the networks met on real trips: which offer Passpoint or a federation, which offer the standard portal API, which need a browser; success rate of replay over repeated visits; support in the router's Wi-Fi stack and on each operating system | A table per network type with the cheapest working method; share of sign-ins needing no user action | Passpoint is absent from the networks that matter and replay breaks too often: keep notification as the default |
+| Q29 | Can a phone app really use Wi-Fi and cellular together, reliably, from inside its tunnel? | Yes on both systems, with explicit interface binding and without forcing all traffic into the tunnel; the system's own assistance can be coexisted with | The M0 spikes on iOS, then the same on Android; long sessions, screen locked, low-power mode, network changes; interaction with the system's own use of cellular alongside Wi-Fi | Both paths usable simultaneously for hours, in the background, with no route leak | The system refuses or silently breaks one of the two paths: reduce the phone client to fast failover, or change the first platform |
+| Q30 | Do cooperating nodes remove double redundancy without hurting continuity? | With a composite path that advertises "already redundant", data overhead behind a router drops to the router's own, and leaving the router's range causes no session break | A phone behind a `tresse` router, with and without cooperation; overhead, latency, and behaviour when walking away | Overhead close to a single layer of redundancy; no break on leaving | The advertised properties are too stale to schedule on |
 
 Work to read and, where possible, reproduce before innovating: XLINK (reinjection driven by perceived quality), POLYCORN (cross-layer multipath on rail), the MPTCP study on high-speed trains, Peekaboo (learned scheduling), the QUIC-FEC work, the removal of FEC from gQUIC.
 
@@ -748,7 +833,9 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Mudi 7: kernel version, kernel WireGuard, TAP, `IFF_VNET_HDR`, UDP GSO/GRO, access to modem measurements, interaction with the stock multi-WAN, any vendor packet accelerator.
 - eBPF on the Mudi 7 and on PoPs: kernel version, JIT enabled, BTF, TC hook, XDP driver support, BPF timers, programmable queueing discipline.
 - Offloads: what each NIC and driver exposes (on the router, on the PoP, bare metal versus VM), AF_XDP zero-copy support, hardware timestamping, DPDK driver support, SR-IOV availability at the chosen host.
-- iOS: number of cellular lines active for data, memory ceiling of the tunnel extension, binding a socket to an interface, background behaviour.
+- iOS: number of cellular lines active for data; memory ceiling of the tunnel extension; binding flows to Wi-Fi and to cellular from inside the extension, and the options that forbid it; interference from the system's own use of cellular alongside Wi-Fi; background and low-power behaviour; local-network permission; conditions and delay for the hotspot-helper entitlement.
+- Android: binding sockets per network while a VPN service is active; keeping cellular up under Wi-Fi; clearing a captive portal from an app; radio measurements available to apps.
+- Windows: interface binding with Wintun, and what the Wi-Fi stack lets a service control.
 - macOS: layer-2 possibilities.
 - Networks: UDP NAT mapping lifetime per carrier; ports filtered on train Wi-Fi; position API of the train portal; the actual sign-in flow of each targeted portal and whether it can be completed without a browser; Passpoint and OpenRoaming support in the router's Wi-Fi stack and firmware, and their availability on the networks actually used; which system interfaces each operating system offers for hotspot authentication, and under what conditions.
 - Speedify: presence of the command line in the router version, format of its statistics.
@@ -769,5 +856,6 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Tailscale, UDP throughput in user space: https://tailscale.com/blog/quic-udp-throughput
 - Cloudflare WARP over MASQUE: https://blog.cloudflare.com/zero-trust-warp-with-a-masque/
 - Speedify command line: https://support.speedify.com/article/285-speedify-cli
+- Apple developer forums, to read before the iOS spikes: UDP over both Wi-Fi and cellular within a packet tunnel provider (https://developer.apple.com/forums/thread/692930); binding to the cellular interface (https://developer.apple.com/forums/thread/795079); system use of cellular alongside Wi-Fi and packet tunnels (https://developer.apple.com/forums/thread/860511); hotspot helper (https://developer.apple.com/documentation/networkextension/hotspot-helper).
 - RFCs: 8681 (sliding-window FEC), 6330 (RaptorQ), 8985 (RACK-TLP), 9221, 9298, 9484, 3550, 4271 (BGP-4), 8908 and 8910 (captive portals; numbers to be confirmed).
 - eBPF and I/O: Linux kernel documentation (`Documentation/bpf`, AF_XDP, `io_uring`), the `aya` project for Rust, DPDK documentation, BIRD and GoBGP for BGP. Locations to be looked up by Claude Code; not verified here.
