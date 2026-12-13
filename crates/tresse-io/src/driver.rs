@@ -406,11 +406,11 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     fn send_payload(&mut self, class: Class, flow_label: u16, payload: &[u8]) {
         let now = self.now();
         let ptype = self.crypto.payload_type();
-        if self
+        if let Err(e) = self
             .session
             .send(now, class, flow_label, ptype, payload, &mut self.outbox)
-            .is_err()
         {
+            tracing::debug!(error = ?e, ?class, len = payload.len(), "send dropped");
             self.stats.send_dropped += 1;
         }
         self.flush_outbox();
@@ -436,7 +436,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 }
             }
             Ok(Sealed::Nothing) => {}
-            Err(_) => self.stats.send_dropped += 1,
+            Err(e) => {
+                tracing::debug!(error = ?e, "crypto refused to seal");
+                self.stats.send_dropped += 1;
+            }
         }
     }
 
@@ -472,7 +475,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     });
                 }
             }
-            Err(_) => self.stats.rejected += 1,
+            Err(e) => {
+                tracing::debug!(error = ?e, from = %inbound.from, "datagram rejected");
+                self.stats.rejected += 1;
+            }
         }
         self.flush_outbox();
 
@@ -489,6 +495,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     }
                 }
                 Ok(Opened::Reply(n)) => {
+                    tracing::trace!(len = n, "crypto reply");
                     if let Some(reply) = opened.get(..n) {
                         self.send_payload(Class::Ctrl, 0, reply);
                     }
@@ -496,7 +503,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     self.drain_crypto(opened);
                 }
                 Ok(Opened::Nothing) => self.drain_crypto(opened),
-                Err(_) => self.stats.open_rejected += 1,
+                Err(e) => {
+                    tracing::debug!(error = ?e, len, "crypto refused to open");
+                    self.stats.open_rejected += 1;
+                }
             }
         }
         let mut items = items;

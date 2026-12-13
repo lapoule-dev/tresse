@@ -19,7 +19,10 @@ cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then echo "logs in $WORK"; else rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
-fail() { echo "FAIL: $*"; for f in "$WORK"/*.log; do echo "== $f"; tail -40 "$f"; done; exit 1; }
+fail() {
+  echo "FAIL: $*"
+  ip netns exec tc "$BIN/tresse-ctl" -s "$WORK/client.sock" status 2>&1 || true
+  for f in "$WORK"/*.log; do echo "== $f"; tail -40 "$f"; done; exit 1; }
 
 for n in $NS; do ip netns add "$n"; ip -n "$n" link set lo up; done
 link() { # ns1 if1 addr1 ns2 if2 addr2
@@ -90,6 +93,7 @@ pop = "10.2.0.2:51820"
 carrier = 208010
 TOML
 
+export RUST_LOG="${RUST_LOG:-info,tresse_io=debug}"
 ip netns exec tp "$BIN/tresse-pop" run -c "$WORK/pop.toml" > "$WORK/pop.log" 2>&1 &
 sleep 0.5
 ip netns exec tp "$(dirname "$0")/../../scripts/pop-nat.sh" tresse0 10.77.0.0/24 vi1
