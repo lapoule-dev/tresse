@@ -620,6 +620,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 .poll_timeout(now)
                 .map(|t| self.to_tokio(t))
                 .map_or(next_tick, |t| t.min(next_tick));
+            // Read the device only when a path can carry something: packets
+            // then wait in the device's queue instead of being sealed into
+            // nothing (a crypto handshake lost that way stalls for seconds).
+            let can_send = self.session.paths().any(|p| p.usable_for(Class::Ctrl));
 
             tokio::select! {
                 biased;
@@ -638,7 +642,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         }
                     }
                 }
-                r = device.recv(&mut dev_buf) => {
+                r = device.recv(&mut dev_buf), if can_send => {
                     match r {
                         Ok(n) => {
                             if let Some(pkt) = dev_buf.get(..n) {
