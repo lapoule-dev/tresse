@@ -38,11 +38,17 @@ pub struct Established {
     pub keys: SessionKeys,
     /// Static public key of the other side (the device's, on the PoP).
     pub peer_static: [u8; 32],
+    /// The device's handshake timestamp (microseconds of its wall clock).
+    /// The PoP accepts a device's handshake only if this is greater than the
+    /// last one it accepted from that device: a replayed first message is
+    /// refused, as WireGuard's TAI64N timestamp does.
+    pub timestamp: u64,
 }
 
 /// Device side.
 pub struct Initiator {
     state: snow::HandshakeState,
+    timestamp: u64,
 }
 
 impl core::fmt::Debug for Initiator {
@@ -52,18 +58,21 @@ impl core::fmt::Debug for Initiator {
 }
 
 impl Initiator {
-    /// Start a handshake; write the first message into `out` and return its length.
+    /// Start a handshake; write the first message into `out` and return its
+    /// length. `timestamp` must grow between handshakes of one device
+    /// (microseconds of the wall clock).
     pub fn start(
         local: &StaticKeypair,
         pop_public: &[u8; 32],
+        timestamp: u64,
         out: &mut [u8],
     ) -> Result<(Self, usize), HandshakeError> {
         let mut state = snow::Builder::new(PATTERN.parse()?)
             .local_private_key(&local.private)?
             .remote_public_key(pop_public)?
             .build_initiator()?;
-        let n = state.write_message(&[], out)?;
-        Ok((Self { state }, n))
+        let n = state.write_message(&timestamp.to_be_bytes(), out)?;
+        Ok((Self { state, timestamp }, n))
     }
 
     /// Read the PoP's answer and finish.
@@ -87,6 +96,7 @@ impl Initiator {
             session_id: u32::from_be_bytes(id),
             keys: SessionKeys { tx: i2r, rx: r2i },
             peer_static,
+            timestamp: self.timestamp,
         })
     }
 }
@@ -96,25 +106,33 @@ impl Initiator {
 pub struct Responder;
 
 impl Responder {
-    /// Answer a first message. `assign` picks the session id once the
-    /// device's static key is known (so a returning device keeps its id).
+    /// Answer a first message. `assign` sees the device's static key and
+    /// timestamp once they are authenticated, and returns the session id
+    /// (so a returning device keeps its id), or `None` to refuse the device
+    /// (unknown key, replayed timestamp): then nothing is sent.
     /// Returns the established session and the answer's length in `out`.
     pub fn respond(
         local: &StaticKeypair,
         message: &[u8],
-        assign: impl FnOnce(&[u8; 32]) -> u32,
+        assign: impl FnOnce(&[u8; 32], u64) -> Option<u32>,
         out: &mut [u8],
     ) -> Result<(Established, usize), HandshakeError> {
         let mut state = snow::Builder::new(PATTERN.parse()?)
             .local_private_key(&local.private)?
             .build_responder()?;
         let mut payload = [0u8; HANDSHAKE_MAX];
-        state
+        let n = state
             .read_message(message, &mut payload)
             .map_err(|_| HandshakeError::Rejected)?;
+        let timestamp = payload
+            .get(..8)
+            .filter(|_| n == 8)
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_be_bytes)
+            .ok_or(HandshakeError::Rejected)?;
         let mut peer_static = [0u8; 32];
         peer_static.copy_from_slice(state.get_remote_static().ok_or(HandshakeError::Rejected)?);
-        let session_id = assign(&peer_static);
+        let session_id = assign(&peer_static, timestamp).ok_or(HandshakeError::Rejected)?;
         let n = state.write_message(&session_id.to_be_bytes(), out)?;
         let (i2r, r2i) = session_mac_keys(state.get_handshake_hash());
         Ok((
@@ -122,6 +140,7 @@ impl Responder {
                 session_id,
                 keys: SessionKeys { tx: r2i, rx: i2r },
                 peer_static,
+                timestamp,
             },
             n,
         ))

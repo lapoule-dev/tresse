@@ -24,7 +24,9 @@ pub mod seq;
 
 pub use error::Error;
 pub use frame::{Chain, Frame, Frames, NodeId};
-pub use header::{Class, CompactHeader, Flags, Frag, Header, PacketKind, PayloadType, peek_kind};
+pub use header::{
+    Class, CompactHeader, Flags, Frag, Header, PacketKind, PayloadType, peek_kind, peek_session_id,
+};
 pub use hop::{HopEnvelope, HopFlags};
 
 /// Wire format version carried in the high nibble of the first byte.
