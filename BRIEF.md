@@ -118,7 +118,7 @@ It corresponds to M0 plus M1. **The MVP is a mesh with total bonding, running on
 
 - An iOS app with a packet tunnel extension: the Rust core behind a C interface, and a thin Swift shell.
 - An Android app with a VPN service: the same core behind the same interface, and a thin Kotlin shell; sockets bound per network.
-- **Mixed meshes.** iPhones and Android phones pool together over Wi-Fi Aware; interoperability between the two is part of the gate, not an afterthought.
+- **Mixed meshes.** iPhones and Android phones are meant to pool together. Over a shared access point this is part of the MVP. Over Wi-Fi Aware it is a goal, **not a gate criterion**: pairing and data paths between the two systems are reported broken at the time of writing (section 17a).
 - One PoP on a Paris VPS: Linux, Rust, user space, UDP.
 - An embedded user-space WireGuard library as the crypto module, on top of `tresse` (no kernel WireGuard on a phone).
 - The minimal authenticated header: path identifier, per-path sequence number, timestamp, MAC. Path validation and the anti-amplification cap, from day one.
@@ -146,6 +146,7 @@ FEC, reinjection, the TCP replacement, eBPF, hardware offload, layer 2, multi-Po
 2. **Coexistence with the system.** Recent iOS versions use cellular alongside Wi-Fi on their own. Establish whether this interferes with the tunnel's routes and how to coexist with it.
 3. **Memory.** Footprint of the core inside the extension against the system's ceiling.
 4. **Entitlement.** File the hotspot-helper entitlement request now: it is slow, and section 4b needs it later.
+0. **The decisive test, before any protocol code.** A bare packet tunnel extension on two iPhones that holds (a) a Wi-Fi Aware link and (b) a link through a shared access point to the other phone, exchanges a keepalive every few seconds, and relays a test flow to its cellular link — for one hour, screen locked, on battery and then on mains, in normal and in low-power mode. Record when each link drops and why. Documentary evidence leans against local links surviving a locked screen (section 17a); the MVP's shape on iOS depends on this result.
 5. **Lending phone.** A phone relaying another device's packets from the local network to its cellular link, for an hour, screen locked: is it allowed, and does it survive the system's background limits?
 6. **Peer-to-peer Wi-Fi (gating for the first local link).** Can the tunnel extension, or the app on its behalf, hold peer-to-peer Wi-Fi links to several paired phones while cellular carries traffic, in the background? How many peers at once, and with what jitter? Does forwarding between two peer-to-peer links work on a device in transit? If the answer is no, the MVP falls back to the shared access point.
 7. **USB pooling.** Several phones tethered by USB to the harness computer through a hub, on macOS and on Linux: are they all enumerated as usable interfaces at once, and how many?
@@ -988,6 +989,41 @@ Research deliverables: a documented trace set, a reproducible simulator, compara
 - Networks: UDP NAT mapping lifetime per carrier; ports filtered on train Wi-Fi; position API of the train portal; the actual sign-in flow of each targeted portal and whether it can be completed without a browser; Passpoint and OpenRoaming support in the router's Wi-Fi stack and firmware, and their availability on the networks actually used; which system interfaces each operating system offers for hotspot authentication, and under what conditions.
 - Speedify: presence of the command line in the router version, format of its statistics.
 - Implementations: anti-replay window and maintenance state of boringtun and GotaTun; maturity of the Multipath QUIC stacks used as baselines.
+
+## 17a. Documentary findings on background local links (December 2026)
+
+From vendor documentation and developer forums; none of this replaces the tests of section 1a.
+
+**iOS — established**
+
+- A packet tunnel extension runs in the background for as long as the VPN is up. Paths to the PoP over Wi-Fi and cellular raise no objection of principle.
+- Packet tunnel providers always have local-network access, independently of the permission granted to the app.
+- Wi-Fi Aware **from the app** does not survive: connections close when the app is suspended, the framework does nothing to prevent suspension, idle connections are closed after a few minutes, and there is no state restoration. Any Wi-Fi Aware link must therefore live in a process that keeps running, and must carry keepalives.
+- Wi-Fi Aware needs iOS 26 and an iPhone 12 or later; pairing goes through a system interface, per pair.
+
+**iOS — open or worrying**
+
+- Wi-Fi Aware **from inside the tunnel extension** is not documented either way. This is the decisive unknown.
+- A 2024 report on the older peer-to-peer Wi-Fi: links held by a packet tunnel dropped when the screen locked, and the extension could not discover peers. Apple's support answered that no current API covered this, and that infrastructure Wi-Fi is typically dropped on screen lock, background services being expected to use cellular. **The shared-access-point fallback is exposed to the same behaviour.**
+- Wi-Fi Aware between iOS and Android: pairing completes on the Android side but no data path is established; no fix confirmed. Pairings between iPhones are also reported to be lost after a while.
+- Apple supports packet tunnel providers for VPN use only: expect no vendor help on relaying.
+
+**Android**
+
+- A VPN service promoted to the foreground runs indefinitely; binding a socket to a given network is a supported operation.
+- No background restriction is documented for Wi-Fi Aware, but it can become unavailable at any time (Wi-Fi off; on some devices, hotspot or Wi-Fi Direct in use), and all sessions must then be discarded and rebuilt.
+- The number of simultaneous data paths is device-dependent and exposed by the system; query it rather than assume it.
+
+**Store acceptance (iOS)**
+
+- VPN apps must use the system VPN interfaces and be published by an organisation account, with a privacy policy that forbids selling or disclosing user data.
+- Precedent: Speedify ships on the App Store with cellular sharing between users on one Wi-Fi network.
+- Risks: repeated rejections under the VPN guideline are reported even by publishers who believe they comply; relaying for strangers and multi-hop meshes have no precedent. Submit early with the simplest perimeter (one account, shared access point) and widen afterwards.
+
+**Consequences**
+
+- If local links do not survive a locked screen on iOS, pooling on iOS works only with the phone in use or on mains, and Android carries background meshing. Say so in the product rather than hide it.
+- Design every local link to be lost and rebuilt at any moment; tokens and reconnection (section 4d) already assume it.
 
 ## 18. References
 
