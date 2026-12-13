@@ -5,8 +5,12 @@ use core::time::Duration;
 /// Configuration of a path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathConfig {
-    /// Interval between `PATH_STATUS` frames (BRIEF: 10–20 ms).
+    /// Interval between `PATH_STATUS` frames while data flows (BRIEF: 10–20 ms).
     pub feedback_interval: Duration,
+    /// Interval between `PATH_STATUS` frames on an idle path (ADR 0001).
+    pub idle_feedback_interval: Duration,
+    /// A path is active while data was sent or received on it this recently.
+    pub active_window: Duration,
     /// A path is suspect after this many expected inter-arrival intervals without reception.
     pub suspect_intervals: u32,
     /// Lower bound of the silence that makes a path suspect.
@@ -14,11 +18,11 @@ pub struct PathConfig {
     /// Rise of one-way delay above its minimum that makes a path suspect,
     /// unless four times the delay variation is larger.
     pub delay_shift: Duration,
-    /// Silence after which a suspect path goes to standby.
+    /// Time in `Suspect` after which the path goes to standby.
     pub standby_after: Duration,
     /// Silence after which a path is closed.
     pub close_after: Duration,
-    /// Interval between probes on a suspect or standby path.
+    /// Interval between probes on a standby path that has traffic to carry.
     pub probe_interval: Duration,
     /// Retransmission interval of an unanswered `PATH_CHALLENGE`.
     pub challenge_interval: Duration,
@@ -28,8 +32,6 @@ pub struct PathConfig {
     pub warmup_rt: u8,
     /// RTT assumed before the first sample.
     pub initial_rtt: Duration,
-    /// Number of sent packets remembered for loss and RTT accounting.
-    pub sent_history: usize,
     /// Packets with a higher number acknowledged before a packet is declared lost.
     pub reorder_threshold: u32,
 }
@@ -38,6 +40,8 @@ impl Default for PathConfig {
     fn default() -> Self {
         Self {
             feedback_interval: Duration::from_millis(20),
+            idle_feedback_interval: Duration::from_secs(1),
+            active_window: Duration::from_secs(1),
             suspect_intervals: 3,
             suspect_floor: Duration::from_millis(15),
             delay_shift: Duration::from_millis(60),
@@ -48,7 +52,6 @@ impl Default for PathConfig {
             warmup_bulk: 2,
             warmup_rt: 5,
             initial_rtt: Duration::from_millis(100),
-            sent_history: 1024,
             reorder_threshold: 3,
         }
     }
