@@ -886,7 +886,7 @@ The data path must stay correct if the control plane stops.
 
 ## 12. Milestones and exit criteria
 
-The pull-request sequence leading to the MVP (M0 and M1), with its gates, is in [ROADMAP.md](ROADMAP.md). Follow it in order.
+The pull-request sequence leading to the MVP (M0 and M1), with its gates, is in [ROADMAP.md](ROADMAP.md). Follow it in order: the core, then Linux only (client and PoP), then the iOS mesh, then Android.
 
 Durations are estimates. Each milestone ends with a measurement report in `docs/reports/`. Do not start a milestone before the previous one meets its criteria. Client platforms come in a fixed order: **iOS and Android together in the MVP, then Linux, Windows, OpenWrt**.
 
