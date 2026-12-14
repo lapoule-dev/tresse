@@ -190,6 +190,10 @@ impl PayloadType {
     pub const ETHERNET: PayloadType = PayloadType(3);
     /// A complete tresse packet of another node (composite path).
     pub const TRESSE: PayloadType = PayloadType(4);
+    /// Stream frames sealed by the stream AEAD (ADR 0010).
+    pub const STREAM: PayloadType = PayloadType(5);
+    /// Stream frames in clear (`null` crypto module).
+    pub const STREAM_CLEAR: PayloadType = PayloadType(6);
 }
 
 /// Full 32-byte header.

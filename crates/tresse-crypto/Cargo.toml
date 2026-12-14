@@ -14,6 +14,7 @@ tresse-core = { path = "../tresse-core" }
 boringtun = { version = "0.7.1", default-features = false }
 snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
 blake2 = "0.10"
+chacha20poly1305 = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 proptest = "1"
