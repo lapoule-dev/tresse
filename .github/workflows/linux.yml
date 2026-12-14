@@ -89,6 +89,8 @@ jobs:
         run: sudo -E tests/e2e/netns.sh target/release wireguard
       - name: WireGuard interoperability
         run: sudo -E tests/e2e/wg-interop.sh target/release/examples/wg_peer
+      - name: Interface pooling (plug, unplug, replug)
+        run: sudo -E tests/e2e/hotplug.sh target/release wireguard
 
   # Test bench and gate B (roadmap PR 9): every scenario in every mode under
   # netem; the report goes to the job summary and as an artifact.
