@@ -125,6 +125,7 @@ struct Setup {
     client_dev: MemPeer,
     pop_dev: MemPeer,
     links: Vec<Link>,
+    pop_addr: SocketAddr,
 }
 
 async fn setup<C: CryptoModule + Send + 'static>(client_crypto: C, pop_crypto: C) -> Setup {
@@ -176,6 +177,7 @@ async fn setup_with_delays<C: CryptoModule + Send + 'static>(
         client_dev: client_peer,
         pop_dev: pop_peer,
         links,
+        pop_addr,
     }
 }
 
@@ -378,4 +380,41 @@ async fn early_packet_waits_for_a_path() {
         .unwrap();
     assert_eq!(seq_of(&got), 7);
     assert_eq!(client.stats().await.unwrap().send_dropped, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_path_closes_at_once_and_a_new_one_opens() {
+    let mut s = setup(NullModule, NullModule).await;
+    exchange(&mut s).await;
+    s.client.remove_path(0).await.unwrap();
+    let st = s.client.stats().await.unwrap();
+    let p0 = st.paths.iter().find(|p| p.path_id == 0).unwrap();
+    assert_eq!(p0.state, PathState::Closed);
+    // Traffic goes on over path 1.
+    s.client_dev.tx.send(packet(9000, 3)).await.unwrap();
+    let got = timeout(Duration::from_secs(2), s.pop_dev.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq_of(&got), 3);
+
+    // The interface comes back: a fresh socket and a fresh path id.
+    let pop_addr = s.pop_addr;
+    let l = link_with_delay(pop_addr, Duration::ZERO).await;
+    let sock = Arc::new(bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap());
+    let socket = s.client.add_socket(sock).await.unwrap();
+    assert_eq!(socket, 0, "the released socket index is reused");
+    let binding = PathBinding {
+        socket,
+        remote: Some(l.addr),
+        learn: false,
+    };
+    s.client
+        .add_path(2, binding, PathMeta { carrier: 208_002 })
+        .await
+        .unwrap()
+        .unwrap();
+    wait_active(&s.client, 2).await;
+    s.client.shutdown().await;
+    s.pop.shutdown().await;
 }

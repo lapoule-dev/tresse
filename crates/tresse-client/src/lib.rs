@@ -9,11 +9,14 @@
 //!   `0.0.0.0/1` and `128.0.0.0/1` to send everything, as `wg-quick` does,
 //!   which leaves each interface's own default route for the bound sockets.
 //! - `tresse-ctl status` reads the path table from a Unix control socket.
+//! - With a `[usb]` section, phones tethered over USB are detected while
+//!   the client runs and pooled as extra paths (`usb`).
 
 pub mod config;
 pub mod control;
 #[cfg(target_os = "linux")]
 mod daemon;
+pub mod usb;
 
 pub use config::{ClientConfig, PathConfig};
 #[cfg(target_os = "linux")]
