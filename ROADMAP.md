@@ -57,7 +57,7 @@ These tests need two iPhones, a developer account and a person to run them; they
 | 8 | `feat/client` | `tresse-client` for Linux: TUN, N interface-bound paths, routes and MSS clamping, minimal `tresse-ctl`; end-to-end test in network namespaces | Traffic crosses the tunnel; one link cut without losing the session, in CI |
 | 9 | `feat/bench` | `tresse-bench`: `netem` scenarios, trace replay, plain WireGuard baseline, RTP-like probe for perceived outage | Baseline table produced by one command |
 | 9b | `feat/rate-control` | Per-path rate control and priority of interactive over bulk at the sockets (the two misses of PR 8: bulk recovery after a cut, interactive loss under saturation) | The bench shows both improved against PR 9's numbers |
-| 10 | `feat/usb-pooling` | USB pooling on the Linux client: tethered phones detected and used as paths | Several tethered phones used at once; count per host recorded |
+| 10 | `feat/usb-pooling` | USB pooling on the Linux client: tethered phones detected and used as paths, hot-plugged and unplugged while the client runs (ADR 0008) | Several tethered phones used at once; count per host recorded |
 
 **Gate B.** Rerouting under 50 ms under `netem`. Report `docs/reports/gate-b.md`.
 
