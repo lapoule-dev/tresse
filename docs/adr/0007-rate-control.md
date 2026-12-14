@@ -57,9 +57,26 @@ The core must stay `no_std`, without allocation or floating point
   30 ms RTT) and Cubic took seconds to climb back; bulk averaged
   14.5 Mbit/s over 3 s in the CI namespace test.
 
+- **Start-up gain (BBR's STARTUP, adapted).** tresse does not originate
+  bulk: it relays an inner sender (TCP) that doubles its rate every RTT in
+  slow start, while the delivery rate the peer measures arrives about two
+  RTTs late. With a gain of 2 the window fell behind and refused packets,
+  which TCP read as congestion. Each path therefore starts with a gain of
+  4 (`startup_gain_pct`, BBR uses 2.89 for a sender it controls) and
+  drops to 2 once the bandwidth estimate stops growing by 25 % over three
+  rounds, or when loss exceeds 2 % (BBRv2). A round lasts min RTT + one
+  feedback interval. Only rounds where bytes in flight reached half the
+  window count: an idle or self-limited sender says nothing about the
+  link. A path back in service, or whose estimate grows again by 25 %,
+  re-enters start-up.
+
 ## Consequences
 
-- Memory stays bounded: four integers per path, no queue.
+- Memory stays bounded: a few integers per path, no queue.
+- During start-up a link's buffer can hold up to about three
+  bandwidth-delay products of bulk before the plateau is detected: a
+  short burst of queueing delay for bulk, never for interactive traffic,
+  which is duplicated on the best paths.
 - A path that bulk left is still measured by interactive duplicates and
   feedback; its loss estimate decays only through those. A path that
   carries nothing at all keeps its last loss estimate until it does.

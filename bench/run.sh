@@ -14,7 +14,7 @@ BIN="$(cd "$1" && pwd)"; OUT="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODES="${MODES:-tresse-null tresse-wg wg-only}"
 DURATION="${DURATION:-10}"; EVENT_AT="${EVENT_AT:-3}"; BULK_RATE="${BULK_RATE:-20M}"
-ALL_SCENARIOS="steady cut-a burst-loss delay-jump shared-cut flap trace-train"
+ALL_SCENARIOS="steady cut-a burst-loss delay-jump shared-cut flap trace-train cap cap-cut-a loss-ramp loss-both"
 SCENARIOS="${*:-$ALL_SCENARIOS}"
 NS="tc tp ti"
 export RUST_LOG="${RUST_LOG:-warn}"
@@ -27,8 +27,22 @@ declare -A DESC=(
   [shared-cut]="both links cut for 1 s at ${EVENT_AT} s (outage of a shared carrier), then restored"
   [flap]="link A down 0.5 s in every second from ${EVENT_AT} s"
   [trace-train]="link A follows bench/traces/train.csv (delay, loss, one 800 ms outage) from ${EVENT_AT} s"
+  [cap]="links capped at 30 Mbit/s (A) and 15 Mbit/s (B), ~100 ms of buffer; bulk unbounded: the sum is 45"
+  [cap-cut-a]="capped links; link A cut at ${EVENT_AT} s, for good; bulk unbounded: 15 Mbit/s left"
+  [loss-ramp]="capped links; link A random loss steps 0, 1, 2, 5, 10, 20, 10, 5, 2, 0 % every 0.7 s from ${EVENT_AT} s; bulk unbounded"
+  [loss-both]="capped links with random loss on both for the whole run: 3 % on A, 1 % on B; bulk unbounded"
 )
-NEEDS_NETEM="burst-loss delay-jump trace-train"
+NEEDS_NETEM="burst-loss delay-jump trace-train cap cap-cut-a loss-ramp loss-both"
+
+# Link shapes. Uncapped links have delay only: their capacity is the CPU's.
+# Capped links model cellular links: a rate and a FIFO buffer (netem's limit
+# counts packets held for the delay as well, hence ~delay + 100 ms).
+UNCAPPED_A="delay 15ms 2ms"; UNCAPPED_B="delay 25ms 3ms"
+CAPPED_A="delay 15ms 2ms rate 30mbit limit 300"; CAPPED_B="delay 25ms 3ms rate 15mbit limit 160"
+base_a() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo "$CAPPED_A" ;; *) echo "$UNCAPPED_A" ;; esac; }
+base_b() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo "$CAPPED_B" ;; *) echo "$UNCAPPED_B" ;; esac; }
+# Offered bulk: unbounded (iperf3 -b 0) on capped links, BULK_RATE elsewhere.
+bulk_rate() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo 0 ;; *) echo "$BULK_RATE" ;; esac; }
 
 teardown() {
   set +e
@@ -47,7 +61,9 @@ probe_netem() {
   ip netns del nt
 }
 
-topology() {
+topology() { # scenario
+  local a b; a="$(base_a "$1")"; b="$(base_b "$1")"
+  [ "$1" = loss-both ] && { a="$a loss 3%"; b="$b loss 1%"; }
   for n in $NS; do ip netns add "$n"; ip -n "$n" link set lo up; done
   mk() { ip link add "$2" netns "$1" type veth peer name "$5" netns "$4"
          ip -n "$1" addr add "$3" dev "$2"; ip -n "$1" link set "$2" up
@@ -57,8 +73,8 @@ topology() {
   mk tp vi1 192.0.2.1/24 ti vi0 192.0.2.2/24
   ip -n ti route add default via 192.0.2.1
   if [ "$HAVE_NETEM" = 1 ]; then
-    netem tc va0 "delay 15ms 2ms"; netem tp va1 "delay 15ms 2ms"
-    netem tc vb0 "delay 25ms 3ms"; netem tp vb1 "delay 25ms 3ms"
+    netem tc va0 "$a"; netem tp va1 "$a"
+    netem tc vb0 "$b"; netem tp vb1 "$b"
   fi
 }
 netem() { # ns dev "params": add or change the root netem qdisc
@@ -163,10 +179,14 @@ event() { # scenario: runs in the background, from EVENT_AT
     flap) for _ in $(seq 1 $((DURATION - EVENT_AT))); do
             link_a cut; sleep 0.5; link_a uncut; sleep 0.5; done ;;
     trace-train) replay "$ROOT/bench/traces/train.csv" ;;
+    cap|loss-both) ;;
+    cap-cut-a) link_a cut ;;
+    loss-ramp) for l in 0 1 2 5 10 20 10 5 2 0; do
+                 link_a netem_set "$CAPPED_A loss ${l}%"; sleep 0.7; done ;;
   esac
 }
 netem_burst() { netem "$1" "$2" "delay 15ms 2ms loss gemodel 5% 20% 100% 0%"; }
-netem_base_a() { netem "$1" "$2" "delay 15ms 2ms"; }
+netem_base_a() { netem "$1" "$2" "$UNCAPPED_A"; }
 netem_jump() { netem "$1" "$2" "delay 300ms 5ms"; }
 replay() { # trace file
   local prev=0
@@ -181,7 +201,7 @@ netem_set() { netem "$2" "$3" "$1"; }
 run_one() { # scenario mode
   local s="$1" m="$2" dir="$OUT/$1__$2" work
   mkdir -p "$dir"; work="$(mktemp -d)"
-  topology
+  topology "$s"
   case "$m" in
     tresse-null) start_tresse "$work" null ;;
     tresse-wg) start_tresse "$work" wireguard ;;
@@ -194,7 +214,7 @@ run_one() { # scenario mode
   local recv=$!
   sleep 0.3
   # Bounded: over a dead path (the baseline after a cut) TCP never ends.
-  timeout $((DURATION + 5)) ip netns exec tc iperf3 -c 192.0.2.2 -t "$DURATION" -b "$BULK_RATE" -J \
+  timeout $((DURATION + 5)) ip netns exec tc iperf3 -c 192.0.2.2 -t "$DURATION" -b "$(bulk_rate "$s")" -J \
     > "$dir/iperf.json" 2>/dev/null &
   local bulk=$!
   event "$s" &
@@ -226,7 +246,7 @@ done
   echo "# tresse bench"
   echo
   if [ "$HAVE_NETEM" = 1 ]; then
-    echo "Links: A 15 ± 2 ms, B 25 ± 3 ms one way (netem). Background bulk: one TCP flow at $BULK_RATE. Probe: 160 B at 50 Hz, DSCP EF. ${DURATION} s per run."
+    echo "Links: A 15 ± 2 ms, B 25 ± 3 ms one way (netem); uncapped, except in cap, cap-cut-a, loss-ramp and loss-both (A 30 Mbit/s, B 15 Mbit/s). Background bulk: one TCP flow at $BULK_RATE, unbounded on capped links. Probe: 160 B at 50 Hz, DSCP EF. ${DURATION} s per run."
   else
     echo "No netem in this kernel: links add no delay; scenarios skipped:${SKIPPED:- none}. Background bulk: one TCP flow at $BULK_RATE. Probe: 160 B at 50 Hz, DSCP EF."
   fi
