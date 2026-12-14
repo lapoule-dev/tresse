@@ -46,7 +46,8 @@ pub struct PathConfig {
     /// the link's capacity.
     pub cwnd_gain: u32,
     /// Window of the bandwidth estimate (maximum of the delivery rates the
-    /// peer reported).
+    /// peer reported). Short, as cellular capacity moves within a second
+    /// (`docs/reports/streams.md`).
     pub bandwidth_window: Duration,
     /// Window of the minimum RTT.
     pub min_rtt_window: Duration,
@@ -96,7 +97,7 @@ impl Default for PathConfig {
             reorder_threshold: 3,
             min_cwnd: 256 * 1024,
             cwnd_gain: 2,
-            bandwidth_window: Duration::from_secs(2),
+            bandwidth_window: Duration::from_secs(1),
             min_rtt_window: Duration::from_secs(10),
             startup_gain_pct: 400,
             startup_growth_pct: 125,

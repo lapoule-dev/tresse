@@ -293,6 +293,17 @@ impl World {
         payload: &[u8],
         tag: u32,
     ) -> Result<u8, tresse_core::SessionError> {
+        self.send_tagged_with(to_pop, payload, tag, false)
+    }
+
+    /// As `send_tagged`; `urgent` sends a copy on a second path.
+    pub fn send_tagged_with(
+        &mut self,
+        to_pop: bool,
+        payload: &[u8],
+        tag: u32,
+        urgent: bool,
+    ) -> Result<u8, tresse_core::SessionError> {
         let mut out = Out::default();
         let now = self.now;
         let s = if to_pop {
@@ -300,7 +311,11 @@ impl World {
         } else {
             &mut self.pop
         };
-        let r = s.send_tagged(now, 0, PayloadType::TRESSE, payload, tag, &mut out);
+        let r = if urgent {
+            s.send_tagged_urgent(now, 0, PayloadType::TRESSE, payload, tag, &mut out)
+        } else {
+            s.send_tagged(now, 0, PayloadType::TRESSE, payload, tag, &mut out)
+        };
         self.enqueue(to_pop, out);
         r
     }

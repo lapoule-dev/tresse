@@ -192,3 +192,24 @@ fn refuses_beyond_its_slots() {
         })
     );
 }
+
+#[test]
+fn only_a_resent_head_is_urgent() {
+    let mut a = S::new(Side::Initiator, cfg(), Heap).unwrap();
+    let id = a.open(Addr::v4([192, 0, 2, 1], 80)).unwrap();
+    a.write(id, &[7u8; 5000]).unwrap();
+    let mut buf = [0u8; 1500];
+    let mut sent = Vec::new();
+    while let Some(t) = a.poll_transmit(&mut buf) {
+        assert!(!t.urgent, "a first transmission is never urgent");
+        sent.push(t.tag);
+    }
+    // The second payload is lost: not the head, not urgent.
+    a.on_outcome(sent[1], false);
+    let t = a.poll_transmit(&mut buf).unwrap();
+    assert!(!t.urgent);
+    // The first payload, the head, is lost: its resend is urgent.
+    a.on_outcome(sent[0], false);
+    let t = a.poll_transmit(&mut buf).unwrap();
+    assert!(t.urgent);
+}

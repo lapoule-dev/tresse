@@ -21,7 +21,7 @@ The core must stay `no_std`, without allocation or floating point
 - **A window per path, for bulk only.** `cwnd = cwnd_gain × bandwidth ×
   (min RTT + feedback interval)`, at least `min_cwnd` (256 KiB). The
   bandwidth is the maximum of the delivery rates the peer reported in
-  `PATH_STATUS` over `bandwidth_window` (2 s); the min RTT is the minimum
+  `PATH_STATUS` over `bandwidth_window` (2 s, 1 s since PR 10b: see ADR 0009); the min RTT is the minimum
   over `min_rtt_window` (10 s). The feedback interval is added because
   bytes are acknowledged by `PATH_STATUS`, not per packet. `cwnd_gain = 2`
   lets the rate exceed the last measure and find the capacity. This is the
