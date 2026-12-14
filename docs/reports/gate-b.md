@@ -2,6 +2,49 @@
 
 Produced by `sudo bench/run.sh <bin-dir> <out-dir>` (one command), in CI on every pull request (job `bench`, report in the job summary and as an artifact).
 
+## CI under netem (reference)
+
+GitHub runner ubuntu-24.04. Links A 15 ± 2 ms, B 25 ± 3 ms one way. Background
+bulk: one TCP flow at 20 Mbit/s. Probe: 160 B at 50 Hz, DSCP EF. 10 s per run.
+
+| Scenario | Mode | Interactive loss | Longest burst | Perceived outage | Delay p50 / p99 | Bulk min / mean (Mbit/s) |
+|---|---|---|---|---|---|---|
+| burst-loss | tresse-null | 0.00 % | 0 | 14 ms | 15.4 / 27.2 ms | 5 / 14 |
+| burst-loss | tresse-wg | 0.00 % | 0 | 15 ms | 15.4 / 27.9 ms | 3 / 12 |
+| burst-loss | wg-only | 7.60 % | 12 | 240 ms | 15.4 / 17.5 ms | 0 / 20 |
+| cut-a | tresse-null | 0.00 % | 0 | 6 ms | 23.9 / 28.0 ms | 16 / 20 |
+| cut-a | tresse-wg | 0.00 % | 0 | 11 ms | 23.8 / 28.3 ms | 19 / 20 |
+| cut-a | wg-only | 70.00 % | 350 | 7000 ms | 15.5 / 17.8 ms | 0 / 6 |
+| delay-jump | tresse-null | 0.00 % | 0 | 13 ms | 23.9 / 28.0 ms | 20 / 20 |
+| delay-jump | tresse-wg | 0.00 % | 0 | 8 ms | 24.1 / 28.2 ms | 19 / 20 |
+| delay-jump | wg-only | 1.80 % | 3 | 285 ms | 297.8 / 304.9 ms | 0 / 16 |
+| flap | tresse-null | 0.00 % | 0 | 13 ms | 16.8 / 28.0 ms | 19 / 20 |
+| flap | tresse-wg | 0.00 % | 0 | 14 ms | 16.8 / 27.9 ms | 19 / 20 |
+| flap | wg-only | 36.40 % | 26 | 520 ms | 15.3 / 17.5 ms | 0 / 6 |
+| shared-cut | tresse-null | 10.40 % | 52 | 1052 ms | 15.0 / 17.1 ms | 0 / 20 |
+| shared-cut | tresse-wg | 10.40 % | 52 | 1055 ms | 15.2 / 17.1 ms | 0 / 20 |
+| shared-cut | wg-only | 10.20 % | 51 | 1019 ms | 15.4 / 18.0 ms | 5 / 20 |
+| steady | tresse-null | 0.00 % | 0 | 4 ms | 15.0 / 17.0 ms | 20 / 20 |
+| steady | tresse-wg | 0.00 % | 0 | 4 ms | 14.9 / 17.1 ms | 20 / 20 |
+| steady | wg-only | 0.00 % | 0 | 5 ms | 15.3 / 17.5 ms | 20 / 20 |
+| trace-train | tresse-null | 0.00 % | 0 | 8 ms | 23.6 / 27.9 ms | 20 / 20 |
+| trace-train | tresse-wg | 0.00 % | 0 | 7 ms | 24.1 / 28.0 ms | 20 / 20 |
+| trace-train | wg-only | 9.40 % | 42 | 840 ms | 31.6 / 250.3 ms | 4 / 12 |
+
+**Gate B met**: perceived outage when link A is cut, 6 ms (null) and 11 ms
+(WireGuard); no interactive packet lost in any single-link scenario.
+
+- Interactive traffic: no loss in burst loss, delay jump, flapping or the
+  train trace, where plain WireGuard loses up to 36 % and stalls up to
+  840 ms. Its delay follows the better link (p50 15 ms with both links,
+  24 ms on link B alone).
+- **Not met — bulk under burst loss**: the bulk flow stays pinned on link A
+  while it loses ~25 % in bursts (the path is not declared suspect: packets
+  still arrive). Mean 12–14 Mbit/s of the 20 asked, minimum 3–5. Rerouting
+  bulk on loss, not only on silence, belongs to PR 9b (rate control).
+- Shared outage of both links (1 s): tresse resumes ~35 ms after plain
+  WireGuard, and the bulk flow drops to 0 for one interval.
+
 ## Development container (no netem: no link delay; netem scenarios skipped)
 
 | Scenario | Mode | Interactive loss | Longest burst | Perceived outage | Delay p50 / p99 | Bulk min / mean (Mbit/s) |
@@ -41,5 +84,3 @@ Scenarios:
 - **Shared outage of both links for 1 s**: nothing can carry traffic; tresse
   resumes 20–65 ms after the links return, like plain WireGuard. Expected:
   path diversity does not help against a common cut (BRIEF section 5).
-- The CI run under netem (15 and 25 ms links, burst loss, delay jump, train
-  trace) is the reference for gate B; its table is added below once merged.
