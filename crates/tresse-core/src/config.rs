@@ -50,6 +50,15 @@ pub struct PathConfig {
     pub bandwidth_window: Duration,
     /// Window of the minimum RTT.
     pub min_rtt_window: Duration,
+    /// Window gain during start-up, in percent (ADR 0007): high enough to
+    /// keep up with an inner TCP doubling its rate every RTT while the
+    /// delivery rate we measure lags by about two RTTs.
+    pub startup_gain_pct: u32,
+    /// Growth of the bandwidth estimate over one round, in percent, below
+    /// which the round counts towards the plateau.
+    pub startup_growth_pct: u32,
+    /// Window-limited rounds without that growth that end start-up.
+    pub startup_rounds: u8,
 }
 
 impl Default for PathConfig {
@@ -74,6 +83,9 @@ impl Default for PathConfig {
             cwnd_gain: 2,
             bandwidth_window: Duration::from_secs(2),
             min_rtt_window: Duration::from_secs(10),
+            startup_gain_pct: 400,
+            startup_growth_pct: 125,
+            startup_rounds: 3,
         }
     }
 }

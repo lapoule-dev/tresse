@@ -176,6 +176,17 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     /// Windowed minimum RTT (0: no sample yet), and when it was set.
     min_rtt_us: u64,
     min_rtt_at: Instant,
+    /// Start-up (ADR 0007): the window uses `startup_gain_pct` until the
+    /// bandwidth estimate stops growing over window-limited rounds.
+    startup: bool,
+    /// Estimate at the last round that grew it.
+    full_bw_kbps: u32,
+    /// Window-limited rounds since the estimate last grew.
+    plateau_rounds: u8,
+    round_end: Instant,
+    /// Bytes in flight reached half the window this round: the inner
+    /// sender, not its own demand, was what limited the rate.
+    round_full: bool,
     rtt: RttEstimator,
 
     // Receive side.
@@ -227,6 +238,11 @@ impl<const H: usize, const R: usize> Path<H, R> {
             bandwidth_at: now,
             min_rtt_us: 0,
             min_rtt_at: now,
+            startup: true,
+            full_bw_kbps: 0,
+            plateau_rounds: 0,
+            round_end: now,
+            round_full: false,
             rtt: RttEstimator::new(cfg.initial_rtt),
             replay: ReplayWindow::default(),
             rx_ranges: RxRanges::default(),
@@ -325,7 +341,54 @@ impl<const H: usize, const R: usize> Path<H, R> {
             .saturating_add(micros(self.cfg.feedback_interval));
         // kbit/s × µs / 8000 = bytes.
         let bdp = u64::from(self.bandwidth_kbps).saturating_mul(span) / 8_000;
-        bdp.saturating_mul(u64::from(self.cfg.cwnd_gain)).max(floor)
+        let gain_pct = if self.startup {
+            self.cfg.startup_gain_pct
+        } else {
+            self.cfg.cwnd_gain.saturating_mul(100)
+        };
+        (bdp.saturating_mul(u64::from(gain_pct)) / 100).max(floor)
+    }
+
+    /// Whether the path is in start-up (ADR 0007).
+    pub fn in_startup(&self) -> bool {
+        self.startup
+    }
+
+    /// End of a round of `min RTT + feedback interval` (at least two
+    /// feedback intervals): decide start-up from the bandwidth estimate.
+    /// Rounds where the sender did not fill half the window say nothing
+    /// about the link (the sender was idle or limited itself).
+    fn end_round(&mut self, now: Instant) {
+        if now < self.round_end {
+            return;
+        }
+        let span = Duration::from_micros(self.min_rtt_us)
+            .saturating_add(self.cfg.feedback_interval)
+            .max(self.cfg.feedback_interval.saturating_mul(2));
+        self.round_end = now + span;
+        let full = core::mem::take(&mut self.round_full);
+        if !full {
+            return;
+        }
+        let bw = self.bandwidth_kbps;
+        // The windowed maximum can fall (link slower): compare with it.
+        self.full_bw_kbps = self.full_bw_kbps.min(bw);
+        let grown = u64::from(bw) * 100
+            >= u64::from(self.full_bw_kbps) * u64::from(self.cfg.startup_growth_pct);
+        if grown && bw > 0 {
+            // Still growing: (back) in start-up. A later rise of demand
+            // above the plateau starts it again.
+            self.full_bw_kbps = bw;
+            self.plateau_rounds = 0;
+            self.startup = true;
+        } else {
+            self.plateau_rounds = self.plateau_rounds.saturating_add(1);
+            // Loss above 2 % in a full round: the bottleneck queue
+            // overflows, the capacity is reached (as BBRv2).
+            if self.plateau_rounds >= self.cfg.startup_rounds || self.loss_q16 > LOSS_ONE / 50 {
+                self.startup = false;
+            }
+        }
     }
 
     /// Whether `bytes` more of bulk traffic fit in the congestion window.
@@ -355,6 +418,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             self.bandwidth_kbps = kbps;
             self.bandwidth_at = now;
         }
+        self.end_round(now);
     }
 
     /// Whether `bytes` may be sent now without breaking the amplification cap.
@@ -408,6 +472,9 @@ impl<const H: usize, const R: usize> Path<H, R> {
             self.in_flight = self.in_flight.saturating_sub(u64::from(old.bytes));
         }
         self.in_flight = self.in_flight.saturating_add(u64::from(bytes32));
+        if data && self.in_flight.saturating_mul(2) >= self.cwnd() {
+            self.round_full = true;
+        }
         Ok(seq)
     }
 
@@ -664,7 +731,13 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
         match (self.state, next) {
             (_, Suspect) => self.suspect_since = now,
-            (Suspect | Standby, Active) => self.warmup = 0,
+            (Suspect | Standby, Active) => {
+                // Back in service, perhaps a different link: measure again.
+                self.warmup = 0;
+                self.startup = true;
+                self.full_bw_kbps = 0;
+                self.plateau_rounds = 0;
+            }
             _ => {}
         }
         let t = Transition {
