@@ -169,6 +169,13 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     acked_total: u64,
     loss_q16: u32,
     peer_delivery_kbps: u32,
+    /// Windowed maximum of the delivery rates the peer reported, and when it
+    /// was set.
+    bandwidth_kbps: u32,
+    bandwidth_at: Instant,
+    /// Windowed minimum RTT (0: no sample yet), and when it was set.
+    min_rtt_us: u64,
+    min_rtt_at: Instant,
     rtt: RttEstimator,
 
     // Receive side.
@@ -186,6 +193,8 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     rx_rate_kbps: u32,
     gap_pending: bool,
     next_status: Instant,
+    /// Data packets received since the last `PATH_STATUS` was built.
+    rx_since_status: u32,
 }
 
 impl<const H: usize, const R: usize> Path<H, R> {
@@ -214,6 +223,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
             acked_total: 0,
             loss_q16: 0,
             peer_delivery_kbps: 0,
+            bandwidth_kbps: 0,
+            bandwidth_at: now,
+            min_rtt_us: 0,
+            min_rtt_at: now,
             rtt: RttEstimator::new(cfg.initial_rtt),
             replay: ReplayWindow::default(),
             rx_ranges: RxRanges::default(),
@@ -229,6 +242,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             rx_rate_kbps: 0,
             gap_pending: false,
             next_status: now,
+            rx_since_status: 0,
             cfg,
         }
     }
@@ -294,6 +308,52 @@ impl<const H: usize, const R: usize> Path<H, R> {
             Class::Rt | Class::Stripe => {
                 self.state == PathState::Active && self.warmup >= self.cfg.warmup_rt
             }
+        }
+    }
+
+    /// Congestion window, bytes: `cwnd_gain` × estimated bandwidth × (minimum
+    /// RTT + feedback interval), at least `min_cwnd` (ADR 0007). Bytes are
+    /// acknowledged by `PATH_STATUS`, so they stay in flight up to one
+    /// feedback interval longer than the RTT.
+    pub fn cwnd(&self) -> u64 {
+        let floor = u64::from(self.cfg.min_cwnd);
+        if self.bandwidth_kbps == 0 || self.min_rtt_us == 0 {
+            return floor;
+        }
+        let span = self
+            .min_rtt_us
+            .saturating_add(micros(self.cfg.feedback_interval));
+        // kbit/s × µs / 8000 = bytes.
+        let bdp = u64::from(self.bandwidth_kbps).saturating_mul(span) / 8_000;
+        bdp.saturating_mul(u64::from(self.cfg.cwnd_gain)).max(floor)
+    }
+
+    /// Whether `bytes` more of bulk traffic fit in the congestion window.
+    /// Interactive and control traffic do not ask: they always go.
+    pub fn has_room(&self, bytes: usize) -> bool {
+        self.bytes_in_flight().saturating_add(bytes as u64) <= self.cwnd()
+    }
+
+    /// Estimated bandwidth of the path, kbit/s (0 before any report).
+    pub fn bandwidth_kbps(&self) -> u32 {
+        self.bandwidth_kbps
+    }
+
+    fn rtt_sample(&mut self, now: Instant, sample: Duration) {
+        self.rtt.update(sample);
+        let us = micros(sample).max(1);
+        let expired = now.saturating_since(self.min_rtt_at) >= self.cfg.min_rtt_window;
+        if self.min_rtt_us == 0 || us <= self.min_rtt_us || expired {
+            self.min_rtt_us = us;
+            self.min_rtt_at = now;
+        }
+    }
+
+    fn bandwidth_sample(&mut self, now: Instant, kbps: u32) {
+        let expired = now.saturating_since(self.bandwidth_at) >= self.cfg.bandwidth_window;
+        if kbps >= self.bandwidth_kbps || expired {
+            self.bandwidth_kbps = kbps;
+            self.bandwidth_at = now;
         }
     }
 
@@ -393,6 +453,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
         if !pkt.is_control() {
             self.mark_data(now);
+            self.rx_since_status = self.rx_since_status.saturating_add(1);
+            if self.rx_since_status >= self.cfg.ack_every {
+                self.gap_pending = true;
+            }
         }
         self.received = self.received.wrapping_add(1);
         self.last_rx = Some(now);
@@ -442,7 +506,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             return (false, None);
         }
         self.validated = true;
-        self.rtt.update(now.saturating_since(sent));
+        self.rtt_sample(now, now.saturating_since(sent));
         (true, self.evaluate(now))
     }
 
@@ -463,9 +527,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
         let raw = i64::from(now.wire_us().wrapping_sub(s.echo_ts_us) as i32);
         let sample = raw.saturating_sub(i64::from(s.echo_delay_us));
         if s.received > 0 && sample > 0 && sample < 60_000_000 {
-            self.rtt.update(Duration::from_micros(sample as u64));
+            self.rtt_sample(now, Duration::from_micros(sample as u64));
         }
         self.peer_delivery_kbps = s.delivery_rate_kbps;
+        self.bandwidth_sample(now, s.delivery_rate_kbps);
 
         let largest = s.acks.largest;
         let smallest = s.acks.smallest();
@@ -681,6 +746,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         // A status only makes sense once something was received.
         if self.last_rx.is_some() && (self.gap_pending || now >= self.next_status) {
             self.gap_pending = false;
+            self.rx_since_status = 0;
             self.next_status = now + self.status_interval(now);
             return self.build_status(now).map(Need::Status);
         }
