@@ -483,7 +483,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
     fn update_rx_rate(&mut self, now: Instant, bytes: u64) {
         self.rx_window_bytes = self.rx_window_bytes.saturating_add(bytes);
         let elapsed = micros(now.saturating_since(self.rx_window_start));
-        if elapsed >= micros(self.cfg.feedback_interval).saturating_mul(5) {
+        if elapsed >= micros(self.cfg.feedback_interval).saturating_mul(2) {
             // bytes × 8 / µs = Mbit/s; × 1000 = kbit/s.
             let kbps = self.rx_window_bytes.saturating_mul(8_000) / elapsed.max(1);
             self.rx_rate_kbps = u32::try_from(kbps).unwrap_or(u32::MAX);
