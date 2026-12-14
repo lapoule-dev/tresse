@@ -42,6 +42,14 @@ The core must stay `no_std`, without allocation or floating point
   path loses less than half as much; that path is then excluded from the
   choice. The completion time also divides by `1 − loss`.
 
+- **Reordering is not loss.** A packet overtaken by later ones is declared
+  lost only once it is also older than 9/8 of the smoothed RTT (QUIC's time
+  threshold), besides the 3-packet threshold. Under netem with 2–3 ms of
+  jitter, the packet threshold alone counted 20–28 % of reordered packets
+  as lost on loss-free links; with loss-based rerouting, that sent bulk
+  back and forth between paths and cut its rate to 14.5 Mbit/s in the CI
+  namespace test (116 Mbit/s at PR 9).
+
 ## Consequences
 
 - Memory stays bounded: four integers per path, no queue.
