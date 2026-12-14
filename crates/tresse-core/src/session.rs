@@ -9,9 +9,14 @@
 //! - `CTRL`: control frames for a path travel on that path.
 //! - `RT`: duplicated on the two best paths, preferring different carriers;
 //!   the receiver delivers the first copy.
-//! - `BULK` and, until PR 21, `STRIPE`: one path per flow (flow pinning),
-//!   chosen by estimated completion time; a flow moves at once when its path
-//!   becomes unusable, otherwise only after a flowlet gap.
+//! - `BULK`: one path per flow (flow pinning), chosen by estimated
+//!   completion time; a flow moves at once when its path becomes unusable,
+//!   otherwise only after a flowlet gap.
+//! - Tagged payloads ([`Session::send_tagged`], class `STRIPE`): reliable
+//!   data of the streams layer (ADR 0009). Each one goes on the path where
+//!   it would arrive first among those with room in their window; the
+//!   caller learns its fate ([`Session::poll_outcome`]) and sends lost ones
+//!   again. Order is restored above, by stream offset, not here.
 
 use core::time::Duration;
 
@@ -26,7 +31,7 @@ use crate::config::PathConfig;
 use crate::dedup::Dedup;
 use crate::flows::FlowTable;
 use crate::packet::{AnyHeader, Dropped, authenticate};
-use crate::path::{LOSS_ONE, Need, Path, PathState, Role, RxVerdict, Transition};
+use crate::path::{LOSS_ONE, Need, Outcome, Path, PathState, Role, RxVerdict, Transition};
 use crate::ring::Ring;
 use crate::rng::SeededRng;
 use crate::time::{Instant, micros};
@@ -158,6 +163,9 @@ pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 3
     events: Ring<Option<Event>, 64>,
     scratch: [u8; MAX_DATAGRAM],
     frames: [u8; MAX_DATAGRAM],
+    /// A tagged payload was refused for lack of room or pace: report the
+    /// next pace release in `poll_timeout`.
+    tagged_waiting: bool,
 }
 
 impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
@@ -185,6 +193,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             events: Ring::default(),
             scratch: [0; MAX_DATAGRAM],
             frames: [0; MAX_DATAGRAM],
+            tagged_waiting: false,
         }
     }
 
@@ -334,7 +343,10 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
 
     /// Estimated time to deliver `bytes` more on a path, in µs.
     fn completion_us(&self, s: &Slot<H, R>, bytes: usize) -> u64 {
-        let rate = match s.path.peer_delivery_kbps() {
+        // The rate the peer reports follows what was sent on the path; the
+        // windowed maximum keeps a path that got little traffic from looking
+        // slow forever.
+        let rate = match s.path.peer_delivery_kbps().max(s.path.bandwidth_kbps()) {
             0 => self.cfg.default_rate_kbps,
             r => r,
         };
@@ -419,6 +431,33 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         }
     }
 
+    /// Path for a tagged payload: where it would arrive first, among the
+    /// paths fit for bulk with room in their window, their pace and their
+    /// history.
+    fn pick_tagged(&self, now: Instant, bytes: usize) -> Result<u8, SessionError> {
+        let mut usable = false;
+        let best = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| s.path.usable_for(Class::Bulk))
+            .inspect(|_| usable = true)
+            .filter(|s| {
+                // No `should_leave` here: losses of tagged payloads are
+                // repaired, so a lossy path still adds capacity; the loss
+                // factor of `completion_us` already weighs it down, and a
+                // path left idle would keep a stale loss estimate forever.
+                s.path.has_room(bytes) && s.path.pacing_ready(now) && s.path.has_tag_room()
+            })
+            .min_by_key(|s| self.completion_us(s, bytes))
+            .map(|s| s.path.id());
+        match best {
+            Some(p) => Ok(p),
+            None if usable => Err(SessionError::Congested),
+            None => Err(SessionError::NoPath),
+        }
+    }
+
     // ----- sending -----
 
     /// Encode and send one packet on `path_id`. Returns false if the path
@@ -435,6 +474,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         payload_type: PayloadType,
         global_seq: u32,
         payload: Payload<'_>,
+        tag: Option<u32>,
         tx: &mut impl Transmit,
     ) -> bool {
         let payload_len = match payload {
@@ -461,7 +501,11 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         if total > MAX_DATAGRAM {
             return false;
         }
-        let Ok(path_seq) = slot.path.on_sent(now, total, kind == PacketKind::Data) else {
+        let recorded = match tag {
+            Some(tag) => slot.path.on_sent_tagged(now, total, tag),
+            None => slot.path.on_sent(now, total, kind == PacketKind::Data),
+        };
+        let Ok(path_seq) = recorded else {
             return false;
         };
         let header = Header {
@@ -543,6 +587,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 payload_type,
                 global_seq,
                 Payload::Bytes(payload),
+                None,
                 tx,
             );
             if sent {
@@ -568,6 +613,76 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             });
         }
         Ok(report)
+    }
+
+    /// Send one reliable payload of the streams layer (ADR 0009). Its fate
+    /// comes back through [`Session::poll_outcome`] under `tag`: acknowledged,
+    /// or lost (also when its path goes out of service) and to be sent again
+    /// by the caller, which may well land on another path. Returns the path
+    /// used. `Congested`: every usable path's window is full, try again
+    /// after outcomes; `NoPath`: nothing usable, hold the data (the stream
+    /// freezes, BRIEF 4c).
+    pub fn send_tagged(
+        &mut self,
+        now: Instant,
+        flow_label: u16,
+        payload_type: PayloadType,
+        payload: &[u8],
+        tag: u32,
+        tx: &mut impl Transmit,
+    ) -> Result<u8, SessionError> {
+        if HEADER_LEN + payload.len() > MAX_DATAGRAM {
+            return Err(SessionError::TooLarge);
+        }
+        let path_id = match self.pick_tagged(now, HEADER_LEN + payload.len()) {
+            Ok(p) => p,
+            Err(SessionError::Congested) => {
+                // Demand beyond what every path allows: the paths' rounds
+                // now measure the links, and the caller wants to be woken
+                // when a pace releases.
+                for s in self.paths.iter_mut().flatten() {
+                    s.path.note_limited();
+                }
+                self.tagged_waiting = true;
+                return Err(SessionError::Congested);
+            }
+            Err(e) => return Err(e),
+        };
+        let global_seq = self.global_seq;
+        self.global_seq = self.global_seq.wrapping_add(1);
+        let sent = self.emit(
+            now,
+            path_id,
+            PacketKind::Data,
+            Class::Stripe,
+            Flags::default(),
+            flow_label,
+            payload_type,
+            global_seq,
+            Payload::Bytes(payload),
+            Some(tag),
+            tx,
+        );
+        if sent {
+            Ok(path_id)
+        } else {
+            Err(SessionError::NoPath)
+        }
+    }
+
+    /// Whether a tagged payload of `len` bytes would be sent now.
+    pub fn can_send_tagged(&self, now: Instant, len: usize) -> bool {
+        self.pick_tagged(now, HEADER_LEN + len).is_ok()
+    }
+
+    /// Next fate of a tagged payload. Collect them after every call into the
+    /// session: a path slot reused for a new path drops what was not
+    /// collected.
+    pub fn poll_outcome(&mut self) -> Option<Outcome> {
+        self.paths
+            .iter_mut()
+            .flatten()
+            .find_map(|s| s.path.poll_outcome())
     }
 
     /// Send whatever control frames the paths need.
@@ -607,6 +722,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 PayloadType::NONE,
                 global_seq,
                 Payload::Frames(len),
+                None,
                 tx,
             );
         }
@@ -712,16 +828,25 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
     // ----- time -----
 
     /// Earliest instant at which [`Session::on_timeout`] has work.
+    /// After a refused tagged payload, this includes the next pace release.
     pub fn poll_timeout(&self, now: Instant) -> Option<Instant> {
+        let paced = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|_| self.tagged_waiting)
+            .filter_map(|s| s.path.pacing_release(now));
         self.paths
             .iter()
             .flatten()
             .filter_map(|s| s.path.poll_timeout(now))
+            .chain(paced)
             .min()
     }
 
     /// Let time pass: update path states and send due control frames.
     pub fn on_timeout(&mut self, now: Instant, tx: &mut impl Transmit) {
+        self.tagged_waiting = false;
         for i in 0..P {
             let t = self
                 .paths

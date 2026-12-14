@@ -216,6 +216,23 @@ impl World {
         r.map(|_| ())
     }
 
+    /// Send a tagged (reliable) client payload; the payload carries `tag`.
+    pub fn client_send_tagged(
+        &mut self,
+        tag: u32,
+        len: usize,
+    ) -> Result<u8, tresse_core::SessionError> {
+        let mut payload = vec![0u8; len.max(4)];
+        payload[..4].copy_from_slice(&tag.to_be_bytes());
+        let mut out = Out::default();
+        let now = self.now;
+        let r = self
+            .client
+            .send_tagged(now, 0, PayloadType::IP, &payload, tag, &mut out);
+        self.enqueue(true, out);
+        r
+    }
+
     pub fn pop_send(&mut self, class: Class, flow: u16, len: usize) {
         let payload = vec![0u8; len];
         let mut out = Out::default();

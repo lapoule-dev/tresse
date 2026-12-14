@@ -59,6 +59,12 @@ pub struct PathConfig {
     pub startup_growth_pct: u32,
     /// Window-limited rounds without that growth that end start-up.
     pub startup_rounds: u8,
+    /// Pacing of tagged (stream) payloads, ADR 0009: rate over the
+    /// bandwidth estimate during start-up, in percent (BBR's 2/ln 2).
+    pub startup_pacing_pct: u32,
+    /// Burst allowed ahead of the pace: the granularity of the caller's
+    /// timers. Senders may go up to this much earlier than the pace.
+    pub pacing_quantum: Duration,
 }
 
 impl Default for PathConfig {
@@ -86,6 +92,8 @@ impl Default for PathConfig {
             startup_gain_pct: 400,
             startup_growth_pct: 125,
             startup_rounds: 3,
+            startup_pacing_pct: 289,
+            pacing_quantum: Duration::from_millis(1),
         }
     }
 }
