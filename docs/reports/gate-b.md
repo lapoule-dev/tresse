@@ -84,3 +84,30 @@ Scenarios:
 - **Shared outage of both links for 1 s**: nothing can carry traffic; tresse
   resumes 20–65 ms after the links return, like plain WireGuard. Expected:
   path diversity does not help against a common cut (BRIEF section 5).
+
+## After rate control (PR 9b)
+
+Same CI bench, same netem scenarios, bulk offered at 20 Mbit/s. Bulk min /
+mean in Mbit/s; interactive loss and perceived outage of the 50 Hz probe.
+
+| Scenario | Mode | PR 9 bulk min / mean | PR 9b bulk min / mean | PR 9b interactive loss | PR 9b outage |
+|---|---|---|---|---|---|
+| burst-loss | tresse-null | 3–5 / 12–14 | 20 / 20 | 0.00 % | 13 ms |
+| burst-loss | tresse-wg | 3–5 / 12–14 | 20 / 20 | 0.00 % | 15 ms |
+| cut-a | tresse-null | — | 20 / 20 | 0.00 % | 15 ms |
+| cut-a | tresse-wg | — | 20 / 20 | 0.00 % | 12 ms |
+| trace-train | tresse-null | — | 17 / 20 | 0.00 % | 10 ms |
+| trace-train | tresse-wg | — | 5 / 18 | 0.00 % | 10 ms |
+
+Gate B still met (cut-a outage 12–15 ms). Steady, delay-jump and flap: 20 / 20.
+
+**Not met: unbounded throughput.** In the namespace end-to-end test
+(`tests/e2e/netns.sh`, 15/25 ms netem links, iperf3 unbounded) bulk reaches
+41–43 Mbit/s against 101–117 Mbit/s at PR 9, and 7–29 Mbit/s after the
+cut against 34–58. The window (2 × measured rate × (min RTT + 20 ms))
+drops packets that PR 9 queued in the links; an inner TCP then grows more
+slowly than the window can follow. Interactive traffic lost nothing under
+that load (0 %, longest gap 0), where PR 9 had isolated losses. Next step
+if this matters on real links: a BBR-style start-up gain until the
+measured rate plateaus, measured with traces of real cellular links rather
+than netem alone.
