@@ -5,6 +5,9 @@
 
 use std::time::Duration;
 
+pub mod mobile;
+pub use mobile::Mobile;
+
 use tresse_core::path::Role;
 use tresse_core::{
     Deliver, Delivery, Instant, PathConfig, PathMeta, Session, SessionConfig, SessionKeys, Transmit,
@@ -101,6 +104,15 @@ pub struct World {
     busy_until: Vec<[Instant; 2]>,
     pub sent_by_client: Vec<(Instant, u32)>, // (time, sequence number in payload)
     next_payload: u32,
+    /// Per link, an optional mobile model driving it every millisecond.
+    pub mobile: Vec<Option<Mobile>>,
+    /// Common blackouts (tunnels): every link down from `.0` for `.1`.
+    pub blackouts: Vec<(Instant, Duration)>,
+    /// Sum of the links' capacities, kbit/s, at each millisecond step.
+    pub capacity_log: Vec<u64>,
+    /// Per link, the sum over steps of its capacity (kbit/s × ms).
+    pub link_capacity_sum: Vec<u64>,
+    taken: [usize; 2],
 }
 
 impl World {
@@ -144,6 +156,11 @@ impl World {
             busy_until: Vec::new(),
             sent_by_client: Vec::new(),
             next_payload: 0,
+            mobile: Vec::new(),
+            blackouts: Vec::new(),
+            capacity_log: Vec::new(),
+            link_capacity_sum: Vec::new(),
+            taken: [0, 0],
         }
     }
 
@@ -243,9 +260,68 @@ impl World {
         self.enqueue(false, out);
     }
 
+    /// Apply the mobile models and blackouts for the current millisecond.
+    fn evolve(&mut self) {
+        let now = self.now;
+        let dark = self
+            .blackouts
+            .iter()
+            .any(|&(at, d)| now >= at && now < at + d);
+        let mut capacity = 0;
+        for (i, link) in self.links.iter_mut().enumerate() {
+            if let Some(Some(m)) = self.mobile.get_mut(i) {
+                m.step(link);
+            }
+            if dark {
+                link.up = false;
+            }
+            if self.link_capacity_sum.len() <= i {
+                self.link_capacity_sum.resize(i + 1, 0);
+            }
+            if link.up {
+                capacity += link.rate_kbps;
+                self.link_capacity_sum[i] += link.rate_kbps;
+            }
+        }
+        self.capacity_log.push(capacity);
+    }
+
+    /// Send a tagged payload from the client (`to_pop`) or the PoP.
+    pub fn send_tagged(
+        &mut self,
+        to_pop: bool,
+        payload: &[u8],
+        tag: u32,
+    ) -> Result<u8, tresse_core::SessionError> {
+        let mut out = Out::default();
+        let now = self.now;
+        let s = if to_pop {
+            &mut self.client
+        } else {
+            &mut self.pop
+        };
+        let r = s.send_tagged(now, 0, PayloadType::TRESSE, payload, tag, &mut out);
+        self.enqueue(to_pop, out);
+        r
+    }
+
+    /// Payloads delivered since the last call, at the PoP (`at_pop`) or the
+    /// client.
+    pub fn take_received(&mut self, at_pop: bool) -> Vec<Rx> {
+        let (got, i) = if at_pop {
+            (&self.pop_in.got, 0)
+        } else {
+            (&self.client_in.got, 1)
+        };
+        let new = got[self.taken[i]..].to_vec();
+        self.taken[i] = got.len();
+        new
+    }
+
     /// Advance time by `step`: deliver due datagrams, then run timers.
     pub fn step(&mut self, step: Duration) {
         self.now = self.now + step;
+        self.evolve();
         let now = self.now;
         self.client_in.now = Some(now);
         self.pop_in.now = Some(now);

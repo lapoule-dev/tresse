@@ -425,6 +425,20 @@ impl SeenIds {
     }
 }
 
+/// Where a stream stands (see [`Streams::state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamState {
+    pub written: u64,
+    pub acked: u64,
+    pub next_new: u64,
+    pub peer_credit: u64,
+    pub retx_hint: u64,
+    pub payloads_in_flight: usize,
+    pub read: u64,
+    pub received_contiguous: u64,
+    pub credit_sent: u64,
+}
+
 /// Statistics, for logs and reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
@@ -640,6 +654,28 @@ impl<P: Provider, const N: usize, const T: usize> Streams<P, N, T> {
     pub fn unacked(&mut self, id: u32) -> Result<u64, StreamError> {
         let s = self.stream(id)?;
         Ok(s.written - s.acked)
+    }
+
+    /// Where a stream stands, for logs and diagnostics.
+    pub fn state(&self, id: u32) -> Option<StreamState> {
+        let i = self.find(id)?;
+        let s = self.slots.get(i)?.as_ref()?;
+        let in_flight = self
+            .tags
+            .iter()
+            .filter(|t| t.live && t.slot as usize == i && t.stream == id)
+            .count();
+        Some(StreamState {
+            written: s.written,
+            acked: s.acked,
+            next_new: s.next_new,
+            peer_credit: s.peer_credit,
+            retx_hint: s.retx_hint,
+            payloads_in_flight: in_flight,
+            read: s.read,
+            received_contiguous: s.contig,
+            credit_sent: s.credit_sent,
+        })
     }
 
     /// Next thing for the application. `Closed` frees the stream.

@@ -435,27 +435,44 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
     /// paths fit for bulk with room in their window, their pace and their
     /// history.
     fn pick_tagged(&self, now: Instant, bytes: usize) -> Result<u8, SessionError> {
-        let mut usable = false;
-        let best = self
-            .paths
-            .iter()
-            .flatten()
-            .filter(|s| s.path.usable_for(Class::Bulk))
-            .inspect(|_| usable = true)
-            .filter(|s| {
+        let usable = |s: &&Slot<H, R>| s.path.usable_for(Class::Bulk);
+        let any_usable = self.paths.iter().flatten().any(|s| usable(&s));
+        let candidates = self.paths.iter().flatten().filter(|s| {
+            let room = if any_usable {
                 // No `should_leave` here: losses of tagged payloads are
                 // repaired, so a lossy path still adds capacity; the loss
                 // factor of `completion_us` already weighs it down, and a
                 // path left idle would keep a stale loss estimate forever.
-                s.path.has_room(bytes) && s.path.pacing_ready(now) && s.path.has_tag_room()
-            })
+                usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now)
+            } else {
+                // Nothing proven: paths back in service carry a small probe
+                // of real data, so they are re-evaluated at once.
+                s.path.can_probe(bytes)
+            };
+            room && s.path.has_tag_room()
+        });
+        if let Some(best) = candidates
             .min_by_key(|s| self.completion_us(s, bytes))
-            .map(|s| s.path.id());
-        match best {
-            Some(p) => Ok(p),
-            None if usable => Err(SessionError::Congested),
-            None => Err(SessionError::NoPath),
+            .map(|s| s.path.id())
+        {
+            return Ok(best);
         }
+        let warming = self.paths.iter().flatten().any(|s| s.path.can_probe(0));
+        if any_usable || warming {
+            Err(SessionError::Congested)
+        } else {
+            Err(SessionError::NoPath)
+        }
+    }
+
+    /// A path to carry a shadow copy of a tagged payload sent on `primary`.
+    fn pick_shadow(&self, primary: u8, bytes: usize) -> Option<u8> {
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| s.path.id() != primary && s.path.can_shadow(bytes))
+            .min_by_key(|s| s.path.bytes_in_flight())
+            .map(|s| s.path.id())
     }
 
     // ----- sending -----
@@ -663,11 +680,29 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             Some(tag),
             tx,
         );
-        if sent {
-            Ok(path_id)
-        } else {
-            Err(SessionError::NoPath)
+        if !sent {
+            return Err(SessionError::NoPath);
         }
+        // Re-evaluation: a path warming up or suspect gets a copy, untagged
+        // (nothing waits on it; the receiver keeps the first copy by
+        // `global_seq`), so it is measured while the others carry the data.
+        let total = HEADER_LEN + payload.len();
+        if let Some(shadow) = self.pick_shadow(path_id, total) {
+            self.emit(
+                now,
+                shadow,
+                PacketKind::Data,
+                Class::Stripe,
+                Flags::default().with(Flags::DUPLICATE),
+                flow_label,
+                payload_type,
+                global_seq,
+                Payload::Bytes(payload),
+                None,
+                tx,
+            );
+        }
+        Ok(path_id)
     }
 
     /// Whether a tagged payload of `len` bytes would be sent now.

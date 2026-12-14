@@ -190,6 +190,8 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     /// Windowed minimum RTT (0: no sample yet), and when it was set.
     min_rtt_us: u64,
     min_rtt_at: Instant,
+    /// Latest RTT sample, µs: with the minimum, the queue now.
+    last_rtt_us: u64,
     /// Start-up (ADR 0007): the window uses `startup_gain_pct` until the
     /// bandwidth estimate stops growing over window-limited rounds.
     startup: bool,
@@ -264,6 +266,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             bandwidth_at: now,
             min_rtt_us: 0,
             min_rtt_at: now,
+            last_rtt_us: 0,
             startup: true,
             full_bw_kbps: 0,
             plateau_rounds: 0,
@@ -492,7 +495,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
         let phase = Duration::from_micros(self.min_rtt_us).max(Duration::from_millis(10));
         if !self.startup && !self.draining && now.saturating_since(self.cycle_start) >= phase {
-            self.cycle_phase = (self.cycle_phase + 1) % 8;
+            self.cycle_phase = (self.cycle_phase + 1) % Self::CYCLE.len() as u8;
             self.cycle_start = now;
         }
         let rate = u64::from(self.pacing_rate_kbps());
@@ -509,6 +512,29 @@ impl<const H: usize, const R: usize> Path<H, R> {
         self.paced_until = from + Duration::from_micros(us);
     }
 
+    /// Whether this path, back in service and warming up, may carry `bytes`
+    /// more of tagged data as a probe (see `PathConfig::probe_bytes`).
+    pub fn can_probe(&self, bytes: usize) -> bool {
+        self.state == PathState::Active
+            && self.warmup < self.cfg.warmup_bulk
+            && self.validated
+            && self.bytes_in_flight().saturating_add(bytes as u64)
+                <= u64::from(self.cfg.probe_bytes)
+    }
+
+    /// Whether this path may carry `bytes` more of shadow copies: copies of
+    /// tagged payloads sent on another path, which make a warming-up or
+    /// suspect path receive data, and so feedback at the fast cadence,
+    /// without anything depending on it (see `PathConfig::probe_bytes`).
+    pub fn can_shadow(&self, bytes: usize) -> bool {
+        let warming = self.state == PathState::Active && self.warmup < self.cfg.warmup_bulk;
+        (warming || self.state == PathState::Suspect)
+            && self.validated
+            && self.can_send(bytes)
+            && self.bytes_in_flight().saturating_add(bytes as u64)
+                <= u64::from(self.cfg.probe_bytes)
+    }
+
     /// Whether `bytes` more of bulk traffic fit in the congestion window.
     /// Interactive and control traffic do not ask: they always go.
     pub fn has_room(&self, bytes: usize) -> bool {
@@ -523,6 +549,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
     fn rtt_sample(&mut self, now: Instant, sample: Duration) {
         self.rtt.update(sample);
         let us = micros(sample).max(1);
+        self.last_rtt_us = us;
         let expired = now.saturating_since(self.min_rtt_at) >= self.cfg.min_rtt_window;
         if self.min_rtt_us == 0 || us <= self.min_rtt_us || expired {
             self.min_rtt_us = us;
@@ -532,8 +559,26 @@ impl<const H: usize, const R: usize> Path<H, R> {
 
     fn bandwidth_sample(&mut self, now: Instant, kbps: u32) {
         let expired = now.saturating_since(self.bandwidth_at) >= self.cfg.bandwidth_window;
+        // A queue is building (the last RTT is well above the minimum)
+        // while the link delivers less than the estimate: the capacity
+        // fell (fading, cell load). Follow it down at once instead of
+        // pacing at a stale maximum for the whole window.
+        let queue = self.last_rtt_us.saturating_sub(self.min_rtt_us);
+        let queued = self.min_rtt_us > 0
+            && queue
+                > (self.min_rtt_us / 2).max(micros(self.cfg.feedback_interval).saturating_mul(2));
+        let fell = self.cfg.follow_drops
+            && !self.startup
+            && queued
+            && kbps > 0
+            && kbps < self.bandwidth_kbps;
         if kbps >= self.bandwidth_kbps || expired {
             self.bandwidth_kbps = kbps;
+            self.bandwidth_at = now;
+        } else if fell {
+            // At most a quarter per sample: a single short dip of the
+            // delivery rate (a burst of loss) must not halve the pace.
+            self.bandwidth_kbps = kbps.max(self.bandwidth_kbps - self.bandwidth_kbps / 4);
             self.bandwidth_at = now;
         }
         self.end_round(now);
@@ -913,12 +958,18 @@ impl<const H: usize, const R: usize> Path<H, R> {
         match (self.state, next) {
             (_, Suspect) => self.suspect_since = now,
             (Suspect | Standby, Active) => {
-                // Back in service, perhaps a different link: measure again.
+                // Back in service, perhaps a different link or cell: what
+                // was measured before says little. Measure again, from
+                // scratch, rather than carry a stale loss rate, bandwidth
+                // or minimum RTT for their whole windows.
                 self.warmup = 0;
                 self.startup = true;
                 self.draining = false;
                 self.full_bw_kbps = 0;
                 self.plateau_rounds = 0;
+                self.loss_q16 = 0;
+                self.bandwidth_kbps = 0;
+                self.min_rtt_us = 0;
             }
             _ => {}
         }

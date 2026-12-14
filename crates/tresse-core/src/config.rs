@@ -65,6 +65,15 @@ pub struct PathConfig {
     /// Burst allowed ahead of the pace: the granularity of the caller's
     /// timers. Senders may go up to this much earlier than the pace.
     pub pacing_quantum: Duration,
+    /// Tagged bytes a path may carry while warming up after a return to
+    /// service: real data as probe, so feedback flows at the fast cadence
+    /// and the path is re-evaluated in a few feedback intervals. Losses
+    /// there are repaired on other paths.
+    pub probe_bytes: u32,
+    /// Follow a fall of capacity at once: when a queue builds while the
+    /// link delivers less than the bandwidth estimate, take the delivery
+    /// rate (see `Path::bandwidth_sample`).
+    pub follow_drops: bool,
 }
 
 impl Default for PathConfig {
@@ -94,6 +103,8 @@ impl Default for PathConfig {
             startup_rounds: 3,
             startup_pacing_pct: 289,
             pacing_quantum: Duration::from_millis(1),
+            probe_bytes: 16 * 1024,
+            follow_drops: true,
         }
     }
 }
