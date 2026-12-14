@@ -1974,6 +1974,10 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "tresse-adapt",
+ "tresse-core",
+ "tresse-crypto",
+ "tresse-proto",
 ]
 
 [[package]]
