@@ -89,3 +89,31 @@ jobs:
         run: sudo -E tests/e2e/netns.sh target/release wireguard
       - name: WireGuard interoperability
         run: sudo -E tests/e2e/wg-interop.sh target/release/examples/wg_peer
+
+  # Test bench and gate B (roadmap PR 9): every scenario in every mode under
+  # netem; the report goes to the job summary and as an artifact.
+  bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install network tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q || true
+          sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go
+          sudo modprobe sch_netem 2>/dev/null \
+            || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem)
+          sudo modprobe wireguard 2>/dev/null || true
+      - run: cargo build --release -p tresse-pop -p tresse-client -p tresse-bench --bins
+      - name: Run the bench
+        run: sudo -E REQUIRE_NETEM=1 bench/run.sh target/release bench-out
+      - name: Report and gate B
+        run: |
+          cat bench-out/report.md >> "$GITHUB_STEP_SUMMARY"
+          target/release/tresse-bench report bench-out --gate > /dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: bench-out
