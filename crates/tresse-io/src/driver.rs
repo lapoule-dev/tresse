@@ -127,6 +127,10 @@ pub enum Command {
     /// Forget a path's socket: its datagrams are dropped from now on. The
     /// session notices the silence and reroutes, as for a cut link.
     Unbind(u8),
+    /// Close a path at once (its interface went away), unbind it, and
+    /// release its socket if no other path uses it. Its id should not be
+    /// reused in this session: the peer keeps the old replay window.
+    RemovePath(u8),
     Stats(oneshot::Sender<Stats>),
     Shutdown,
 }
@@ -204,6 +208,13 @@ impl DriverHandle {
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
+    pub async fn remove_path(&self, path_id: u8) -> io::Result<()> {
+        self.tx
+            .send(Command::RemovePath(path_id))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
     pub async fn stats(&self) -> io::Result<Stats> {
         self.ask(Command::Stats).await
     }
@@ -273,7 +284,8 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     crypto: C,
     classifier: Classifier,
     device: Arc<D>,
-    sockets: Vec<Arc<UdpSocket>>,
+    /// Sockets by index; a released index is reused.
+    sockets: Vec<Option<SocketSlot>>,
     bindings: [Option<PathBinding>; 256],
     origin: TokioInstant,
     crypto_tick: Duration,
@@ -283,14 +295,28 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     outbox: Outbox,
     inbox: Inbox,
     stats: Stats,
-    readers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct SocketSlot {
+    socket: Arc<UdpSocket>,
+    /// The task reading it, unless the socket is shared.
+    reader: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        if let Some(r) = &self.reader {
+            r.abort();
+        }
+    }
 }
 
 impl<D: PacketDevice, C: CryptoModule> std::fmt::Debug for Driver<D, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Driver")
             .field("session", &self.session.id())
-            .field("sockets", &self.sockets.len())
+            .field("sockets", &self.sockets.iter().flatten().count())
             .finish_non_exhaustive()
     }
 }
@@ -326,7 +352,6 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 items: Vec::new(),
             },
             stats: Stats::default(),
-            readers: Vec::new(),
         };
         let inbound = driver.inbound_tx.clone();
         (
@@ -348,35 +373,62 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     }
 
     fn add_socket(&mut self, socket: Arc<UdpSocket>, read: bool) -> usize {
-        let index = self.sockets.len();
-        if !read {
-            self.sockets.push(socket);
-            return index;
-        }
-        let tx = self.inbound_tx.clone();
-        let reader = Arc::clone(&socket);
-        self.readers.push(tokio::spawn(async move {
-            let mut buf = vec![0u8; BUF];
-            loop {
-                let Ok((n, from)) = reader.recv_from(&mut buf).await else {
-                    continue;
-                };
-                let data = buf.get(..n).unwrap_or_default().to_vec();
-                if tx
-                    .send(Inbound {
-                        socket: index,
-                        from,
-                        data,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
+        let index = self
+            .sockets
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.sockets.len());
+        let reader = read.then(|| {
+            let tx = self.inbound_tx.clone();
+            let reader = Arc::clone(&socket);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; BUF];
+                loop {
+                    let Ok((n, from)) = reader.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    let data = buf.get(..n).unwrap_or_default().to_vec();
+                    if tx
+                        .send(Inbound {
+                            socket: index,
+                            from,
+                            data,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-            }
-        }));
-        self.sockets.push(socket);
+            })
+        });
+        let slot = Some(SocketSlot { socket, reader });
+        match self.sockets.get_mut(index) {
+            Some(s) => *s = slot,
+            None => self.sockets.push(slot),
+        }
         index
+    }
+
+    /// Close and unbind a path; release its socket if no path uses it.
+    fn remove_path(&mut self, path_id: u8) {
+        let now = self.now();
+        let _ = self.session.close_path(now, path_id);
+        let Some(binding) = self
+            .bindings
+            .get_mut(usize::from(path_id))
+            .and_then(Option::take)
+        else {
+            return;
+        };
+        let used = self
+            .bindings
+            .iter()
+            .flatten()
+            .any(|b| b.socket == binding.socket);
+        if !used && let Some(s) = self.sockets.get_mut(binding.socket) {
+            *s = None;
+        }
     }
 
     /// Send everything the last core call produced.
@@ -386,7 +438,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 self.stats.udp_dropped += 1;
                 continue;
             };
-            let (Some(socket), Some(remote)) = (self.sockets.get(binding.socket), binding.remote)
+            let (Some(Some(SocketSlot { socket, .. })), Some(remote)) =
+                (self.sockets.get(binding.socket), binding.remote)
             else {
                 self.stats.udp_dropped += 1;
                 continue;
@@ -603,6 +656,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     *slot = None;
                 }
             }
+            Command::RemovePath(path_id) => self.remove_path(path_id),
             Command::Stats(reply) => {
                 let _ = reply.send(self.snapshot());
             }
@@ -669,9 +723,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 }
             }
         };
-        for r in &self.readers {
-            r.abort();
-        }
+        self.sockets.clear();
         result
     }
 }
