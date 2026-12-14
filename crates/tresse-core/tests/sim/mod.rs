@@ -25,6 +25,10 @@ pub struct Link {
     /// Extra delay drawn per packet in `[0, jitter]`: packets reorder, as
     /// under netem with jitter.
     pub jitter: Duration,
+    /// Bottleneck rate, kbit/s (0: unlimited), with a FIFO buffer of
+    /// `buffer` worth of queueing; packets beyond it are dropped.
+    pub rate_kbps: u64,
+    pub buffer: Duration,
     pub carrier: u32,
 }
 
@@ -35,6 +39,8 @@ impl Link {
             up: true,
             loss_permille: 0,
             jitter: Duration::ZERO,
+            rate_kbps: 0,
+            buffer: Duration::from_millis(100),
             carrier,
         }
     }
@@ -90,6 +96,9 @@ pub struct World {
     client_in: In,
     pop_in: In,
     loss_counter: u64,
+    /// Per link and direction (to the PoP, to the client): when the
+    /// bottleneck is free again.
+    busy_until: Vec<[Instant; 2]>,
     pub sent_by_client: Vec<(Instant, u32)>, // (time, sequence number in payload)
     next_payload: u32,
 }
@@ -132,6 +141,7 @@ impl World {
             client_in: In::default(),
             pop_in: In::default(),
             loss_counter: 0,
+            busy_until: Vec::new(),
             sent_by_client: Vec::new(),
             next_payload: 0,
         }
@@ -151,6 +161,21 @@ impl World {
             if (h % 1000) < u64::from(link.loss_permille) {
                 continue;
             }
+            let mut queued = Duration::ZERO;
+            if let Some(tx_us) = (bytes.len() as u64 * 8_000).checked_div(link.rate_kbps) {
+                let i = usize::from(path);
+                if self.busy_until.len() <= i {
+                    self.busy_until.resize(i + 1, [self.now; 2]);
+                }
+                let dir = usize::from(!to_pop);
+                let start = self.busy_until[i][dir].max(self.now);
+                queued = start - self.now;
+                if queued > link.buffer {
+                    continue; // tail drop
+                }
+                self.busy_until[i][dir] = start + Duration::from_micros(tx_us);
+                queued += Duration::from_micros(tx_us);
+            }
             let jitter_us = link.jitter.as_micros() as u64;
             let extra = if jitter_us == 0 {
                 0
@@ -158,7 +183,7 @@ impl World {
                 (self.loss_counter.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) % (jitter_us + 1)
             };
             self.queue.push((
-                self.now + link.delay + Duration::from_micros(extra),
+                self.now + queued + link.delay + Duration::from_micros(extra),
                 path,
                 to_pop,
                 bytes,

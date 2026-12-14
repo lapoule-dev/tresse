@@ -113,3 +113,47 @@ fn reordering_is_not_loss() {
         );
     }
 }
+
+#[test]
+fn startup_ends_at_the_bottleneck_rate() {
+    // 20 Mbit/s bottleneck, 20 ms each way; the sender offers 48 Mbit/s.
+    let mut l = Link::new(20, 1);
+    l.rate_kbps = 20_000;
+    let mut w = World::new(vec![l], PathConfig::default());
+    w.run(ms(500), |_, _| {});
+    assert!(w.client.path(0).unwrap().in_startup());
+    let mut left_at = None;
+    w.run(ms(4000), |w, i| {
+        for _ in 0..5 {
+            w.client_send(Class::Bulk, 9, 1200);
+        }
+        if left_at.is_none() && !w.client.path(0).unwrap().in_startup() {
+            left_at = Some(i);
+        }
+    });
+    let p = w.client.path(0).unwrap();
+    println!(
+        "start-up left after {left_at:?} ms; estimate {} kbit/s, cwnd {} B, loss {}/65536",
+        p.bandwidth_kbps(),
+        p.cwnd(),
+        p.loss_q16()
+    );
+    assert!(left_at.is_some_and(|t| t < 2000), "start-up never ended");
+    assert!(!p.in_startup());
+    // The estimate is the bottleneck's rate (wire bytes, headers included).
+    let bw = p.bandwidth_kbps();
+    assert!((18_000..=22_000).contains(&bw), "estimate {bw} kbit/s");
+}
+
+#[test]
+fn an_idle_path_stays_in_startup() {
+    // Only interactive traffic: rounds never fill the window, so nothing
+    // is learnt about the link and start-up must not end.
+    let mut w = World::new(vec![Link::new(20, 1)], PathConfig::default());
+    w.run(ms(3000), |w, i| {
+        if i.is_multiple_of(20) {
+            w.client_send(Class::Rt, 1, 160);
+        }
+    });
+    assert!(w.client.path(0).unwrap().in_startup());
+}
