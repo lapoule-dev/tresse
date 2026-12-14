@@ -12,6 +12,12 @@ pub trait PacketDevice: Send + Sync + 'static {
     fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
     /// Send one packet.
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// Receive one packet if one is already queued, without waiting
+    /// (`WouldBlock` otherwise). Lets the driver handle a batch of packets
+    /// per wake-up; the default never has one.
+    fn try_recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
 }
 
 /// In-memory device: the driver side. Bounded both ways.
@@ -105,6 +111,9 @@ mod tun {
         }
         async fn send(&self, packet: &[u8]) -> io::Result<usize> {
             tun_rs::AsyncDevice::send(self, packet).await
+        }
+        fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            tun_rs::AsyncDevice::try_recv(self, buf)
         }
     }
 }
