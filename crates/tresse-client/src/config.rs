@@ -25,14 +25,24 @@
 //! names = []                           # extra interface name prefixes
 //! scan_ms = 1000
 //! max_paths = 4
+//!
+//! [proxy]                              # optional: split TCP proxy (ADR 0011)
+//! listen = ["0.0.0.0:7071", "[::]:7071"]  # TPROXY listeners
+//! ports = [443, 80]                    # empty: every port
+//! destinations = []                    # prefixes; empty: everywhere
+//! exclude = ["10.0.0.0/8"]
 //! ```
 //!
 //! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
+//! With `[proxy]`, the TCP connections that `scripts/client-tproxy.sh`
+//! redirects are terminated locally and carried in tresse streams; the PoP
+//! opens the real connections.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use tresse_proxy::{Cidr, ProxyRules};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -112,6 +122,41 @@ impl UsbConfig {
     }
 }
 
+/// The split TCP proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default = "default_proxy_listen")]
+    pub listen: Vec<SocketAddr>,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub destinations: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+fn default_proxy_listen() -> Vec<SocketAddr> {
+    let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 7071));
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 7071));
+    vec![v4, v6]
+}
+
+impl ProxyConfig {
+    /// The rules, or which prefix does not parse.
+    pub fn rules(&self) -> Result<ProxyRules, String> {
+        let parse = |v: &[String]| {
+            v.iter()
+                .map(|c| c.parse::<Cidr>().map_err(|e| format!("[proxy] {c}: {e}")))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(ProxyRules {
+            ports: self.ports.clone(),
+            destinations: parse(&self.destinations)?,
+            exclude: parse(&self.exclude)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ClientConfig {
     pub private_key: String,
@@ -127,6 +172,7 @@ pub struct ClientConfig {
     #[serde(rename = "path", default)]
     pub paths: Vec<PathConfig>,
     pub usb: Option<UsbConfig>,
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl ClientConfig {
@@ -152,6 +198,12 @@ impl ClientConfig {
         }
         for r in &c.routes {
             parse_prefix(r).ok_or_else(|| format!("route {r}: expected a.b.c.d/len"))?;
+        }
+        if let Some(p) = &c.proxy {
+            p.rules()?;
+            if p.listen.is_empty() {
+                return Err("[proxy] needs at least one listen address".into());
+            }
         }
         Ok(c)
     }

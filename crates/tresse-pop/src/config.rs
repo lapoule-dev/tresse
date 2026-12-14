@@ -15,11 +15,21 @@
 //! name = "laptop"
 //! public_key = "<64 hex digits>"
 //! address = "10.77.0.2"
+//!
+//! [egress]                          # optional: the split TCP proxy (ADR 0011)
+//! enabled = true                    # default
+//! allow = []                        # exceptions to the deny list
+//! deny = []                         # prefixes refused besides the defaults
 //! ```
+//!
+//! The PoP opens TCP connections for the streams devices open, except to
+//! its own networks: private, loopback, link-local (cloud metadata),
+//! shared, multicast and reserved ranges, and port 25.
 
 use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
+use tresse_proxy::{Cidr, EgressPolicy};
 
 /// Crypto module of every session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -63,10 +73,56 @@ pub struct PopConfig {
     pub tun: TunConfig,
     #[serde(default, rename = "device")]
     pub devices: Vec<DeviceConfig>,
+    #[serde(default)]
+    pub egress: EgressConfig,
+}
+
+/// TCP egress for the split proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EgressConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for EgressConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow: Vec::new(),
+            deny: Vec::new(),
+        }
+    }
+}
+
+impl EgressConfig {
+    /// The policy, or which prefix does not parse.
+    pub fn policy(&self) -> Result<EgressPolicy, String> {
+        let parse = |v: &[String]| {
+            v.iter()
+                .map(|c| c.parse::<Cidr>().map_err(|e| format!("[egress] {c}: {e}")))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let mut p = EgressPolicy {
+            allow: parse(&self.allow)?,
+            ..EgressPolicy::default()
+        };
+        p.deny.extend(parse(&self.deny)?);
+        Ok(p)
+    }
 }
 
 impl PopConfig {
     pub fn from_toml(s: &str) -> Result<Self, String> {
-        toml::from_str(s).map_err(|e| e.to_string())
+        let c: Self = toml::from_str(s).map_err(|e| e.to_string())?;
+        c.egress.policy()?;
+        Ok(c)
     }
 }
