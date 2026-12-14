@@ -1,0 +1,15 @@
+# Synthetic high-speed-train trace for link A: time_ms,delay_ms,loss_pct
+# Variable delay, handovers with short losses, one tunnel outage.
+0,30,0
+1000,45,0.5
+1500,120,5
+1700,40,0
+2500,35,0
+3000,60,2
+3200,250,30
+3400,50,0
+4000,30,0
+4500,0,100
+5300,40,0
+6000,80,1
+6500,35,0
