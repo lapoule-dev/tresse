@@ -12,11 +12,13 @@ use tokio::net::UdpSocket;
 use tokio::net::UnixListener;
 use tresse_adapt::Policy;
 use tresse_core::{PathMeta, Role, SessionConfig};
+use tresse_crypto::StreamCipher;
 use tresse_crypto::{AnyModule, NullModule, StaticKeypair, WgEmbedded, from_hex, random};
 use tresse_io::{
-    BindSpec, ConnectOptions, Driver, DriverConfig, DriverHandle, Interface, PathBinding, TunSpec,
-    bind_udp, connect, open_tun,
+    BindSpec, ConnectOptions, Driver, DriverConfig, DriverHandle, Interface, PathBinding,
+    StreamSetup, TunSpec, bind_udp, connect, open_tun,
 };
+use tresse_stream::Side;
 
 use crate::config::{ClientConfig, CryptoChoice, UsbConfig};
 use crate::control::format_status;
@@ -147,6 +149,10 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         crypto_tick: Duration::from_millis(100),
     };
     let (driver, handle) = Driver::new(dcfg, tun, crypto);
+    let streams = StreamSetup::new(StreamCipher::new(&est.stream_keys), Side::Initiator);
+    // The device accepts no stream: the receiver is dropped and the
+    // driver refuses any the PoP opens.
+    let (driver, _) = driver.with_streams(streams)?;
     let driver = tokio::spawn(driver.run());
     for (p, s) in cfg.paths.iter().zip(sockets) {
         let socket = handle.add_socket(s).await?;
@@ -188,6 +194,21 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         handle.clone(),
         Arc::clone(&pooled),
     ));
+    let mut proxies = Vec::new();
+    if let Some(p) = &cfg.proxy {
+        let rules = p.rules().map_err(bad)?;
+        let stats = Arc::default();
+        for addr in &p.listen {
+            let listener = tresse_proxy::tproxy::listen(*addr)?;
+            tracing::info!(%addr, "TCP proxy listening");
+            proxies.push(tokio::spawn(tresse_proxy::tproxy::run(
+                listener,
+                handle.clone(),
+                rules.clone(),
+                Arc::clone(&stats),
+            )));
+        }
+    }
     tracing::info!(tun = %tun_name, "tresse-client up");
     let r = tokio::select! {
         r = driver => r.map_err(io::Error::other).and_then(|r| r),
@@ -195,6 +216,9 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     };
     handle.shutdown().await;
     control.abort();
+    for p in proxies {
+        p.abort();
+    }
     if let Some(w) = watcher {
         w.abort();
     }
