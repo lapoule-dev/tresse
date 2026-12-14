@@ -19,7 +19,7 @@ use tresse_io::{
     BindSpec, Driver, DriverConfig, DriverHandle, MemDevice, PathBinding, StreamSetup, bind_udp,
 };
 use tresse_proto::mac::MacKey;
-use tresse_proxy::{Cidr, Egress, EgressPolicy, EgressStats, splice, to_addr};
+use tresse_proxy::{Cidr, Egress, EgressPolicy, EgressStats, splice_tcp, to_addr};
 use tresse_stream::Side;
 
 const LOCAL: &str = "127.0.0.1:0";
@@ -118,7 +118,7 @@ async fn setup(policy: EgressPolicy, dst: SocketAddr) -> Setup {
             let client = client.clone();
             tokio::spawn(async move {
                 let (tx, rx) = client.open_stream(to_addr(dst)).await.unwrap();
-                splice(tcp, tx, rx).await;
+                splice_tcp(tcp, tx, rx).await;
             });
         }
     });

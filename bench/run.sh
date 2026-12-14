@@ -7,14 +7,15 @@
 #
 # Modes:     tresse-null, tresse-wg, wg-only (plain WireGuard over link A),
 #            proxy-wg (tresse-wg, the bulk TCP flow through the split proxy,
-#            ADR 0011; the probe still crosses the tunnel).
+#            ADR 0011; the probe still crosses the tunnel), user-wg (the
+#            same with the user-space capture, ADR 0012).
 # Usage:     sudo bench/run.sh <bin-dir> <out-dir> [scenario...]
-# Env:       MODES="tresse-null tresse-wg proxy-wg wg-only"  DURATION=10  EVENT_AT=3
+# Env:       MODES="tresse-null tresse-wg proxy-wg user-wg wg-only"  DURATION=10  EVENT_AT=3
 #            BULK_RATE=20M  REQUIRE_NETEM=0
 set -euo pipefail
 BIN="$(cd "$1" && pwd)"; OUT="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODES="${MODES:-tresse-null tresse-wg proxy-wg wg-only}"
+MODES="${MODES:-tresse-null tresse-wg proxy-wg user-wg wg-only}"
 DURATION="${DURATION:-10}"; EVENT_AT="${EVENT_AT:-3}"; BULK_RATE="${BULK_RATE:-20M}"
 ALL_SCENARIOS="steady cut-a burst-loss delay-jump shared-cut flap trace-train cap cap-cut-a loss-ramp loss-both"
 SCENARIOS="${*:-$ALL_SCENARIOS}"
@@ -96,7 +97,7 @@ link_b() { "$@" tc vb0; "$@" tp vb1; }
 
 val() { echo "$1" | sed -n "s/^$2 = \"\(.*\)\"/\1/p"; }
 
-start_tresse() { # work crypto [proxy]
+start_tresse() { # work crypto [tproxy|user]
   local work="$1" crypto="$2" proxy="${3:-}" pk ck
   pk="$("$BIN/tresse-pop" keygen)"; ck="$("$BIN/tresse-pop" keygen)"
   cat > "$work/pop.toml" <<TOML
@@ -133,12 +134,12 @@ interface = "vb0"
 pop = "10.2.0.2:51820"
 carrier = 208010
 TOML
-  if [ -n "$proxy" ]; then printf '[proxy]\nlisten = ["0.0.0.0:7071"]\nports = [5201]\n' >> "$work/client.toml"; fi
+  if [ -n "$proxy" ]; then printf '[proxy]\ncapture = "%s"\nlisten = ["0.0.0.0:7071"]\nports = [5201]\n' "$proxy" >> "$work/client.toml"; fi
   ip netns exec tp "$BIN/tresse-pop" run -c "$work/pop.toml" > "$work/pop.log" 2>&1 &
   sleep 0.3
   ip netns exec tp "$ROOT/scripts/pop-nat.sh" tresse0 10.77.0.0/24 vi1
   ip netns exec tc "$BIN/tresse-client" run -c "$work/client.toml" > "$work/client.log" 2>&1 &
-  if [ -n "$proxy" ]; then ip netns exec tc "$ROOT/scripts/client-tproxy.sh" 7071 5201; fi
+  if [ "$proxy" = tproxy ]; then ip netns exec tc "$ROOT/scripts/client-tproxy.sh" 7071 5201; fi
   for _ in $(seq 1 50); do
     [ "$(ip netns exec tc "$BIN/tresse-ctl" -s "$work/client.sock" status 2>/dev/null | grep -c ' Active ')" = 2 ] && return 0
     sleep 0.2
@@ -209,7 +210,8 @@ run_one() { # scenario mode
   case "$m" in
     tresse-null) start_tresse "$work" null ;;
     tresse-wg) start_tresse "$work" wireguard ;;
-    proxy-wg) start_tresse "$work" wireguard proxy ;;
+    proxy-wg) start_tresse "$work" wireguard tproxy ;;
+    user-wg) start_tresse "$work" wireguard user ;;
     wg-only) start_wg_only "$work" ;;
   esac
   local count=$((DURATION * 50))

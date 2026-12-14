@@ -108,6 +108,8 @@ jobs:
         run: sudo -E tests/e2e/proxy.sh target/release null
       - name: Split TCP proxy, embedded WireGuard
         run: sudo -E tests/e2e/proxy.sh target/release wireguard
+      - name: Split TCP proxy, user-space capture (the iOS code path)
+        run: sudo -E tests/e2e/proxy.sh target/release wireguard user
 
   # Test bench and gate B (roadmap PR 9): every scenario in every mode under
   # netem; the report goes to the job summary and as an artifact.

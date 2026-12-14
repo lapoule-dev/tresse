@@ -15,12 +15,13 @@ use tresse_core::{PathMeta, Role, SessionConfig};
 use tresse_crypto::StreamCipher;
 use tresse_crypto::{AnyModule, NullModule, StaticKeypair, WgEmbedded, from_hex, random};
 use tresse_io::{
-    BindSpec, ConnectOptions, Driver, DriverConfig, DriverHandle, Interface, PathBinding,
-    StreamSetup, TunSpec, bind_udp, connect, open_tun,
+    BindSpec, ConnectOptions, Driver, DriverConfig, DriverHandle, Interface, PacketDevice,
+    PathBinding, StreamSetup, TunSpec, bind_udp, connect, open_tun,
 };
 use tresse_stream::Side;
+use tresse_usertcp::{Config as UserConfig, SplitDevice, Stack};
 
-use crate::config::{ClientConfig, CryptoChoice, UsbConfig};
+use crate::config::{Capture, ClientConfig, CryptoChoice, UsbConfig};
 use crate::control::format_status;
 use crate::usb::{IdPool, Rule, scan};
 
@@ -31,6 +32,19 @@ type Pooled = Arc<Mutex<BTreeMap<String, u8>>>;
 
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// Start the driver over `dev`; the device accepts no stream (the
+/// receiver is dropped, and the driver refuses any the PoP opens).
+fn start<T: PacketDevice>(
+    dcfg: DriverConfig,
+    dev: Arc<T>,
+    crypto: AnyModule,
+    streams: StreamSetup,
+) -> io::Result<(tokio::task::JoinHandle<io::Result<()>>, DriverHandle)> {
+    let (driver, handle) = Driver::new(dcfg, dev, crypto);
+    let (driver, _) = driver.with_streams(streams)?;
+    Ok((tokio::spawn(driver.run()), handle))
 }
 
 /// Run the client until Ctrl-C or a fatal error.
@@ -148,12 +162,28 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         session: SessionConfig::default(),
         crypto_tick: Duration::from_millis(100),
     };
-    let (driver, handle) = Driver::new(dcfg, tun, crypto);
     let streams = StreamSetup::new(StreamCipher::new(&est.stream_keys), Side::Initiator);
-    // The device accepts no stream: the receiver is dropped and the
-    // driver refuses any the PoP opens.
-    let (driver, _) = driver.with_streams(streams)?;
-    let driver = tokio::spawn(driver.run());
+    let user = match &cfg.proxy {
+        Some(p) if p.capture == Capture::User => Some(p.rules().map_err(bad)?),
+        _ => None,
+    };
+    let (driver, handle) = match user {
+        None => start(dcfg, tun, crypto, streams)?,
+        Some(rules) => {
+            let stack = Stack::new(UserConfig {
+                rules,
+                mtu: usize::from(cfg.tun.mtu),
+                ..UserConfig::default()
+            });
+            let (new_tx, new_rx) = tokio::sync::mpsc::channel(64);
+            let split = SplitDevice::new(Arc::clone(&tun), stack.clone(), new_tx);
+            tokio::spawn(stack.run(tun));
+            let (driver, handle) = start(dcfg, Arc::new(split), crypto, streams)?;
+            tokio::spawn(tresse_usertcp::serve(new_rx, handle.clone()));
+            tracing::info!("TCP proxy in user space");
+            (driver, handle)
+        }
+    };
     for (p, s) in cfg.paths.iter().zip(sockets) {
         let socket = handle.add_socket(s).await?;
         let binding = PathBinding {
@@ -195,7 +225,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         Arc::clone(&pooled),
     ));
     let mut proxies = Vec::new();
-    if let Some(p) = &cfg.proxy {
+    if let Some(p) = cfg.proxy.as_ref().filter(|p| p.capture == Capture::Tproxy) {
         let rules = p.rules().map_err(bad)?;
         let stats = Arc::default();
         for addr in &p.listen {
