@@ -289,8 +289,15 @@ fn check(r: &Report) {
         r.goodput_kbps,
         r.best_link_kbps
     );
-    assert!(r.goodput_kbps * 100 >= r.capacity_kbps * 60, "efficiency below 60 %");
-    assert!(r.longest_stall_ms <= 1500, "stall {} ms", r.longest_stall_ms);
+    assert!(
+        r.goodput_kbps * 100 >= r.capacity_kbps * 60,
+        "efficiency below 60 %"
+    );
+    assert!(
+        r.longest_stall_ms <= 1500,
+        "stall {} ms",
+        r.longest_stall_ms
+    );
 }
 
 #[test]
