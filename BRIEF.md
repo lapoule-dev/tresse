@@ -40,7 +40,7 @@ What the promise implies for this brief:
 - **Multi-PoP** is part of the design from the start.
 - **Generic layer 2**: the layer offers a link service independent of the carried protocol. Ethernet is one profile among others; a native link layer may be designed if it proves worthwhile.
 - **Programmable kernel data path**: on Linux the fast path must be able to run entirely in the kernel with eBPF.
-- **Hardware offload**: use NIC offloads and kernel-bypass I/O (DPDK or others) whenever they are available.
+- **Hardware offload, in order**: kernel offloads first (UDP GSO/GRO, TUN offload, checksum offload, RSS and multiqueue); AF_XDP where kernel bypass is needed; DPDK only on a dedicated appliance with cores to spare, never on a small PoP VM or where the kernel's TCP carries the proxy's egress (`docs/research/hardware-acceleration.md`).
 - **Research plan** included (section 14): several goals go beyond published state of the art.
 
 ## 1. Mission
