@@ -70,7 +70,7 @@ impl Default for PathConfig {
             warmup_rt: 5,
             initial_rtt: Duration::from_millis(100),
             reorder_threshold: 3,
-            min_cwnd: 64 * 1024,
+            min_cwnd: 256 * 1024,
             cwnd_gain: 2,
             bandwidth_window: Duration::from_secs(2),
             min_rtt_window: Duration::from_secs(10),

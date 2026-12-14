@@ -46,7 +46,7 @@ fn full_window_drops_bulk_but_never_interactive() {
     w.run(ms(500), |_, _| {});
     // A burst far above the floor window, within one instant.
     let mut congested = 0;
-    for _ in 0..200 {
+    for _ in 0..400 {
         match w.try_client_send(Class::Bulk, 9, 1200) {
             Ok(()) => {}
             Err(SessionError::Congested) => congested += 1,
