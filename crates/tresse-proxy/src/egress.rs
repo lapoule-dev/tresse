@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use tresse_io::Accepted;
 
 use crate::policy::EgressPolicy;
-use crate::{codes, splice, to_socket_addr};
+use crate::{codes, splice_tcp, to_socket_addr};
 
 /// Counters of one device's egress.
 #[derive(Debug, Default)]
@@ -71,7 +71,7 @@ impl Egress {
             }
         };
         self.stats.connected.fetch_add(1, Ordering::Relaxed);
-        let s = splice(tcp, a.tx, a.rx).await;
+        let s = splice_tcp(tcp, a.tx, a.rx).await;
         self.stats.bytes_up.fetch_add(s.down, Ordering::Relaxed);
         self.stats.bytes_down.fetch_add(s.up, Ordering::Relaxed);
     }

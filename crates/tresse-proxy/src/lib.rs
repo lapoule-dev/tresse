@@ -6,7 +6,7 @@
 //!
 //! - [`policy`]: which connections the device proxies (opt-in by
 //!   destination and port), and where the PoP refuses to connect.
-//! - [`splice`]: one TCP connection joined to one stream, both ways, with
+//! - [`splice`]: one connection joined to one stream, both ways, with
 //!   half-close and resets carried across.
 //! - [`tproxy`]: capture on Linux by transparent redirection (`TPROXY`).
 //! - [`egress`]: the PoP side.
@@ -23,7 +23,7 @@ pub mod tproxy;
 
 pub use egress::{Egress, EgressStats};
 pub use policy::{Cidr, EgressPolicy, ProxyRules};
-pub use splice::splice;
+pub use splice::{Endpoint, SpliceStats, splice, splice_tcp};
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
