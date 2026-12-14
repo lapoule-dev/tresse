@@ -540,6 +540,11 @@ impl<const H: usize, const R: usize> Path<H, R> {
             .saturating_mul(2)
             .saturating_add(self.cfg.feedback_interval);
         let reorder = self.cfg.reorder_threshold;
+        // A packet overtaken by later ones is lost only once it is also
+        // older than 9/8 RTT (as QUIC): links with jitter reorder, and
+        // reordering must not read as loss (ADR 0007).
+        let srtt = self.rtt.srtt();
+        let reorder_time = srtt.saturating_add((srtt / 8).max(Duration::from_millis(1)));
         let (mut acked, mut lost_n, mut freed) = (0u32, 0u32, 0u64);
         for p in self.sent.iter_mut().filter(|p| p.fate == Fate::InFlight) {
             if seq::diff(largest, p.seq) < 0 {
@@ -549,7 +554,9 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 false
             } else if seq::diff(p.seq, smallest) >= 0 {
                 // Inside the reported span and not acknowledged.
-                if (seq::diff(largest, p.seq) as u32) < reorder {
+                if (seq::diff(largest, p.seq) as u32) < reorder
+                    || now.saturating_since(p.at) <= reorder_time
+                {
                     continue;
                 }
                 true

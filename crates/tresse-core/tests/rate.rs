@@ -87,3 +87,29 @@ fn bulk_leaves_a_lossy_path() {
         "bulk stayed on the lossy path ({on0} vs {on1})"
     );
 }
+
+#[test]
+fn reordering_is_not_loss() {
+    // 30 ms each way plus up to 6 ms of jitter: heavy reordering at
+    // 5 packets per millisecond, no loss at all.
+    let mut a = Link::new(15, 1);
+    a.jitter = ms(6);
+    let mut b = Link::new(25, 2);
+    b.jitter = ms(6);
+    let mut w = World::new(vec![a, b], PathConfig::default());
+    w.run(ms(500), |_, _| {});
+    w.run(ms(3000), |w, _| {
+        for _ in 0..5 {
+            w.client_send(Class::Bulk, 9, 1200);
+        }
+    });
+    for id in 0..2 {
+        let p = w.client.path(id).unwrap();
+        let (acked, lost) = (p.counters(), p.loss_q16());
+        println!("path {id}: counters {acked:?}, loss {lost}/65536");
+        assert!(
+            p.loss_q16() < tresse_core::session::LOSS_MOVE / 4,
+            "path {id} sees loss {lost}"
+        );
+    }
+}
