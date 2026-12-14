@@ -1,0 +1,89 @@
+//! Rate control (ADR 0007): per-path window for bulk, interactive traffic
+//! never held back, bulk leaves a lossy path.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod sim;
+
+use sim::*;
+use tresse_core::{PathConfig, SessionError};
+use tresse_proto::Class;
+
+#[test]
+fn window_follows_measured_bandwidth() {
+    let mut w = World::new(vec![Link::new(10, 1)], PathConfig::default());
+    let floor = u64::from(PathConfig::default().min_cwnd);
+    w.run(ms(500), |_, _| {});
+    assert_eq!(
+        w.client.path(0).unwrap().cwnd(),
+        floor,
+        "floor before any data"
+    );
+
+    // About 48 Mbit/s of bulk for two seconds.
+    w.run(ms(2000), |w, _| {
+        for _ in 0..5 {
+            w.client_send(Class::Bulk, 9, 1200);
+        }
+    });
+    let p = w.client.path(0).unwrap();
+    println!(
+        "bandwidth {} kbit/s, cwnd {} B",
+        p.bandwidth_kbps(),
+        p.cwnd()
+    );
+    assert!(
+        p.bandwidth_kbps() > 20_000,
+        "bandwidth {}",
+        p.bandwidth_kbps()
+    );
+    assert!(p.cwnd() > floor, "cwnd {}", p.cwnd());
+}
+
+#[test]
+fn full_window_drops_bulk_but_never_interactive() {
+    let mut w = World::new(vec![Link::new(10, 1)], PathConfig::default());
+    w.run(ms(500), |_, _| {});
+    // A burst far above the floor window, within one instant.
+    let mut congested = 0;
+    for _ in 0..200 {
+        match w.try_client_send(Class::Bulk, 9, 1200) {
+            Ok(()) => {}
+            Err(SessionError::Congested) => congested += 1,
+            Err(e) => panic!("unexpected {e:?}"),
+        }
+    }
+    assert!(congested > 100, "only {congested} bulk packets refused");
+    for _ in 0..20 {
+        w.try_client_send(Class::Rt, 1, 160).unwrap();
+        w.try_client_send(Class::Ctrl, 2, 60).unwrap();
+    }
+    // Once acknowledged, the window opens again.
+    w.run(ms(200), |_, _| {});
+    w.try_client_send(Class::Bulk, 9, 1200).unwrap();
+}
+
+#[test]
+fn bulk_leaves_a_lossy_path() {
+    // Path 0 is fast but loses 20 %; path 1 is slower and clean.
+    let mut lossy = Link::new(10, 1);
+    lossy.loss_permille = 200;
+    let mut w = World::new(vec![lossy, Link::new(30, 2)], PathConfig::default());
+    w.run(ms(500), |_, _| {});
+    w.run(ms(2000), |w, _| w.client_send(Class::Bulk, 9, 1200));
+    let late = w.now;
+    w.run(ms(1000), |w, _| w.client_send(Class::Bulk, 9, 1200));
+    let (mut on0, mut on1) = (0, 0);
+    for r in w.pop_received() {
+        if r.class == Class::Bulk && r.at >= late {
+            if r.path_id == 0 { on0 += 1 } else { on1 += 1 }
+        }
+    }
+    let l = w.client.path(0).unwrap().loss_q16();
+    println!("loss on path 0: {l}/65536");
+    println!("last second: {on0} bulk packets on the lossy path, {on1} on the clean one");
+    assert!(
+        on1 > 4 * on0,
+        "bulk stayed on the lossy path ({on0} vs {on1})"
+    );
+}

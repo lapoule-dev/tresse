@@ -96,6 +96,9 @@ pub struct Stats {
     pub rejected: u64,
     /// Inner packets dropped: no usable path, too large, crypto refusal.
     pub send_dropped: u64,
+    /// Bulk packets dropped because every usable path's window was full
+    /// (ADR 0007): the sender's congestion control sees them as losses.
+    pub congested: u64,
     /// Datagrams dropped on a full socket or outbox, or with no remote.
     pub udp_dropped: u64,
     /// Payloads the crypto module refused.
@@ -406,12 +409,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     fn send_payload(&mut self, class: Class, flow_label: u16, payload: &[u8]) {
         let now = self.now();
         let ptype = self.crypto.payload_type();
-        if let Err(e) = self
+        match self
             .session
             .send(now, class, flow_label, ptype, payload, &mut self.outbox)
         {
-            tracing::debug!(error = ?e, ?class, len = payload.len(), "send dropped");
-            self.stats.send_dropped += 1;
+            Ok(_) => {}
+            Err(SessionError::Congested) => self.stats.congested += 1,
+            Err(e) => {
+                tracing::debug!(error = ?e, ?class, len = payload.len(), "send dropped");
+                self.stats.send_dropped += 1;
+            }
         }
         self.flush_outbox();
     }
