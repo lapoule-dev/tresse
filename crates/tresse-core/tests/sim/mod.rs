@@ -154,16 +154,27 @@ impl World {
 
     /// Send a client payload of `class`; the payload carries a sequence number.
     pub fn client_send(&mut self, class: Class, flow: u16, len: usize) {
+        let _ = self.try_client_send(class, flow, len);
+    }
+
+    /// Like [`World::client_send`], returning the session's verdict.
+    pub fn try_client_send(
+        &mut self,
+        class: Class,
+        flow: u16,
+        len: usize,
+    ) -> Result<(), tresse_core::SessionError> {
         let mut payload = vec![0u8; len.max(4)];
         payload[..4].copy_from_slice(&self.next_payload.to_be_bytes());
         self.sent_by_client.push((self.now, self.next_payload));
         self.next_payload += 1;
         let mut out = Out::default();
         let now = self.now;
-        let _ = self
+        let r = self
             .client
             .send(now, class, flow, PayloadType::IP, &payload, &mut out);
         self.enqueue(true, out);
+        r.map(|_| ())
     }
 
     pub fn pop_send(&mut self, class: Class, flow: u16, len: usize) {
