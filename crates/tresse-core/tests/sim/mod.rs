@@ -22,6 +22,9 @@ pub struct Link {
     pub up: bool,
     /// Loss in parts per thousand, applied deterministically.
     pub loss_permille: u32,
+    /// Extra delay drawn per packet in `[0, jitter]`: packets reorder, as
+    /// under netem with jitter.
+    pub jitter: Duration,
     pub carrier: u32,
 }
 
@@ -31,6 +34,7 @@ impl Link {
             delay: ms(delay_ms),
             up: true,
             loss_permille: 0,
+            jitter: Duration::ZERO,
             carrier,
         }
     }
@@ -147,8 +151,18 @@ impl World {
             if (h % 1000) < u64::from(link.loss_permille) {
                 continue;
             }
-            self.queue
-                .push((self.now + link.delay, path, to_pop, bytes));
+            let jitter_us = link.jitter.as_micros() as u64;
+            let extra = if jitter_us == 0 {
+                0
+            } else {
+                (self.loss_counter.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) % (jitter_us + 1)
+            };
+            self.queue.push((
+                self.now + link.delay + Duration::from_micros(extra),
+                path,
+                to_pop,
+                bytes,
+            ));
         }
     }
 
@@ -193,8 +207,10 @@ impl World {
         let now = self.now;
         self.client_in.now = Some(now);
         self.pop_in.now = Some(now);
-        let (due, rest): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|(at, ..)| *at <= now);
+        let (mut due, rest): (Vec<_>, Vec<_>) =
+            self.queue.drain(..).partition(|(at, ..)| *at <= now);
         self.queue = rest;
+        due.sort_by_key(|(at, ..)| *at);
         for (_, _, to_pop, bytes) in due {
             let mut out = Out::default();
             if to_pop {

@@ -289,6 +289,10 @@ async fn cut_link_keeps_the_session() {
     })
     .await;
 
+    if rt != N {
+        eprintln!("client: {:?}", s.client.stats().await.unwrap());
+        eprintln!("pop: {:?}", s.pop.stats().await.unwrap());
+    }
     // Interactive traffic is duplicated on both links: nothing lost.
     assert_eq!(rt, N, "interactive packets lost across the cut");
     // Bulk resumed on the surviving link: the tail arrived.
