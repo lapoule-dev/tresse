@@ -164,3 +164,34 @@ fn losses_are_reported_and_repaired() {
     assert!(s.lost > 100, "2 % loss must show: {}", s.lost);
     assert_eq!(s.acked.len(), total as usize);
 }
+
+/// An urgent payload goes on the best path and a copy on a second one: it
+/// arrives whichever path loses everything, and is delivered once.
+#[test]
+fn urgent_payload_is_copied_on_a_second_path() {
+    let delivered = |urgent: bool, lossy: usize| {
+        let mut w = World::new(
+            vec![capped(20, 20_000, 1), capped(40, 20_000, 2)],
+            PathConfig::default(),
+        );
+        let mut s = Sender::new();
+        w.run(Duration::from_secs(2), |w, _| s.pump(w, Some(500)));
+        w.run(Duration::from_millis(500), |w, _| s.collect(w));
+        let from = w.now;
+        let marker = 0xABCD_0001u32;
+        let mut payload = vec![0u8; LEN];
+        payload[..4].copy_from_slice(&marker.to_be_bytes());
+        w.links[lossy].loss_permille = 1000;
+        w.send_tagged_with(true, &payload, marker, urgent).unwrap();
+        w.run(Duration::from_millis(200), |_, _| {});
+        w.pop_received()
+            .iter()
+            .filter(|r| r.at >= from && r.payload[..4] == marker.to_be_bytes())
+            .count()
+    };
+    // Plain: lost when the path it took loses everything, so delivered in
+    // one of the two cases. Urgent: delivered once in both.
+    assert_eq!(delivered(false, 0) + delivered(false, 1), 1);
+    assert_eq!(delivered(true, 0), 1);
+    assert_eq!(delivered(true, 1), 1);
+}

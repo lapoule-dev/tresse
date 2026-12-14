@@ -146,6 +146,9 @@ pub struct Transmit {
     pub tag: u32,
     pub len: usize,
     pub stream: u32,
+    /// The payload resends the head of its stream: the receiver is blocked
+    /// on it. Worth a copy on a second path (`Session::send_tagged_urgent`).
+    pub urgent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -362,6 +365,8 @@ struct TagEntry {
     open: bool,
     credit: Option<u64>,
     reset: Option<u16>,
+    /// Resends the head of the stream (see [`Transmit::urgent`]).
+    urgent: bool,
 }
 
 const NO_SLOT: u16 = u16::MAX;
@@ -771,6 +776,7 @@ impl<P: Provider, const N: usize, const T: usize> Streams<P, N, T> {
                 tag,
                 len,
                 stream: id,
+                urgent: false,
             });
         }
         let w = self.cfg.window;
@@ -798,6 +804,7 @@ impl<P: Provider, const N: usize, const T: usize> Streams<P, N, T> {
                 tag,
                 len,
                 stream: entry.stream,
+                urgent: entry.urgent,
             });
         }
         None
@@ -849,6 +856,7 @@ impl<P: Provider, const N: usize, const T: usize> Streams<P, N, T> {
             let end = off + n;
             let fin = s.fin_at == Some(end) && !s.fin_acked && !s.fin_in_flight;
             let id = s.id;
+            let head = off <= s.acked;
             let (buf, _, retx_bits) = s.send_parts(w);
             let dst = wr.data(id, off, n as u16, fin).ok()?;
             let mut done = 0u64;
@@ -864,6 +872,7 @@ impl<P: Provider, const N: usize, const T: usize> Streams<P, N, T> {
                 done += chunk as u64;
             }
             if resend {
+                e.urgent = head;
                 bits::fill(retx_bits, w, off, n, false);
                 s.retx_hint = s.retx_hint.saturating_sub(n);
                 stats.bytes_resent += n;

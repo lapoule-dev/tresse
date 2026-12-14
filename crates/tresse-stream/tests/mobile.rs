@@ -48,7 +48,10 @@ fn transmit(w: &mut World, s: &mut S, to_pop: bool) {
         let Some(t) = s.poll_transmit(&mut buf) else {
             return;
         };
-        if w.send_tagged(to_pop, &buf[..t.len], t.tag).is_err() {
+        let urgent = t.urgent && std::env::var("NO_URGENT").is_err();
+        if w.send_tagged_with(to_pop, &buf[..t.len], t.tag, urgent)
+            .is_err()
+        {
             s.on_outcome(t.tag, false);
             return;
         }
@@ -81,6 +84,10 @@ struct Report {
     /// Mean capacity of the best single link: what one path could offer.
     best_link_kbps: u64,
     longest_stall_ms: u64,
+    stall_end_ms: u64,
+    /// Time spent in stalls of more than 200 ms, and their number.
+    stalled_ms: u64,
+    stalls: u64,
     per_second: Vec<(u64, u64)>, // (goodput, capacity) kbit/s
 }
 
@@ -116,6 +123,15 @@ fn run_with(
     let mut peer = None;
     let mut received_ms = vec![0u64; secs as usize * 1000 + 1];
     let mut buf = vec![0u8; 256 * 1024];
+    // TRACE=from,to,step (ms) prints the paths and the stream; TRACE alone
+    // traces the whole run every 250 ms.
+    let trace = std::env::var("TRACE").ok().map(|t| {
+        let v: Vec<u64> = t.split(',').filter_map(|x| x.parse().ok()).collect();
+        match v[..] {
+            [from, to, step] => (from, to, step.max(1)),
+            _ => (0, u64::MAX, 250),
+        }
+    });
     // The PoP answers the open with a byte so the stream exists both ways.
     for ms in 0..secs * 1000 {
         let (writer, wid) = if upload {
@@ -140,7 +156,7 @@ fn run_with(
             }
         }
         while client.poll_event().is_some() {}
-        if std::env::var("TRACE").is_ok() && ms % 250 == 0 {
+        if trace.is_some_and(|(from, to, step)| ms >= from && ms <= to && ms % step == 0) {
             let side = if upload { &w.client } else { &w.pop };
             let paths: Vec<String> = side
                 .paths()
@@ -207,13 +223,25 @@ fn run_with(
     // up (common blackouts excluded), after the first second.
     let mut longest = 0u64;
     let mut run_len = 0u64;
+    let mut stall_end = 0u64;
+    let (mut stalled_ms, mut stalls) = (0u64, 0u64);
     for (ms, &b) in received_ms.iter().enumerate().skip(1000) {
         let up = cap.get(ms).copied().unwrap_or(0) > 0;
         if b > 0 || !up {
+            if run_len > 200 {
+                stalled_ms += run_len;
+                stalls += 1;
+                if std::env::var("STALLS").is_ok() {
+                    println!("stall {} ms ending at {ms}", run_len);
+                }
+            }
             run_len = 0;
         } else {
             run_len += 1;
-            longest = longest.max(run_len);
+            if run_len > longest {
+                longest = run_len;
+                stall_end = ms as u64;
+            }
         }
     }
     let per_second = (0..secs as usize)
@@ -233,6 +261,9 @@ fn run_with(
         capacity_kbps,
         best_link_kbps,
         longest_stall_ms: longest,
+        stall_end_ms: stall_end,
+        stalled_ms,
+        stalls,
         per_second,
     }
 }
@@ -257,12 +288,13 @@ fn three_links(seed: u64) -> Vec<(Link, Mobile)> {
 fn show(name: &str, r: &Report) {
     println!(
         "{name}: goodput {} kbit/s, mean capacity {} kbit/s ({} %), best single link {} kbit/s, \
-         longest stall {} ms",
+         longest stall {} ms (ending at {} ms)",
         r.goodput_kbps,
         r.capacity_kbps,
         r.goodput_kbps * 100 / r.capacity_kbps.max(1),
         r.best_link_kbps,
-        r.longest_stall_ms
+        r.longest_stall_ms,
+        r.stall_end_ms
     );
     let line: Vec<String> = r
         .per_second
@@ -307,7 +339,8 @@ fn download_over_three_mobile_links() {
     check(&r);
 }
 
-/// Variants of the re-evaluation over several seeds (run with --ignored).
+/// Variants of the re-evaluation over several seeds (run with --ignored;
+/// NO_URGENT=1 sends head resends without their copy on a second path).
 #[test]
 #[ignore]
 fn reevaluation_matrix() {
@@ -322,6 +355,20 @@ fn reevaluation_matrix() {
             },
         ),
         (
+            "bandwidth window 2 s",
+            PathConfig {
+                bandwidth_window: Duration::from_secs(2),
+                ..PathConfig::default()
+            },
+        ),
+        (
+            "bandwidth window 500 ms",
+            PathConfig {
+                bandwidth_window: Duration::from_millis(500),
+                ..PathConfig::default()
+            },
+        ),
+        (
             "no probing",
             PathConfig {
                 probe_bytes: 0,
@@ -329,10 +376,13 @@ fn reevaluation_matrix() {
             },
         ),
     ];
-    for (name, cfg) in variants.into_iter().take(if only_default { 1 } else { 3 }) {
+    for (name, cfg) in variants
+        .into_iter()
+        .take(if only_default { 1 } else { usize::MAX })
+    {
         let mut eff = Vec::new();
-        let mut stall = 0;
-        for seed in 1..=4u64 {
+        let (mut stall, mut stalled, mut stalls) = (0, 0, 0);
+        for seed in 1..=8u64 {
             for upload in [true, false] {
                 let r = run_with(
                     three_links(seed * 10 + u64::from(upload)),
@@ -343,12 +393,19 @@ fn reevaluation_matrix() {
                 );
                 eff.push(r.goodput_kbps * 100 / r.capacity_kbps.max(1));
                 stall = stall.max(r.longest_stall_ms);
+                stalled += r.stalled_ms;
+                stalls += r.stalls;
             }
         }
         let mean = eff.iter().sum::<u64>() / eff.len() as u64;
+        let runs = eff.len() as u64;
         println!(
-            "{name}: efficiency mean {mean} %, min {} %, longest stall {stall} ms, all {eff:?}",
-            eff.iter().min().unwrap()
+            "{name}: efficiency mean {mean} %, min {} %, longest stall {stall} ms, \
+             stalls > 200 ms per run {}.{} totalling {} ms",
+            eff.iter().min().unwrap(),
+            stalls / runs,
+            stalls * 10 / runs % 10,
+            stalled / runs
         );
     }
 }

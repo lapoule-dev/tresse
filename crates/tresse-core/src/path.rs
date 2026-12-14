@@ -970,6 +970,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 self.loss_q16 = 0;
                 self.bandwidth_kbps = 0;
                 self.min_rtt_us = 0;
+                // What was in flight before will not be acknowledged: left
+                // counted, it would fill the probe budget and keep the path
+                // from being re-evaluated.
+                self.forget_in_flight();
             }
             _ => {}
         }
@@ -1098,6 +1102,21 @@ impl<const H: usize, const R: usize> Path<H, R> {
     /// Report every tagged payload still in flight as not delivered, and stop
     /// counting it in flight. The path went out of service: this is not a
     /// congestion signal, so the loss rate is left as it is (BRIEF 4c).
+    /// Drop every record still in flight, tagged ones reported lost,
+    /// without counting them in the loss rate.
+    fn forget_in_flight(&mut self) {
+        self.abandon_tagged();
+        for p in self.sent.iter_mut() {
+            if p.fate == Fate::InFlight {
+                p.fate = Fate::Lost;
+            }
+        }
+        self.in_flight = 0;
+        while self.sent.front().is_some_and(|p| p.fate != Fate::InFlight) {
+            self.sent.pop();
+        }
+    }
+
     fn abandon_tagged(&mut self) {
         let mut freed = 0u64;
         for p in self.sent.iter_mut() {

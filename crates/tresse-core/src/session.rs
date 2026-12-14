@@ -438,17 +438,14 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         let usable = |s: &&Slot<H, R>| s.path.usable_for(Class::Bulk);
         let any_usable = self.paths.iter().flatten().any(|s| usable(&s));
         let candidates = self.paths.iter().flatten().filter(|s| {
-            let room = if any_usable {
-                // No `should_leave` here: losses of tagged payloads are
-                // repaired, so a lossy path still adds capacity; the loss
-                // factor of `completion_us` already weighs it down, and a
-                // path left idle would keep a stale loss estimate forever.
-                usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now)
-            } else {
-                // Nothing proven: paths back in service carry a small probe
-                // of real data, so they are re-evaluated at once.
-                s.path.can_probe(bytes)
-            };
+            // No `should_leave` here: losses of tagged payloads are
+            // repaired, so a lossy path still adds capacity; the loss factor
+            // of `completion_us` already weighs it down, and a path left
+            // idle would keep a stale loss estimate forever. Paths back in
+            // service carry a small probe of real data, so they are
+            // re-evaluated at once, whatever the others do.
+            let room = (usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now))
+                || s.path.can_probe(bytes);
             room && s.path.has_tag_room()
         });
         if let Some(best) = candidates
@@ -463,6 +460,21 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         } else {
             Err(SessionError::NoPath)
         }
+    }
+
+    /// A second path for an urgent tagged payload sent on `primary`: the
+    /// earliest arrival among the other paths with room, pace ignored (one
+    /// packet).
+    fn pick_urgent_copy(&self, primary: u8, bytes: usize) -> Option<u8> {
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| s.path.id() != primary)
+            .filter(|s| {
+                s.path.usable_for(Class::Bulk) && s.path.has_room(bytes) && s.path.can_send(bytes)
+            })
+            .min_by_key(|s| self.completion_us(s, bytes))
+            .map(|s| s.path.id())
     }
 
     /// A path to carry a shadow copy of a tagged payload sent on `primary`.
@@ -648,6 +660,36 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         tag: u32,
         tx: &mut impl Transmit,
     ) -> Result<u8, SessionError> {
+        self.send_tagged_with(now, flow_label, payload_type, payload, tag, false, tx)
+    }
+
+    /// As [`Session::send_tagged`], for a payload that blocks the receiver
+    /// (a stream's head being resent): a copy also goes on the next best
+    /// path with room, so one more loss does not cost another round trip.
+    /// The copy is untagged; the receiver keeps the first by `global_seq`.
+    pub fn send_tagged_urgent(
+        &mut self,
+        now: Instant,
+        flow_label: u16,
+        payload_type: PayloadType,
+        payload: &[u8],
+        tag: u32,
+        tx: &mut impl Transmit,
+    ) -> Result<u8, SessionError> {
+        self.send_tagged_with(now, flow_label, payload_type, payload, tag, true, tx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_tagged_with(
+        &mut self,
+        now: Instant,
+        flow_label: u16,
+        payload_type: PayloadType,
+        payload: &[u8],
+        tag: u32,
+        urgent: bool,
+        tx: &mut impl Transmit,
+    ) -> Result<u8, SessionError> {
         if HEADER_LEN + payload.len() > MAX_DATAGRAM {
             return Err(SessionError::TooLarge);
         }
@@ -687,7 +729,13 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         // (nothing waits on it; the receiver keeps the first copy by
         // `global_seq`), so it is measured while the others carry the data.
         let total = HEADER_LEN + payload.len();
-        if let Some(shadow) = self.pick_shadow(path_id, total) {
+        let copy = if urgent {
+            self.pick_urgent_copy(path_id, total)
+                .or_else(|| self.pick_shadow(path_id, total))
+        } else {
+            self.pick_shadow(path_id, total)
+        };
+        if let Some(shadow) = copy {
             self.emit(
                 now,
                 shadow,

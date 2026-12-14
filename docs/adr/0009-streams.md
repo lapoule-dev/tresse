@@ -93,19 +93,37 @@ with the user, for these reasons:
 repaired, so a lossy path still adds capacity. The loss factor of the
 completion time already weighs it down.
 
+**Urgent head resends.** A payload that resends the head of a stream
+blocks the receiver. The stream marks it urgent, and
+`Session::send_tagged_urgent` sends a copy on the next best path with room.
+One more loss then does not cost another round trip. Redundancy stays
+limited to those resends.
+
+**Bandwidth window of 1 s** instead of 2 s, for every path: cellular
+capacity moves within a second.
+
+**Rejected: keeping a path that is suspect only because its delay jumped.**
+Such a path still delivers, but it holds the head of the stream for its
+whole delay jump. Giving its payloads back measured faster: 13 % less stall
+time. The evaluation and its measurements are in
+`docs/research/alternatives-evaluation.md`.
+
 ## Consequences
 
 - One stream uses every path at once. Simulation results:
   - links of 30 and 15 Mbit/s: 43.8 Mbit/s of payload, no loss after
     start-up;
   - three unstable mobile links: more than the best single link would give
-    even if used perfectly, with stalls under about a second while a link
-    works (`docs/reports/streams.md`).
+    even if used perfectly. Stalls stay under about a second while a link
+    works, but there are frequent ones of 200–300 ms: about one round trip
+    per lost head of stream (`docs/reports/streams.md`).
 - End-to-end semantics change for proxied TCP. The client acknowledges data
   before the server has it. This is opt-in per destination and documented
   with the proxy (PR 10c).
 - The pacing and re-evaluation rules apply to tagged payloads only. Bulk IP
-  packets keep the window of ADR 0007 until the proxy carries TCP.
+  packets keep the window of ADR 0007 until the proxy carries TCP. The
+  shorter bandwidth window applies to them too; the `netem` bench of ADR
+  0007 has to be run again.
 - A `Session` and a `Streams` hold their tables inline: the tag table, and
   in the session one outcome ring per path. Callers box them.
 - Kernel readiness stays a property of the core: no allocation, no

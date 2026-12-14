@@ -61,14 +61,17 @@ The bottleneck buffer holds 80 ms. The stream window is 4 MiB.
 
 | Scenario | Goodput | Capacity | Efficiency | Best single link | Longest stall |
 |---|---|---|---|---|---|
-| Download, 2 s blackout at 25 s | 17758 kbit/s | 25076 kbit/s | 70 % | 13665 kbit/s | 532 ms |
-| Upload, 3 s blackout at 20 s | 19804 kbit/s | 25786 kbit/s | 76 % | 16530 kbit/s | 1053 ms |
+| Download, 2 s blackout at 25 s | 17697 kbit/s | 25076 kbit/s | 70 % | 13665 kbit/s | 439 ms |
+| Upload, 3 s blackout at 20 s | 19649 kbit/s | 25786 kbit/s | 76 % | 16530 kbit/s | 549 ms |
+
+First version of this PR: 17758 and 19804 kbit/s, with longest stalls of
+532 and 1053 ms.
 
 **Test criteria.**
 
 | Criterion | Status |
 |---|---|
-| Goodput above the best single link | Met in both scenarios: +30 % and +20 % |
+| Goodput above the best single link | Met in both scenarios: +30 % and +19 % |
 | Efficiency of at least 60 % | Met |
 | Longest stall of at most 1.5 s | Met |
 
@@ -77,8 +80,8 @@ back.
 
 ## Re-evaluation ablation
 
-Eight runs (both directions, four seeds). Each variant turns one mechanism
-off.
+**First version (8 runs: both directions, four seeds).** Each variant turns
+one mechanism off.
 
 | Variant | Mean efficiency | Longest stall |
 |---|---|---|
@@ -88,16 +91,34 @@ off.
 | **Gentle drop following (kept)** | 77 % | 847 ms |
 | Probing cycle of 4 phases instead of 8 | 76 % | 720 ms |
 
-**Probing and shadow copies.** These matter most. Without them, a path
-coming back from an outage sees only the idle feedback cadence of one
-second. It stays out of service for seconds, and the stall reaches 4.8 s.
+- **Probing and shadow copies.** These matter most. Without them, a path
+  coming back from an outage sees only the idle feedback cadence of one
+  second. It stays out of service for seconds, and the stall reaches 4.8 s.
+- **Drop following.** This trades a few points of efficiency for fewer
+  stalls. The gentle version, at most a quarter down per sample and only
+  while a queue builds, is the compromise kept.
+- **4-phase cycle.** The difference is within run-to-run noise. The 8-phase
+  cycle is kept.
 
-**Drop following.** This trades about 3 points of efficiency for stalls
-halved. The gentle version, at most a quarter down per sample and only while
-a queue builds, is the compromise kept.
+**After evaluating the alternatives review (16 runs: 8 seeds × 2
+directions).** The details are in
+`docs/research/alternatives-evaluation.md`. The longest stall alone is too
+noisy, so this matrix also counts the stalls of more than 200 ms.
 
-**4-phase cycle.** The difference is within run-to-run noise. The 8-phase
-cycle is kept.
+| Variant | Efficiency (mean / min) | Stalls > 200 ms per run | Stalled per run |
+|---|---|---|---|
+| First version of this PR | 75 % / 69 % | 25.4 | 7159 ms |
+| **Current** | 76 % / 71 % | 22.6 | 6176 ms |
+| Current, without urgent copies | 76 % / 72 % | 25.1 | 7333 ms |
+| Current, bandwidth window 2 s | 76 % / 71 % | 23.0 | 6457 ms |
+| Current, no drop following | 79 % / 75 % | 27.4 | 7666 ms |
+| Current, no probing | 73 % / 67 % | 23.7 | 6763 ms |
+
+"Current" includes three changes:
+- resends of a stream's head are copied on a second path;
+- the bandwidth window is 1 s;
+- stale in-flight records are dropped when a path returns, and a path back
+  in service always gets its probe.
 
 ## Not met, or not yet measured
 
@@ -105,10 +126,13 @@ cycle is kept.
   - Each payload carries 32 bytes of tresse header plus stream framing.
   - After each handover or outage, a path restarts from a fresh
     measurement and probes its way back up.
-- **Stalls reach about 1 s during handovers.** One lost payload at the head
-  of the stream blocks the bytes behind it until its retransmission
-  arrives. Reinjecting the head-of-line bytes on a second path ahead of
-  time, as MPTCP's opportunistic retransmission does, is the next
-  candidate. It is not done here.
+- **Frequent short stalls.** About 23 stalls of more than 200 ms per 40 s
+  run add up to about 6 s, mostly 200–300 ms each. One lost payload at the
+  head of a stream blocks the bytes behind it for about one round trip.
+  - Copying head resends on a second path removed a share of them.
+  - Redundancy sent before the loss (cross-path parity, PR 10f) is the next
+    lever. It costs capacity, to be weighed against efficiency.
+  - Whether this matters depends on the application. For a download it
+    does not; for video it does.
 - **All of the above is simulated.** The real-network test comes with the
   TCP proxy (PR 10c) in the namespace test bench.
