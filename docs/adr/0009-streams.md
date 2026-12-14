@@ -1,6 +1,9 @@
 # 0009 — Reliable streams over tagged payloads
 
 Status: accepted (PR 10b).
+Date: 2026-12-14
+
+Supersedes the bandwidth window of ADR 0007 (2 s): 1 s, see Decision.
 
 ## Context
 
