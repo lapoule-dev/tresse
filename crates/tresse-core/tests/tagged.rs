@@ -1,0 +1,166 @@
+//! Tagged (reliable) payloads, ADR 0009: one sender spread over every path
+//! with room, every loss reported, nothing left behind by a cut.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod sim;
+
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use sim::{Link, World, ms};
+use tresse_core::{PathConfig, SessionError};
+use tresse_proto::Class;
+
+const LEN: usize = 1200;
+
+fn capped(delay: u64, kbps: u64, carrier: u32) -> Link {
+    let mut l = Link::new(delay, carrier);
+    l.rate_kbps = kbps;
+    l.buffer = ms(60);
+    l
+}
+
+/// A greedy reliable sender: lost tags first, then new ones, while the
+/// session accepts. Returns the tags acknowledged and the ones lost.
+struct Sender {
+    next: u32,
+    resend: VecDeque<u32>,
+    acked: BTreeSet<u32>,
+    lost: u64,
+    abandoned_on: Vec<u8>,
+}
+
+impl Sender {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            resend: VecDeque::new(),
+            acked: BTreeSet::new(),
+            lost: 0,
+            abandoned_on: Vec::new(),
+        }
+    }
+
+    fn collect(&mut self, w: &mut World) {
+        while let Some(o) = w.client.poll_outcome() {
+            if o.acked {
+                self.acked.insert(o.tag);
+            } else if !self.acked.contains(&o.tag) {
+                self.lost += 1;
+                self.abandoned_on.push(o.path_id);
+                self.resend.push_back(o.tag);
+            }
+        }
+    }
+
+    fn pump(&mut self, w: &mut World, limit: Option<u32>) {
+        self.collect(w);
+        loop {
+            let (tag, fresh) = match self.resend.front() {
+                Some(&t) => (t, false),
+                None if limit.is_some_and(|l| self.next >= l) => return,
+                None => (self.next, true),
+            };
+            match w.client_send_tagged(tag, LEN) {
+                Ok(_) => {
+                    if fresh {
+                        self.next += 1;
+                    } else {
+                        self.resend.pop_front();
+                    }
+                }
+                Err(SessionError::Congested | SessionError::NoPath) => return,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+}
+
+fn unique_at_pop(w: &World, from: tresse_core::Instant) -> usize {
+    w.pop_received()
+        .iter()
+        .filter(|r| r.class == Class::Stripe && r.at >= from)
+        .map(|r| u32::from_be_bytes(r.payload[..4].try_into().unwrap()))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+#[test]
+fn one_sender_uses_both_capped_links() {
+    let mut w = World::new(
+        vec![capped(15, 30_000, 1), capped(25, 15_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, None));
+    let lost0 = s.lost;
+    let from = w.now;
+    w.run(Duration::from_secs(3), |w, _| s.pump(w, None));
+    let steady_lost = s.lost - lost0;
+    let srtt: Vec<u128> = w
+        .client
+        .paths()
+        .map(|p| p.rtt().srtt().as_millis())
+        .collect();
+    let got = unique_at_pop(&w, from);
+    let kbps = got as u64 * LEN as u64 * 8 / 3 / 1000;
+    let per_path: Vec<usize> = (0..2)
+        .map(|p| {
+            w.pop_received()
+                .iter()
+                .filter(|r| r.at >= from && r.path_id == p)
+                .count()
+        })
+        .collect();
+    println!(
+        "goodput {kbps} kbit/s of 45000 (payload), per path {per_path:?}, \
+         lost {} ({steady_lost} after start-up), srtt {srtt:?} ms",
+        s.lost
+    );
+    // Payload only: headers and feedback take a few per cent of the links.
+    assert!(kbps > 38_000, "aggregate goodput {kbps} kbit/s");
+    assert!(per_path[0] > 0 && per_path[1] > 0);
+    // Paced: the bottlenecks do not overflow once start-up is over, and
+    // queueing stays a fraction of the base RTTs (30 and 50 ms).
+    assert!(steady_lost < 50, "{steady_lost} losses after start-up");
+    assert!(srtt[0] < 60 && srtt[1] < 90, "queueing: srtt {srtt:?} ms");
+}
+
+#[test]
+fn a_cut_gives_back_what_its_path_carried() {
+    let mut w = World::new(
+        vec![capped(15, 30_000, 1), capped(25, 15_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    let total = 20_000;
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, Some(total)));
+    w.links[0].up = false;
+    w.run(Duration::from_secs(12), |w, _| s.pump(w, Some(total)));
+    s.collect(&mut w);
+    assert!(
+        s.abandoned_on.contains(&0),
+        "the cut path gave nothing back"
+    );
+    assert_eq!(s.acked.len(), total as usize, "every payload acknowledged");
+    assert_eq!(
+        unique_at_pop(&w, tresse_core::Instant::from_micros(0)),
+        total as usize
+    );
+}
+
+#[test]
+fn losses_are_reported_and_repaired() {
+    let mut a = capped(15, 30_000, 1);
+    a.loss_permille = 20;
+    let mut b = capped(25, 15_000, 2);
+    b.loss_permille = 20;
+    let mut w = World::new(vec![a, b], PathConfig::default());
+    let mut s = Sender::new();
+    let total = 15_000;
+    w.run(Duration::from_secs(8), |w, _| s.pump(w, Some(total)));
+    s.collect(&mut w);
+    println!("lost {} of {total}", s.lost);
+    assert!(s.lost > 100, "2 % loss must show: {}", s.lost);
+    assert_eq!(s.acked.len(), total as usize);
+}

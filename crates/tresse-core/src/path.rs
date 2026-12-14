@@ -100,6 +100,8 @@ pub enum PathError {
     Amplification,
     /// The path is closed.
     Closed,
+    /// No room left to track one more tagged payload.
+    Full,
 }
 
 /// Outcome of a received packet.
@@ -136,6 +138,18 @@ struct Sent {
     at: Instant,
     bytes: u32,
     fate: Fate,
+    /// The caller's tag for a reliable payload: its fate is reported.
+    tag: Option<u32>,
+}
+
+/// What became of a tagged (reliable) payload sent on a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Outcome {
+    pub tag: u32,
+    pub path_id: u8,
+    /// Acknowledged by the peer; otherwise lost, or abandoned with its path,
+    /// and to be sent again.
+    pub acked: bool,
 }
 
 /// One path of a session.
@@ -184,10 +198,22 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     /// Window-limited rounds since the estimate last grew.
     plateau_rounds: u8,
     round_end: Instant,
+    // Pacing of tagged payloads (ADR 0009), as BBR: start-up at
+    // `startup_pacing_pct`, then a drain of the queue start-up built, then
+    // a cycle of eight phases of one minimum RTT probing at 125 %, draining
+    // at 75 %, cruising at 100 %.
+    paced_until: Instant,
+    draining: bool,
+    cycle_phase: u8,
+    cycle_start: Instant,
     /// Bytes in flight reached half the window this round: the inner
     /// sender, not its own demand, was what limited the rate.
     round_full: bool,
     rtt: RttEstimator,
+    /// Fates of tagged payloads not yet collected by the session. Together
+    /// with the tagged records in `sent`, never more than `H` (see
+    /// [`Path::has_tag_room`]), so it never overflows.
+    outcomes: Ring<Outcome, H>,
 
     // Receive side.
     replay: ReplayWindow,
@@ -242,8 +268,13 @@ impl<const H: usize, const R: usize> Path<H, R> {
             full_bw_kbps: 0,
             plateau_rounds: 0,
             round_end: now,
+            paced_until: now,
+            draining: false,
+            cycle_phase: 0,
+            cycle_start: now,
             round_full: false,
             rtt: RttEstimator::new(cfg.initial_rtt),
+            outcomes: Ring::default(),
             replay: ReplayWindow::default(),
             rx_ranges: RxRanges::default(),
             received: 0,
@@ -385,10 +416,97 @@ impl<const H: usize, const R: usize> Path<H, R> {
             self.plateau_rounds = self.plateau_rounds.saturating_add(1);
             // Loss above 2 % in a full round: the bottleneck queue
             // overflows, the capacity is reached (as BBRv2).
-            if self.plateau_rounds >= self.cfg.startup_rounds || self.loss_q16 > LOSS_ONE / 50 {
+            if self.startup
+                && (self.plateau_rounds >= self.cfg.startup_rounds || self.loss_q16 > LOSS_ONE / 50)
+            {
                 self.startup = false;
+                self.draining = true;
             }
         }
+    }
+
+    /// Pacing gains of the probing cycle, percent.
+    const CYCLE: [u32; 8] = [125, 75, 100, 100, 100, 100, 100, 100];
+
+    /// Rate at which tagged payloads are paced now, kbit/s (0: not paced,
+    /// before any bandwidth estimate: the window floor bounds the burst).
+    pub fn pacing_rate_kbps(&self) -> u32 {
+        let bw = u64::from(self.bandwidth_kbps);
+        let pct = if self.startup {
+            u64::from(self.cfg.startup_pacing_pct)
+        } else if self.draining {
+            // The inverse of the start-up gain.
+            10_000 / u64::from(self.cfg.startup_pacing_pct.max(1))
+        } else {
+            let i = usize::from(self.cycle_phase) % Self::CYCLE.len();
+            u64::from(Self::CYCLE.get(i).copied().unwrap_or(100))
+        };
+        let rate = bw.saturating_mul(pct) / 100;
+        let rate = if self.startup {
+            // Before the estimate means anything, the window floor per RTT
+            // (the burst the window allows anyway), so start-up measures
+            // the link rather than its own slow start.
+            let rtt = match self.min_rtt_us {
+                0 => micros(self.rtt.srtt()),
+                r => r,
+            }
+            .max(1_000);
+            let floor = u64::from(self.cfg.min_cwnd).saturating_mul(8_000) / rtt;
+            rate.max(floor)
+        } else {
+            rate
+        };
+        u32::try_from(rate).unwrap_or(u32::MAX)
+    }
+
+    /// Whether the pace allows a tagged payload now.
+    pub fn pacing_ready(&self, now: Instant) -> bool {
+        self.pacing_rate_kbps() == 0 || self.paced_until <= now + self.cfg.pacing_quantum
+    }
+
+    /// When the pace next allows a tagged payload, if it does not now.
+    pub fn pacing_release(&self, now: Instant) -> Option<Instant> {
+        if self.pacing_ready(now) {
+            return None;
+        }
+        let ahead = self.paced_until.saturating_since(now);
+        Some(now + ahead.saturating_sub(self.cfg.pacing_quantum))
+    }
+
+    /// The sender had more to send than this path allowed: the rounds that
+    /// follow tell what the link can carry (see `end_round`).
+    pub fn note_limited(&mut self) {
+        self.round_full = true;
+    }
+
+    /// Account a tagged payload of `bytes` in the pace, and move the phases.
+    fn pace(&mut self, now: Instant, bytes: u32) {
+        let bdp = u64::from(self.bandwidth_kbps).saturating_mul(
+            self.min_rtt_us
+                .saturating_add(micros(self.cfg.feedback_interval)),
+        ) / 8_000;
+        if self.draining && self.in_flight <= bdp {
+            self.draining = false;
+            self.cycle_phase = 0;
+            self.cycle_start = now;
+        }
+        let phase = Duration::from_micros(self.min_rtt_us).max(Duration::from_millis(10));
+        if !self.startup && !self.draining && now.saturating_since(self.cycle_start) >= phase {
+            self.cycle_phase = (self.cycle_phase + 1) % 8;
+            self.cycle_start = now;
+        }
+        let rate = u64::from(self.pacing_rate_kbps());
+        if rate == 0 {
+            return;
+        }
+        // bits / (kbit/s) = ms; × 1000 = µs.
+        let us = u64::from(bytes).saturating_mul(8_000) / rate;
+        let from = if self.paced_until > now {
+            self.paced_until
+        } else {
+            now
+        };
+        self.paced_until = from + Duration::from_micros(us);
     }
 
     /// Whether `bytes` more of bulk traffic fit in the congestion window.
@@ -447,6 +565,43 @@ impl<const H: usize, const R: usize> Path<H, R> {
     /// `data` is false for control packets. Fails closed: nothing is recorded
     /// if the cap forbids the send.
     pub fn on_sent(&mut self, now: Instant, bytes: usize, data: bool) -> Result<u32, PathError> {
+        self.record_sent(now, bytes, data, None)
+    }
+
+    /// Like [`Path::on_sent`] for a reliable data payload: its fate will be
+    /// reported as an [`Outcome`] carrying `tag`. Check
+    /// [`Path::has_tag_room`] first.
+    pub fn on_sent_tagged(
+        &mut self,
+        now: Instant,
+        bytes: usize,
+        tag: u32,
+    ) -> Result<u32, PathError> {
+        if !self.has_tag_room() {
+            return Err(PathError::Full);
+        }
+        self.record_sent(now, bytes, true, Some(tag))
+    }
+
+    /// Whether one more tagged payload can be tracked: its record must not
+    /// push an unresolved tagged record out of the history, and its outcome
+    /// must have room.
+    pub fn has_tag_room(&self) -> bool {
+        self.sent.len() + self.outcomes.len() < H
+    }
+
+    /// Next fate of a tagged payload, if any.
+    pub fn poll_outcome(&mut self) -> Option<Outcome> {
+        self.outcomes.pop()
+    }
+
+    fn record_sent(
+        &mut self,
+        now: Instant,
+        bytes: usize,
+        data: bool,
+        tag: Option<u32>,
+    ) -> Result<u32, PathError> {
         if self.state == PathState::Closed {
             return Err(PathError::Closed);
         }
@@ -467,9 +622,23 @@ impl<const H: usize, const R: usize> Path<H, R> {
             at: now,
             bytes: bytes32,
             fate: Fate::InFlight,
+            tag,
         });
+        if tag.is_some() {
+            self.pace(now, bytes32);
+        }
         if let Some(old) = evicted.filter(|p| p.fate == Fate::InFlight) {
             self.in_flight = self.in_flight.saturating_sub(u64::from(old.bytes));
+            // Only untagged sends can get here with a full history (tagged
+            // ones check `has_tag_room`): report the record pushed out as
+            // lost so its payload is sent again.
+            if let Some(tag) = old.tag {
+                self.outcomes.push(Outcome {
+                    tag,
+                    path_id: self.id,
+                    acked: false,
+                });
+            }
         }
         self.in_flight = self.in_flight.saturating_add(u64::from(bytes32));
         if data && self.in_flight.saturating_mul(2) >= self.cwnd() {
@@ -635,6 +804,13 @@ impl<const H: usize, const R: usize> Path<H, R> {
             };
             p.fate = if lost { Fate::Lost } else { Fate::Acked };
             freed = freed.saturating_add(u64::from(p.bytes));
+            if let Some(tag) = p.tag {
+                self.outcomes.push(Outcome {
+                    tag,
+                    path_id: self.id,
+                    acked: !lost,
+                });
+            }
             if lost {
                 lost_n += 1;
             } else {
@@ -729,12 +905,18 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if !self.state.can_go_to(next) {
             return None; // unreachable by construction; never panic
         }
+        if self.state == Active {
+            // Leaving service: what this path still carries is given back
+            // at once, to be sent on the others (reinjection).
+            self.abandon_tagged();
+        }
         match (self.state, next) {
             (_, Suspect) => self.suspect_since = now,
             (Suspect | Standby, Active) => {
                 // Back in service, perhaps a different link: measure again.
                 self.warmup = 0;
                 self.startup = true;
+                self.draining = false;
                 self.full_bw_kbps = 0;
                 self.plateau_rounds = 0;
             }
@@ -857,8 +1039,31 @@ impl<const H: usize, const R: usize> Path<H, R> {
             to: PathState::Closed,
             at: now,
         };
+        self.abandon_tagged();
         self.state = PathState::Closed;
         Some(t)
+    }
+
+    /// Report every tagged payload still in flight as not delivered, and stop
+    /// counting it in flight. The path went out of service: this is not a
+    /// congestion signal, so the loss rate is left as it is (BRIEF 4c).
+    fn abandon_tagged(&mut self) {
+        let mut freed = 0u64;
+        for p in self.sent.iter_mut() {
+            if p.fate != Fate::InFlight {
+                continue;
+            }
+            if let Some(tag) = p.tag {
+                p.fate = Fate::Lost;
+                freed = freed.saturating_add(u64::from(p.bytes));
+                self.outcomes.push(Outcome {
+                    tag,
+                    path_id: self.id,
+                    acked: false,
+                });
+            }
+        }
+        self.in_flight = self.in_flight.saturating_sub(freed);
     }
 
     /// Age of the oldest packet still in flight, if any: the sender-side
