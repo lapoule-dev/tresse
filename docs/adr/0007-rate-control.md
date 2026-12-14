@@ -19,7 +19,7 @@ The core must stay `no_std`, without allocation or floating point
 ## Decision
 
 - **A window per path, for bulk only.** `cwnd = cwnd_gain × bandwidth ×
-  (min RTT + feedback interval)`, at least `min_cwnd` (64 KiB). The
+  (min RTT + feedback interval)`, at least `min_cwnd` (256 KiB). The
   bandwidth is the maximum of the delivery rates the peer reported in
   `PATH_STATUS` over `bandwidth_window` (2 s); the min RTT is the minimum
   over `min_rtt_window` (10 s). The feedback interval is added because
@@ -49,6 +49,13 @@ The core must stay `no_std`, without allocation or floating point
   as lost on loss-free links; with loss-based rerouting, that sent bulk
   back and forth between paths and cut its rate to 14.5 Mbit/s in the CI
   namespace test (116 Mbit/s at PR 9).
+
+- **Start-up.** The floor is 256 KiB, one bandwidth-delay product of
+  35 Mbit/s at 60 ms, and the receiver measures its delivery rate over
+  40 ms. With a 64 KiB floor and a 100 ms measure, the window lagged the
+  inner TCP's slow start: TCP met a drop near 17 Mbit/s (64 KiB over a
+  30 ms RTT) and Cubic took seconds to climb back; bulk averaged
+  14.5 Mbit/s over 3 s in the CI namespace test.
 
 ## Consequences
 
