@@ -21,7 +21,7 @@ mod wire;
 
 pub use any::AnyModule;
 pub use handshake::{Established, HANDSHAKE_MAX, HandshakeError, Initiator, Responder};
-pub use keys::{StaticKeypair, from_hex, handshake_mac_key, random, to_hex};
+pub use keys::{StaticKeypair, StreamKeys, from_hex, handshake_mac_key, random, to_hex};
 pub use null::NullModule;
 pub use wg::WgEmbedded;
 pub use wire::{HandshakePacket, STAGE_INIT, STAGE_RESPONSE, decode_handshake, encode_handshake};
