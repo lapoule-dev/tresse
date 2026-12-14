@@ -15,6 +15,7 @@ pub mod device;
 pub mod driver;
 pub mod handshake;
 pub mod socket;
+pub mod streams;
 
 pub use device::{MemDevice, MemPeer, PacketDevice};
 pub use driver::{
@@ -22,6 +23,7 @@ pub use driver::{
 };
 pub use handshake::{ConnectOptions, connect};
 pub use socket::{BindSpec, Interface, bind_udp};
+pub use streams::{Accepted, FromStream, StreamRx, StreamSetup, StreamStats, StreamTx};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use device::{TunSpec, open_tun};
