@@ -37,9 +37,30 @@ No interval is empty across the cut: the connection is not interrupted.
 
 ## Bench under netem (CI)
 
-Mode `proxy-wg`: tresse with WireGuard, the bulk TCP flow through the proxy,
-the interactive probe through the tunnel as before. Compared with
-`tresse-wg` (the same TCP flow through the tunnel, pinned to one path) and
-`wg-only`.
+Mode `proxy-wg`: tresse with WireGuard, the bulk TCP flow (an upload)
+through the proxy, the interactive probe through the tunnel as before.
+Compared with `tresse-wg` (the same TCP flow through the tunnel, pinned to
+one path) and `wg-only` (plain WireGuard over link A). Capped links: A
+30 Mbit/s, B 15 Mbit/s, netem queues of 300 and 160 packets. Throughput
+measured at the receiver over the 10 s run: the sender's per-second
+figures count bytes the proxy buffers locally.
 
-Pending: the first CI run of this branch.
+Run of commit dc7689a (stream window 512 KiB):
+
+| Scenario | proxy-wg | tresse-wg | wg-only |
+|---|---|---|---|
+| `cap`: both links, no event | 28.8 Mbit/s | 26.3 | 27.0 |
+| `cap-cut-a`: link A cut at 3 s | 16.5 | 12.1 | 0 |
+| `loss-both`: 3 % loss on A, 1 % on B | **34.1** | 1.8 | 1.8 |
+| `loss-ramp`: loss on A rising to 20 % and back | **31.5** | 13.2 | 13.0 |
+
+- **Under loss: met.** The proxied flow carries 19 times plain TCP's
+  throughput with 3 % and 1 % loss, and 2.4 times on the ramp: losses on
+  the radio no longer reach the application's TCP.
+- **Aggregation: not met.** 28.8 Mbit/s is under the best single link
+  (30). The likely cause is the stream window: 512 KiB against a
+  bandwidth-delay product of about 45 Mbit/s × 150 ms (delay plus netem
+  queues) ≈ 840 KB. The window is raised to 2 MiB; measured below.
+- **Cut under load:** 16.5 against 12.1 Mbit/s, with one empty second
+  after the cut (the in-flight data of the dead path is repaired on B).
+  The interactive probe crossed the cut with a 43 ms perceived outage.
