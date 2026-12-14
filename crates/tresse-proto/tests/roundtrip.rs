@@ -72,7 +72,9 @@ proptest! {
     }
 
     #[test]
-    fn expand_is_inverse_of_truncation(value: u32, offset in -32_768i32..32_767) {
+    fn expand_is_inverse_of_truncation(value: u32, offset in -32_767i32..=32_767) {
+        // `value - reference` must lie in [-32768, 32767]: an offset of
+        // -32768 puts it at +32768, the ambiguous half-window point.
         let reference = value.wrapping_add_signed(offset);
         prop_assert_eq!(seq::expand(reference, value & 0xFFFF, 16), value);
     }
