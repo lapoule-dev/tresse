@@ -105,6 +105,10 @@ pub struct World {
 
 impl World {
     pub fn new(links: Vec<Link>, path_cfg: PathConfig) -> Self {
+        Self::new_with(links, path_cfg, SessionConfig::default())
+    }
+
+    pub fn new_with(links: Vec<Link>, path_cfg: PathConfig, session_cfg: SessionConfig) -> Self {
         let k1 = MacKey([1; 16]);
         let k2 = MacKey([2; 16]);
         let now = Instant::from_micros(10_000_000);
@@ -117,7 +121,7 @@ impl World {
             },
             [7; 16],
             path_cfg.clone(),
-            SessionConfig::default(),
+            session_cfg.clone(),
         ));
         let pop = Box::new(Sess::new(
             Role::Responder,
@@ -125,7 +129,7 @@ impl World {
             SessionKeys { tx: k2, rx: k1 },
             [8; 16],
             path_cfg,
-            SessionConfig::default(),
+            session_cfg,
         ));
         for (i, l) in links.iter().enumerate() {
             client
@@ -251,10 +255,10 @@ impl World {
             }
         }
         let mut out = Out::default();
-        self.client.on_timeout(now, &mut out);
+        self.client.on_timeout(now, &mut out, &mut self.client_in);
         self.enqueue(true, out);
         let mut out = Out::default();
-        self.pop.on_timeout(now, &mut out);
+        self.pop.on_timeout(now, &mut out, &mut self.pop_in);
         self.enqueue(false, out);
     }
 

@@ -58,6 +58,10 @@ These tests need two iPhones, a developer account and a person to run them; they
 | 9 | `feat/bench` | `tresse-bench`: `netem` scenarios, trace replay, plain WireGuard baseline, RTP-like probe for perceived outage | Baseline table produced by one command |
 | 9b | `feat/rate-control` | Per-path rate control and priority of interactive over bulk at the sockets (the two misses of PR 8: bulk recovery after a cut, interactive loss under saturation) | The bench shows both improved against PR 9's numbers |
 | 10 | `feat/usb-pooling` | USB pooling on the Linux client: tethered phones detected and used as paths, hot-plugged and unplugged while the client runs (ADR 0008) | Several tethered phones used at once; count per host recorded |
+| 10b | `feat/striping` | Aggregation of a single flow: bulk scheduled per packet over every path with room (earliest arrival), receiver reorder buffer per lane with a hold bounded by the paths' delay skew and a fast release on per-path timestamps (ADR 0009) | One TCP flow uses the sum of two capped links in the bench, upload and download |
+| 10c | `feat/ecn-pacing` | ECN: inner ECN-capable packets marked CE before the window is full, dropped only beyond it; per-path pacing at the estimated rate | Fewer bulk drops and lower queueing delay at equal throughput, ECN and non-ECN TCP |
+| 10d | `feat/realtime` | Video calls: bulk window capped on paths carrying interactive traffic to bound queueing delay; interactive path choice by one-way delay and jitter; WebRTC-like probe (audio + 2.5 Mbit/s video) in the bench with freeze counts | No freeze and p99 frame delay within target with an upload running, across every scenario |
+| 10e | `feat/stability` | Long randomized runs (nightly), NAT rebinding of a path, bounded CPU and memory, fixes of flaky tests; PoP deployment kit for a small GCP VM (systemd, nftables, install script) | One hour of random events without losing the session; deployable PoP |
 
 **Gate B.** Rerouting under 50 ms under `netem`. Report `docs/reports/gate-b.md`.
 

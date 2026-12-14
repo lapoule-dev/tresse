@@ -34,6 +34,7 @@ pub mod flows;
 pub mod packet;
 pub mod path;
 pub mod ranges;
+pub mod reorder;
 pub mod replay;
 pub mod ring;
 pub mod rng;

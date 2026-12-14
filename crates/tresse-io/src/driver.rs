@@ -541,7 +541,11 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             }
         }
         self.flush_outbox();
+        self.open_inbox(opened, frames);
+    }
 
+    /// Open what the session delivered; inner packets go to `frames`.
+    fn open_inbox(&mut self, opened: &mut [u8], frames: &mut Vec<Vec<u8>>) {
         let items = std::mem::take(&mut self.inbox.items);
         let buf = std::mem::take(&mut self.inbox.buf);
         for &(_ptype, start, len) in &items {
@@ -591,7 +595,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
 
     fn on_timer(&mut self) {
         let now = self.now();
-        self.session.on_timeout(now, &mut self.outbox);
+        self.session
+            .on_timeout(now, &mut self.outbox, &mut self.inbox);
         self.flush_outbox();
         while let Some(e) = self.session.poll_event() {
             match e {
@@ -720,6 +725,14 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         self.handle_sealed(r, &sealed, Class::Ctrl, 0);
                     }
                     self.on_timer();
+                    // Striped packets released by the reorder buffer.
+                    self.open_inbox(&mut opened, &mut frames);
+                    for f in frames.drain(..) {
+                        match device.send(&f).await {
+                            Ok(_) => self.stats.device_tx += 1,
+                            Err(e) => log_device_error(&e),
+                        }
+                    }
                 }
             }
         };

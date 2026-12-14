@@ -75,7 +75,7 @@ fn bulk_leaves_a_lossy_path() {
     w.run(ms(1000), |w, _| w.client_send(Class::Bulk, 9, 1200));
     let (mut on0, mut on1) = (0, 0);
     for r in w.pop_received() {
-        if r.class == Class::Bulk && r.at >= late {
+        if matches!(r.class, Class::Bulk | Class::Stripe) && r.at >= late {
             if r.path_id == 0 { on0 += 1 } else { on1 += 1 }
         }
     }

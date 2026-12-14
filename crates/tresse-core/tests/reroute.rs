@@ -92,7 +92,7 @@ fn bulk_gap(cfg: PathConfig) -> (Duration, Duration) {
     let resumed = w
         .pop_received()
         .iter()
-        .find(|r| r.class == Class::Bulk && r.at > cut && r.path_id == 1)
+        .find(|r| matches!(r.class, Class::Bulk | Class::Stripe) && r.at > cut && r.path_id == 1)
         .map(|r| r.at - cut)
         .unwrap();
     (gap, resumed)

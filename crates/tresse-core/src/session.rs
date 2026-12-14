@@ -9,9 +9,13 @@
 //! - `CTRL`: control frames for a path travel on that path.
 //! - `RT`: duplicated on the two best paths, preferring different carriers;
 //!   the receiver delivers the first copy.
-//! - `BULK` and, until PR 21, `STRIPE`: one path per flow (flow pinning),
-//!   chosen by estimated completion time; a flow moves at once when its path
-//!   becomes unusable, otherwise only after a flowlet gap.
+//! - `BULK`, with striping (the default, ADR 0009): sent as `STRIPE`, each
+//!   packet on the path where it would arrive first among those with room
+//!   in their window and a delay close enough to the fastest; the receiver
+//!   reorders per lane ([`crate::reorder`]). One flow uses every path.
+//! - `BULK` without striping: one path per flow (flow pinning), chosen by
+//!   estimated completion time; a flow moves at once when its path becomes
+//!   unusable, otherwise only after a flowlet gap.
 
 use core::time::Duration;
 
@@ -27,6 +31,7 @@ use crate::dedup::Dedup;
 use crate::flows::FlowTable;
 use crate::packet::{AnyHeader, Dropped, authenticate};
 use crate::path::{LOSS_ONE, Need, Path, PathState, Role, RxVerdict, Transition};
+use crate::reorder::{Item, Reorder, STRIPE_LANES, lane_of};
 use crate::ring::Ring;
 use crate::rng::SeededRng;
 use crate::time::{Instant, micros};
@@ -54,6 +59,16 @@ pub struct SessionConfig {
     pub compact_max_payload: usize,
     /// Rate assumed for a path before the peer reports one.
     pub default_rate_kbps: u32,
+    /// Spread each bulk flow over every path (ADR 0009); without it, a flow
+    /// is pinned to one path.
+    pub stripe: bool,
+    /// A path whose one-way delay exceeds the fastest one's by more than
+    /// this carries no striped packet: the receiver would hold the others
+    /// that long.
+    pub max_skew: Duration,
+    /// Bounds of the time a lane waits for a missing striped packet.
+    pub reorder_hold_min: Duration,
+    pub reorder_hold_max: Duration,
 }
 
 impl Default for SessionConfig {
@@ -62,6 +77,10 @@ impl Default for SessionConfig {
             flowlet_gap: Duration::from_millis(50),
             compact_max_payload: 256,
             default_rate_kbps: 10_000,
+            stripe: true,
+            max_skew: Duration::from_millis(80),
+            reorder_hold_min: Duration::from_millis(5),
+            reorder_hold_max: Duration::from_millis(150),
         }
     }
 }
@@ -144,7 +163,12 @@ struct Slot<const H: usize, const R: usize> {
 
 /// One session. See the module documentation.
 #[derive(Debug)]
-pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 32> {
+pub struct Session<
+    const P: usize = 8,
+    const H: usize = 1024,
+    const R: usize = 32,
+    const S: usize = 256,
+> {
     id: u32,
     role: Role,
     keys: SessionKeys,
@@ -152,6 +176,9 @@ pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 3
     path_cfg: PathConfig,
     paths: [Option<Slot<H, R>>; P],
     global_seq: u32,
+    /// Next sequence number of each striping lane.
+    stripe_seq: [u32; STRIPE_LANES],
+    reorder: Reorder<S>,
     dedup: Dedup<64>,
     flows: FlowTable<256>,
     rng: SeededRng,
@@ -160,7 +187,7 @@ pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 3
     frames: [u8; MAX_DATAGRAM],
 }
 
-impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
+impl<const P: usize, const H: usize, const R: usize, const S: usize> Session<P, H, R, S> {
     /// Create a session. `seed` feeds path challenges; it must be secret and
     /// random (the caller owns entropy).
     pub fn new(
@@ -179,6 +206,8 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             path_cfg,
             paths: core::array::from_fn(|_| None),
             global_seq: 0,
+            stripe_seq: [0; STRIPE_LANES],
+            reorder: Reorder::default(),
             dedup: Dedup::default(),
             flows: FlowTable::default(),
             rng: SeededRng::new(seed),
@@ -334,10 +363,13 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
 
     /// Estimated time to deliver `bytes` more on a path, in µs.
     fn completion_us(&self, s: &Slot<H, R>, bytes: usize) -> u64 {
-        let rate = match s.path.peer_delivery_kbps() {
-            0 => self.cfg.default_rate_kbps,
-            r => r,
-        };
+        // The measured rate reflects use, not capacity: a path that carried
+        // little would look slow forever. Assume at least the default.
+        let rate = s
+            .path
+            .peer_delivery_kbps()
+            .max(s.path.bandwidth_kbps())
+            .max(self.cfg.default_rate_kbps);
         let queued = s.path.bytes_in_flight().saturating_add(bytes as u64);
         // bits / (kbit/s) = ms; × 1000 = µs.
         let drain = queued.saturating_mul(8_000) / u64::from(rate.max(1));
@@ -417,6 +449,75 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             first: best,
             duplicate: None,
         }
+    }
+
+    /// Path for one striped packet: where it would arrive first, among the
+    /// usable paths with room, close enough in delay to the fastest, and
+    /// not clearly lossier than another (ADR 0009).
+    fn pick_stripe(&self, bytes: usize) -> SendReport {
+        let none = SendReport::default();
+        let usable = || {
+            self.paths
+                .iter()
+                .flatten()
+                .filter(|s| s.path.usable_for(Class::Bulk))
+        };
+        let Some(fastest) = usable().map(|s| micros(s.path.rtt().srtt()) / 2).min() else {
+            // No path fit for bulk: the degraded fallbacks, unpaced.
+            return SendReport {
+                first: self.best_with_fallback(Class::Bulk),
+                duplicate: None,
+            };
+        };
+        let skew = micros(self.cfg.max_skew);
+        let first = usable()
+            .filter(|s| micros(s.path.rtt().srtt()) / 2 <= fastest.saturating_add(skew))
+            .filter(|s| s.path.has_room(bytes) && !self.should_leave(&s.path))
+            .min_by_key(|s| self.completion_us(s, bytes))
+            .map(|s| s.path.id());
+        // Usable paths, all full: congested (empty plan).
+        first.map_or(none, |p| SendReport {
+            first: Some(p),
+            duplicate: None,
+        })
+    }
+
+    /// How long a lane waits for a missing striped packet: the one-way
+    /// delay skew between the usable paths, plus their jitter.
+    fn reorder_hold(&self) -> Duration {
+        let mut lo = u64::MAX;
+        let (mut hi, mut var) = (0u64, 0u64);
+        for s in self.paths.iter().flatten() {
+            if s.path.usable_for(Class::Bulk) {
+                let owd = micros(s.path.rtt().srtt()) / 2;
+                lo = lo.min(owd);
+                hi = hi.max(owd);
+                var = var.max(s.path.owd_var_us());
+            }
+        }
+        let skew = hi.saturating_sub(lo.min(hi));
+        let us = skew
+            .saturating_add(var.saturating_mul(4))
+            .saturating_add(2_000);
+        Duration::from_micros(us).clamp(self.cfg.reorder_hold_min, self.cfg.reorder_hold_max)
+    }
+
+    /// Give up the reorder gaps that are due.
+    fn release_gaps(&mut self, now: Instant, deliver: &mut impl Deliver) {
+        if self.reorder.poll_timeout(Duration::ZERO).is_none() {
+            return;
+        }
+        let hold = self.reorder_hold();
+        // The closure borrows the paths; the reorder buffer is separate.
+        let paths = &self.paths;
+        let probe = SentAfter { paths, now };
+        self.reorder
+            .on_timeout(now, hold, |ts| probe.check(ts), deliver);
+    }
+
+    /// Counters of the reorder buffer.
+    pub fn reorder_stats(&self) -> crate::reorder::ReorderStats {
+        self.reorder.stats()
     }
 
     // ----- sending -----
@@ -515,16 +616,26 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         if HEADER_LEN + payload.len() > MAX_DATAGRAM {
             return Err(SessionError::TooLarge);
         }
+        let stripe = matches!(class, Class::Bulk | Class::Stripe) && self.cfg.stripe;
+        let class = if stripe { Class::Stripe } else { class };
         let plan = match class {
             Class::Rt => self.pick_rt(),
+            Class::Stripe if stripe => self.pick_stripe(payload.len()),
             Class::Bulk | Class::Stripe => self.pick_bulk(now, flow_label, payload.len()),
             Class::Ctrl => SendReport {
                 first: self.best_with_fallback(Class::Ctrl),
                 duplicate: None,
             },
         };
-        let global_seq = self.global_seq;
-        self.global_seq = self.global_seq.wrapping_add(1);
+        let lane = usize::from(lane_of(flow_label));
+        let global_seq = if stripe {
+            // The lane's sequence: consumed only if the packet goes out.
+            self.stripe_seq.get(lane).copied().unwrap_or(0)
+        } else {
+            let g = self.global_seq;
+            self.global_seq = self.global_seq.wrapping_add(1);
+            g
+        };
         let mut report = SendReport::default();
         for (copy, path) in [plan.first, plan.duplicate].into_iter().enumerate() {
             let Some(path_id) = path else { continue };
@@ -552,6 +663,12 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                     report.duplicate = Some(path_id);
                 }
             }
+        }
+        if stripe
+            && report.first.is_some()
+            && let Some(n) = self.stripe_seq.get_mut(lane)
+        {
+            *n = n.wrapping_add(1);
         }
         if report.first.is_none() {
             let congested = matches!(class, Class::Bulk | Class::Stripe)
@@ -655,15 +772,32 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             return Ok(path_id);
         }
 
-        let (class, flow_label, payload_type, global_seq) = match pkt.header() {
-            AnyHeader::Full(h) => (h.class, h.flow_label, h.payload_type, h.global_seq),
+        let (class, flow_label, payload_type, global_seq, ts_tx) = match pkt.header() {
+            AnyHeader::Full(h) => (
+                h.class,
+                h.flow_label,
+                h.payload_type,
+                h.global_seq,
+                h.ts_tx_us,
+            ),
             AnyHeader::Compact(h) => {
                 let reference = self.dedup.highest().unwrap_or(0);
                 let g = seq::expand(reference, u32::from(h.global_seq16), 16);
-                (h.class, h.flow_label, h.payload_type, g)
+                (h.class, h.flow_label, h.payload_type, g, 0)
             }
         };
-        if self.dedup.first_time(global_seq) {
+        if class == Class::Stripe {
+            // Its own sequence space: reordered, not deduplicated here.
+            let item = Item {
+                path_id,
+                flow_label,
+                payload_type,
+                ts_tx,
+            };
+            self.reorder
+                .on_packet(now, global_seq, item, pkt.payload(), deliver);
+            self.release_gaps(now, deliver);
+        } else if self.dedup.first_time(global_seq) {
             deliver.deliver(Delivery {
                 path_id,
                 class,
@@ -713,15 +847,23 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
 
     /// Earliest instant at which [`Session::on_timeout`] has work.
     pub fn poll_timeout(&self, now: Instant) -> Option<Instant> {
-        self.paths
+        let paths = self
+            .paths
             .iter()
             .flatten()
             .filter_map(|s| s.path.poll_timeout(now))
-            .min()
+            .min();
+        let gaps = self.reorder.poll_timeout(self.reorder_hold());
+        match (paths, gaps) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
-    /// Let time pass: update path states and send due control frames.
-    pub fn on_timeout(&mut self, now: Instant, tx: &mut impl Transmit) {
+    /// Let time pass: update path states, send due control frames, and
+    /// deliver striped packets whose missing predecessors are given up.
+    pub fn on_timeout(&mut self, now: Instant, tx: &mut impl Transmit, deliver: &mut impl Deliver) {
+        self.release_gaps(now, deliver);
         for i in 0..P {
             let t = self
                 .paths
@@ -731,5 +873,37 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             self.note(t);
         }
         self.flush(now, tx);
+    }
+}
+
+/// Borrow of the paths for the reorder buffer's fast release.
+///
+/// Whether every active path that can carry striped traffic has delivered
+/// a packet sent clearly after `ts` (sender's clock): a striped packet sent
+/// before `ts` and still missing is then lost, paths being FIFO up to their
+/// jitter.
+struct SentAfter<'a, const H: usize, const R: usize, const P: usize> {
+    paths: &'a [Option<Slot<H, R>>; P],
+    now: Instant,
+}
+
+impl<const H: usize, const R: usize, const P: usize> SentAfter<'_, H, R, P> {
+    fn check(&self, ts: u32) -> bool {
+        let mut any = false;
+        for s in self.paths.iter().flatten() {
+            // Any path that may still carry a packet counts, usable for
+            // sending or not: the receiver cannot know which path a
+            // missing packet took.
+            if s.path.state() == PathState::Closed || !s.path.is_active(self.now) {
+                continue;
+            }
+            any = true;
+            let slack = s.path.owd_var_us().saturating_mul(2).saturating_add(1_000);
+            let ahead = i64::from(s.path.highest_rx_ts().wrapping_sub(ts) as i32);
+            if ahead <= i64::try_from(slack).unwrap_or(i64::MAX) {
+                return false;
+            }
+        }
+        any
     }
 }

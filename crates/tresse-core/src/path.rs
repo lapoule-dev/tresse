@@ -294,6 +294,17 @@ impl<const H: usize, const R: usize> Path<H, R> {
         self.peer_delivery_kbps
     }
 
+    /// Send timestamp (sender's wire clock, µs) of the newest packet
+    /// received on this path.
+    pub fn highest_rx_ts(&self) -> u32 {
+        self.highest_ts_tx
+    }
+
+    /// Smoothed variation of the one-way delay, µs.
+    pub fn owd_var_us(&self) -> u64 {
+        self.owd_var_us
+    }
+
     /// Current one-way delay above the path's minimum, in microseconds.
     pub fn relative_delay_us(&self) -> i64 {
         self.owd_rel_us
