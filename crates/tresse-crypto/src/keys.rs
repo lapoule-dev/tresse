@@ -48,19 +48,45 @@ pub fn handshake_mac_key(pop_public: &[u8; 32]) -> MacKey {
     truncate(&h.finalize())
 }
 
-/// One header MAC key per direction, from the Noise handshake hash.
-pub(crate) fn session_mac_keys(handshake_hash: &[u8]) -> (MacKey, MacKey) {
-    let derive = |label: &[u8]| {
-        // A 32-byte handshake hash is a valid BLAKE2s key.
-        let mut mac = <Blake2sMac256 as KeyInit>::new_from_slice(handshake_hash)
+/// Stream AEAD keys of a session, oriented for one side (ADR 0010).
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamKeys {
+    pub seal: [u8; 32],
+    pub open: [u8; 32],
+}
+
+impl core::fmt::Debug for StreamKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("StreamKeys(..)")
+    }
+}
+
+/// Keys of one direction of a session.
+pub(crate) struct DirectionKeys {
+    /// Header MAC key (ADR 0002).
+    pub(crate) mac: MacKey,
+    /// Key of the stream payload AEAD (ADR 0010).
+    pub(crate) stream: [u8; 32],
+}
+
+/// Keys of both directions from the Noise split: the transport keys of the
+/// finished handshake, secret to the two sides. Never from the handshake
+/// hash, which an observer of the handshake can compute: it hashes only
+/// public keys and ciphertexts.
+pub(crate) fn session_keys(split: &([u8; 32], [u8; 32])) -> (DirectionKeys, DirectionKeys) {
+    let derive = |key: &[u8; 32], label: &[u8]| {
+        let mut mac = <Blake2sMac256 as KeyInit>::new_from_slice(key)
             .unwrap_or_else(|_| <Blake2sMac256 as KeyInit>::new(&Default::default()));
         mac.update(label);
-        truncate(&mac.finalize().into_bytes())
+        let out: [u8; 32] = mac.finalize().into_bytes().into();
+        out
     };
-    (
-        derive(b"tresse v1 initiator to responder"),
-        derive(b"tresse v1 responder to initiator"),
-    )
+    let direction = |key: &[u8; 32]| DirectionKeys {
+        mac: truncate(&derive(key, b"tresse v1 header mac")),
+        stream: derive(key, b"tresse v1 stream aead"),
+    };
+    // The split gives the initiator-to-responder key first.
+    (direction(&split.0), direction(&split.1))
 }
 
 /// Fill an array from the operating system's entropy (seeds, temporary ids,
