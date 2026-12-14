@@ -59,11 +59,11 @@ pub fn load(dir: &Path) -> Result<Vec<RunResult>, Box<dyn std::error::Error>> {
             continue;
         }
         let iperf = d.join("iperf.json");
-        let bulk_mbps = if iperf.exists() {
-            iperf_series(&read_json::<serde_json::Value>(&iperf)?)
-        } else {
-            Vec::new()
-        };
+        // iperf3 stopped by the bench's timeout (a dead single path) may
+        // leave partial output: no series then.
+        let bulk_mbps = read_json::<serde_json::Value>(&iperf)
+            .map(|v| iperf_series(&v))
+            .unwrap_or_default();
         runs.push(RunResult {
             meta: read_json(&d.join("meta.json"))?,
             probe: read_json(&d.join("probe.json"))?,

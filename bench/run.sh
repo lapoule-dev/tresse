@@ -193,13 +193,16 @@ run_one() { # scenario mode
     --out "$dir/probe.json" &
   local recv=$!
   sleep 0.3
-  ip netns exec tc iperf3 -c 192.0.2.2 -t "$DURATION" -b "$BULK_RATE" -J > "$dir/iperf.json" 2>/dev/null &
+  # Bounded: over a dead path (the baseline after a cut) TCP never ends.
+  timeout $((DURATION + 5)) ip netns exec tc iperf3 -c 192.0.2.2 -t "$DURATION" -b "$BULK_RATE" -J \
+    > "$dir/iperf.json" 2>/dev/null &
   local bulk=$!
   event "$s" &
   local ev=$!
   ip netns exec tc "$BIN/tresse-bench" probe send --to 192.0.2.2:5004 --duration "$DURATION"
   wait "$recv" || true
-  wait "$bulk" || echo '{}' > "$dir/iperf.json"
+  wait "$bulk" || true
+  [ -s "$dir/iperf.json" ] || echo '{}' > "$dir/iperf.json"
   kill "$ev" 2>/dev/null || true; wait "$ev" 2>/dev/null || true
   printf '{"scenario":"%s","mode":"%s","description":"%s"}\n' "$s" "$m" "${DESC[$s]}" > "$dir/meta.json"
   [ -f "$dir/probe.json" ] || echo '{"expected":'"$count"',"received":0,"duplicates":0,"loss_pct":100,"max_burst":'"$count"',"outage_ms":'"$((DURATION*1000))"',"outage_at_s":0,"delay_p50_ms":0,"delay_p99_ms":0,"delay_max_ms":0,"jitter_ms":0}' > "$dir/probe.json"
