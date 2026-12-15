@@ -63,3 +63,29 @@ jobs:
           tool: cargo-fuzz
       - name: Fuzz the decoders for 60 seconds
         run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu decode -- -max_total_time=60
+
+  # Client and PoP end to end in network namespaces (roadmap PR 8), and the
+  # embedded WireGuard against stock WireGuard.
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install network tools
+        run: |
+          # Third-party sources of the runner image are not needed and break
+          # `apt-get update` when one of them fails (seen with Microsoft's).
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q || true
+          sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go
+          sudo modprobe sch_netem 2>/dev/null \
+            || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) \
+            || echo "netem unavailable"
+          sudo modprobe wireguard 2>/dev/null || echo "kernel WireGuard unavailable: wireguard-go will be used"
+      - run: cargo build --release -p tresse-pop -p tresse-client -p tresse-crypto --bins --example wg_peer
+      - name: End to end, null module
+        run: sudo -E tests/e2e/netns.sh target/release null
+      - name: End to end, embedded WireGuard
+        run: sudo -E tests/e2e/netns.sh target/release wireguard
+      - name: WireGuard interoperability
+        run: sudo -E tests/e2e/wg-interop.sh target/release/examples/wg_peer

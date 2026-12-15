@@ -36,9 +36,9 @@ The session between a device and its PoP also needs header MAC keys (ADR 0002).
 - `boringtun` and `snow` pull two generations of RustCrypto (`aead` 0.5 and
   0.6, `blake2` 0.10 and 0.11). Binary size cost, measured in the iOS memory
   budget (PR 12); unifying is a reason to move to GotaTun later.
-- Interoperability with stock WireGuard (`wireguard-go`, kernel) is tested in
-  the namespace end-to-end of PR 8, where real sockets exist. PR 5 tests two
-  embedded peers against each other.
+- Interoperability with stock WireGuard is tested by
+  `tests/e2e/wg-interop.sh` (PR 8): stock WireGuard (kernel module, or
+  `wireguard-go`) pings the embedded module over UDP.
 - Handshake packets are MACed with a key derived from the PoP's static public
   key (`handshake_mac_key`), as WireGuard's `mac1`: a PoP spends no
   Diffie-Hellman on packets from someone who does not know its key.
