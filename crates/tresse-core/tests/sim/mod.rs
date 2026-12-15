@@ -126,6 +126,9 @@ pub struct World {
     pub tail_drops: u64,
     /// The same per direction: towards the PoP, towards the client.
     pub tail_drops_dir: [u64; 2],
+    /// Tail drops of packets under 300 bytes (feedback, control, calls),
+    /// towards the PoP and towards the client.
+    pub tail_drops_small: [u64; 2],
     /// When set, every datagram sent towards the PoP is copied here, with
     /// its path (an observer on the links).
     pub capture: Option<Vec<(u8, Vec<u8>)>>,
@@ -196,6 +199,7 @@ impl World {
             paused: [None, None],
             tail_drops: 0,
             tail_drops_dir: [0; 2],
+            tail_drops_small: [0; 2],
             capture: None,
             link_of: (0..=u8::MAX).collect(),
         }
@@ -246,6 +250,9 @@ impl World {
                 if queued > link.buffer {
                     self.tail_drops += 1;
                     self.tail_drops_dir[dir] += 1;
+                    if bytes.len() < 300 {
+                        self.tail_drops_small[dir] += 1;
+                    }
                     continue; // tail drop
                 }
                 self.busy_until[i][dir] = start + Duration::from_micros(tx_us);

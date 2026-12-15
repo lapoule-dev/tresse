@@ -45,6 +45,8 @@ struct Outcome {
     delivered_pct: [u64; 2],
     /// Tail drops to the PoP and to the client.
     tail_drops: [u64; 2],
+    /// Of which packets under 300 bytes (feedback, control, calls).
+    small_drops: [u64; 2],
 }
 
 fn world(c: &Case) -> World {
@@ -131,6 +133,7 @@ fn run(c: &Case) -> Outcome {
         exits,
         delivered_pct: [up * 100 / sent.max(1), down * 100 / sent.max(1)],
         tail_drops: w.tail_drops_dir,
+        small_drops: w.tail_drops_small,
     }
 }
 
@@ -168,7 +171,7 @@ fn survey() {
     for c in grid() {
         let o = run(&c);
         println!(
-            "{:?} load {}% jitter {} buffer {} burst {} seed {}: exits {} delivered {:?}% tail drops {:?}",
+            "{:?} load {}% jitter {} buffer {} burst {} seed {}: exits {} delivered {:?}% tail drops {:?} (small {:?})",
             c.paths,
             c.load_pct,
             c.jitter_ms,
@@ -177,7 +180,8 @@ fn survey() {
             c.seed,
             o.exits,
             o.delivered_pct,
-            o.tail_drops
+            o.tail_drops,
+            o.small_drops
         );
     }
 }
