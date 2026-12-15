@@ -374,7 +374,9 @@ async fn early_packet_waits_for_a_path() {
         .unwrap()
         .unwrap();
 
-    let got = timeout(Duration::from_secs(2), pop_peer.rx.recv())
+    // Generous deadline: the test checks delivery, not latency, and the
+    // workspace runs CPU-heavy simulations in parallel.
+    let got = timeout(Duration::from_secs(5), pop_peer.rx.recv())
         .await
         .unwrap()
         .unwrap();

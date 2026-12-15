@@ -22,6 +22,11 @@ pub struct PathConfig {
     /// Rise of one-way delay above its minimum that makes a path suspect,
     /// unless four times the delay variation is larger.
     pub delay_shift: Duration,
+    /// A delay shift that lasts this long while packets keep arriving is
+    /// the path's new normal (another cell, a slower route): its minimum is
+    /// reset to the current delay. Without it, a lasting rise would keep
+    /// the path suspect for good.
+    pub delay_rebase: Duration,
     /// Time in `Suspect` after which the path goes to standby.
     pub standby_after: Duration,
     /// Silence after which a path is closed.
@@ -46,7 +51,8 @@ pub struct PathConfig {
     /// the link's capacity.
     pub cwnd_gain: u32,
     /// Window of the bandwidth estimate (maximum of the delivery rates the
-    /// peer reported).
+    /// peer reported). Short, as cellular capacity moves within a second
+    /// (`docs/reports/streams.md`).
     pub bandwidth_window: Duration,
     /// Window of the minimum RTT.
     pub min_rtt_window: Duration,
@@ -59,6 +65,21 @@ pub struct PathConfig {
     pub startup_growth_pct: u32,
     /// Window-limited rounds without that growth that end start-up.
     pub startup_rounds: u8,
+    /// Pacing of tagged (stream) payloads, ADR 0009: rate over the
+    /// bandwidth estimate during start-up, in percent (BBR's 2/ln 2).
+    pub startup_pacing_pct: u32,
+    /// Burst allowed ahead of the pace: the granularity of the caller's
+    /// timers. Senders may go up to this much earlier than the pace.
+    pub pacing_quantum: Duration,
+    /// Tagged bytes a path may carry while warming up after a return to
+    /// service: real data as probe, so feedback flows at the fast cadence
+    /// and the path is re-evaluated in a few feedback intervals. Losses
+    /// there are repaired on other paths.
+    pub probe_bytes: u32,
+    /// Follow a fall of capacity at once: when a queue builds while the
+    /// link delivers less than the bandwidth estimate, take the delivery
+    /// rate (see `Path::bandwidth_sample`).
+    pub follow_drops: bool,
 }
 
 impl Default for PathConfig {
@@ -71,6 +92,7 @@ impl Default for PathConfig {
             suspect_intervals: 3,
             suspect_floor: Duration::from_millis(15),
             delay_shift: Duration::from_millis(60),
+            delay_rebase: Duration::from_secs(2),
             standby_after: Duration::from_millis(500),
             close_after: Duration::from_secs(30),
             probe_interval: Duration::from_millis(100),
@@ -81,11 +103,15 @@ impl Default for PathConfig {
             reorder_threshold: 3,
             min_cwnd: 256 * 1024,
             cwnd_gain: 2,
-            bandwidth_window: Duration::from_secs(2),
+            bandwidth_window: Duration::from_secs(1),
             min_rtt_window: Duration::from_secs(10),
             startup_gain_pct: 400,
             startup_growth_pct: 125,
             startup_rounds: 3,
+            startup_pacing_pct: 289,
+            pacing_quantum: Duration::from_millis(1),
+            probe_bytes: 16 * 1024,
+            follow_drops: true,
         }
     }
 }

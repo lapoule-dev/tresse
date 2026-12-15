@@ -6,6 +6,7 @@ use tresse_proto::seq::diff;
 /// Sliding window of `64 × W` packet numbers, kept as a ring: bit
 /// `n % (64 × W)` stands for `n`. Advancing clears only the bits of the
 /// numbers skipped, a word at a time, so the common step of one costs O(1).
+/// This is the anti-replay window of RFC 6479 (IPsec, without bit shifting).
 #[derive(Debug, Clone)]
 pub struct Dedup<const W: usize = 64> {
     highest: u32,
