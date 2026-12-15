@@ -7,6 +7,11 @@
 //!  clock ───────▶ session.on_timeout, crypto.tick
 //! ```
 //!
+//! With [`Driver::with_datagrams`], the driver also relays UDP datagrams
+//! (ADR 0014): [`DriverHandle::send_datagram`] seals one under the stream
+//! AEAD and sends it once, unreliably; the peer's arrive on the returned
+//! queue.
+//!
 //! The core's callbacks are synchronous; the driver collects what they
 //! produce in a bounded outbox (datagrams) and inbox (deliveries), then
 //! carries it out. A full socket buffer drops the datagram (UDP semantics);
@@ -26,6 +31,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
+use tresse_adapt::udp::{FRAME_OVERHEAD, Frame, decode_frame, encode_frame};
 use tresse_adapt::{Classifier, Policy};
 use tresse_core::{
     Deliver, Delivery, Event, HOST_STASH, Instant, PathConfig, PathMeta, PathState, Role, Session,
@@ -45,6 +51,9 @@ const INBOUND_QUEUE: usize = 1024;
 const OUTBOX_ITEMS: usize = 64;
 /// Deliveries one datagram may produce (one, in practice).
 const INBOX_ITEMS: usize = 8;
+/// Relayed datagrams queued each way: past this they are dropped, as a
+/// full socket buffer would.
+const DATAGRAM_QUEUE: usize = 1024;
 /// Most packets handled per wake-up from one source before the loop polls
 /// the others again: amortises the wake-up and timer work without letting
 /// one direction starve the other.
@@ -113,6 +122,12 @@ pub struct Stats {
     pub udp_dropped: u64,
     /// Payloads the crypto module refused.
     pub open_rejected: u64,
+    /// Relayed datagrams sent and delivered (ADR 0014).
+    pub datagrams_tx: u64,
+    pub datagrams_rx: u64,
+    /// Relayed datagrams dropped: full queue, no relay, too large, no path,
+    /// congested window, or refused on opening.
+    pub datagrams_dropped: u64,
     /// Times the session's timers ran. An idle session wakes a few times a
     /// second; far more means a deadline left in the past (a spinning loop).
     pub timer_runs: u64,
@@ -160,6 +175,20 @@ pub enum Command {
 pub struct DriverHandle {
     tx: mpsc::Sender<Command>,
     inbound: mpsc::Sender<Inbound>,
+    datagrams: mpsc::Sender<Datagram>,
+}
+
+/// One relayed UDP datagram (ADR 0014). `remote` is the far end: where it
+/// goes when sent from the client, where it came from when delivered there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Datagram {
+    /// Identifies the flow at both ends; chosen by the client.
+    pub flow: u32,
+    pub remote: SocketAddr,
+    /// Real-time traffic: sent in the interactive class (duplicated on two
+    /// paths); otherwise bulk. The peer learns it with the datagram.
+    pub rt: bool,
+    pub payload: Vec<u8>,
 }
 
 impl DriverHandle {
@@ -199,6 +228,13 @@ impl DriverHandle {
         self.inbound
             .try_send(Inbound { socket, from, data })
             .is_ok()
+    }
+
+    /// Relay one datagram, once and unreliably (needs
+    /// [`Driver::with_datagrams`]). Returns `false` if the queue is full or
+    /// the driver has stopped: the datagram is dropped.
+    pub fn send_datagram(&self, d: Datagram) -> bool {
+        self.datagrams.try_send(d).is_ok()
     }
 
     /// Whether the driver has stopped.
@@ -329,6 +365,9 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     app_tx: mpsc::UnboundedSender<AppMsg>,
     app_rx: mpsc::UnboundedReceiver<AppMsg>,
     wake: Arc<Notify>,
+    /// Datagrams to relay, and where the peer's go (ADR 0014).
+    datagrams_rx: mpsc::Receiver<Datagram>,
+    datagrams_out: Option<mpsc::Sender<Datagram>>,
 }
 
 #[derive(Debug)]
@@ -411,6 +450,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
         let (cmd_tx, commands) = mpsc::channel(16);
         let (app_tx, app_rx) = mpsc::unbounded_channel();
+        let (datagrams_tx, datagrams_rx) = mpsc::channel(DATAGRAM_QUEUE);
         let driver = Self {
             session,
             crypto,
@@ -433,6 +473,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             app_tx,
             app_rx,
             wake: Arc::new(Notify::new()),
+            datagrams_rx,
+            datagrams_out: None,
         };
         let inbound = driver.inbound_tx.clone();
         (
@@ -440,6 +482,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             DriverHandle {
                 tx: cmd_tx,
                 inbound,
+                datagrams: datagrams_tx,
             },
         )
     }
@@ -453,6 +496,95 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let (host, accepted) = StreamHost::new(setup, self.app_tx.clone(), Arc::clone(&self.wake))?;
         self.streams = Some(Box::new(host));
         Ok((self, accepted))
+    }
+
+    /// Relay UDP datagrams (ADR 0014), sealed by the stream AEAD: needs
+    /// [`Driver::with_streams`] first. Returns the queue of datagrams the
+    /// peer relays; a full queue drops them.
+    pub fn with_datagrams(mut self) -> io::Result<(Self, mpsc::Receiver<Datagram>)> {
+        if self.streams.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "datagrams need the stream cipher",
+            ));
+        }
+        let (tx, rx) = mpsc::channel(DATAGRAM_QUEUE);
+        self.datagrams_out = Some(tx);
+        Ok((self, rx))
+    }
+
+    /// Seal and send one relayed datagram. No retransmission: a loss is the
+    /// application's to handle, as on any UDP path.
+    fn send_datagram(&mut self, d: &Datagram, frame: &mut [u8], sealed: &mut [u8]) {
+        let Some(host) = self.streams.as_mut() else {
+            self.stats.datagrams_dropped += 1;
+            return;
+        };
+        let f = Frame {
+            flow: d.flow,
+            remote: d.remote,
+            rt: d.rt,
+            payload: &d.payload,
+        };
+        let Some(n) = encode_frame(&f, frame) else {
+            self.stats.datagrams_dropped += 1;
+            return;
+        };
+        let ptype = host.cipher.datagram_payload_type();
+        let Some(n) = frame
+            .get(..n)
+            .and_then(|f| host.cipher.seal_datagram(f, sealed).ok())
+        else {
+            self.stats.datagrams_dropped += 1;
+            return;
+        };
+        let Some(payload) = sealed.get(..n) else {
+            return;
+        };
+        let now = self.now();
+        // One label per flow: the scheduler keeps a flow on its path.
+        let label = (d.flow ^ (d.flow >> 16)) as u16;
+        let class = if d.rt { Class::Rt } else { Class::Bulk };
+        match self
+            .session
+            .send(now, class, label, ptype, payload, &mut self.outbox)
+        {
+            Ok(_) => self.stats.datagrams_tx += 1,
+            Err(e) => {
+                tracing::trace!(error = ?e, flow = d.flow, "datagram dropped");
+                self.stats.datagrams_dropped += 1;
+            }
+        }
+        self.flush_outbox();
+    }
+
+    /// One relayed datagram from the peer.
+    fn on_datagram_payload(&mut self, ptype: PayloadType, payload: &[u8], opened: &mut [u8]) {
+        let (Some(host), Some(out)) = (self.streams.as_ref(), self.datagrams_out.as_ref()) else {
+            self.stats.datagrams_dropped += 1;
+            return;
+        };
+        let d = host
+            .cipher
+            .open_datagram(ptype, payload, opened)
+            .ok()
+            .and_then(|n| opened.get(..n))
+            .and_then(decode_frame);
+        let Some(f) = d else {
+            self.stats.open_rejected += 1;
+            return;
+        };
+        let d = Datagram {
+            flow: f.flow,
+            remote: f.remote,
+            rt: f.rt,
+            payload: f.payload.to_vec(),
+        };
+        if out.try_send(d).is_ok() {
+            self.stats.datagrams_rx += 1;
+        } else {
+            self.stats.datagrams_dropped += 1;
+        }
     }
 
     /// Move stream data: outcomes, events, then as many payloads as the
@@ -686,6 +818,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 }
                 continue;
             }
+            if ptype == PayloadType::DATAGRAM || ptype == PayloadType::DATAGRAM_CLEAR {
+                self.on_datagram_payload(ptype, payload, opened);
+                continue;
+            }
             match self.crypto.open(payload, opened) {
                 Ok(Opened::Frame(n)) => {
                     if let Some(f) = opened.get(..n) {
@@ -824,6 +960,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let mut dev_buf = vec![0u8; BUF];
         let mut sealed = vec![0u8; BUF];
         let mut opened = vec![0u8; BUF];
+        let mut frame = vec![0u8; BUF + FRAME_OVERHEAD];
         let mut rx_buf = vec![0u8; BUF];
         let mut next_socket = 0usize;
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(INBOX_ITEMS);
@@ -891,6 +1028,19 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         }
                     }
                     self.pump_streams();
+                }
+                Some(d) = self.datagrams_rx.recv() => {
+                    let mut next = Some(d);
+                    let mut count = 0;
+                    while let Some(d) = next {
+                        if can_send {
+                            self.send_datagram(&d, &mut frame, &mut sealed);
+                        } else {
+                            self.stats.datagrams_dropped += 1;
+                        }
+                        count += 1;
+                        next = if count < BATCH { self.datagrams_rx.try_recv().ok() } else { None };
+                    }
                 }
                 () = wake.notified(), if streams_on => {
                     if let Some(host) = self.streams.as_mut() {

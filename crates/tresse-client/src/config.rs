@@ -32,12 +32,19 @@
 //! ports = [443, 80]                    # empty: every port
 //! destinations = []                    # prefixes; empty: everywhere
 //! exclude = ["10.0.0.0/8"]
+//!
+//! [udp]                                # optional: UDP relay (ADR 0014)
+//! ports = [443, 3478, 19302]           # empty: every port
+//! destinations = []                    # prefixes; empty: everywhere
+//! exclude = []
 //! ```
 //!
 //! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
 //! With `[proxy]`, the TCP connections that `scripts/client-tproxy.sh`
 //! redirects are terminated locally and carried in tresse streams; the PoP
-//! opens the real connections.
+//! opens the real connections. With `[udp]`, the UDP datagrams it selects
+//! are taken from the TUN and leave from the PoP as plain UDP, one PoP
+//! socket per application socket.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -172,6 +179,33 @@ impl ProxyConfig {
     }
 }
 
+/// The UDP relay: which datagrams leave from the PoP as plain UDP.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UdpRelayConfig {
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub destinations: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl UdpRelayConfig {
+    /// The rules, or which prefix does not parse.
+    pub fn rules(&self) -> Result<ProxyRules, String> {
+        let parse = |v: &[String]| {
+            v.iter()
+                .map(|c| c.parse::<Cidr>().map_err(|e| format!("[udp] {c}: {e}")))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(ProxyRules {
+            ports: self.ports.clone(),
+            destinations: parse(&self.destinations)?,
+            exclude: parse(&self.exclude)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ClientConfig {
     pub private_key: String,
@@ -188,6 +222,7 @@ pub struct ClientConfig {
     pub paths: Vec<PathConfig>,
     pub usb: Option<UsbConfig>,
     pub proxy: Option<ProxyConfig>,
+    pub udp: Option<UdpRelayConfig>,
 }
 
 impl ClientConfig {
@@ -219,6 +254,9 @@ impl ClientConfig {
             if p.listen.is_empty() {
                 return Err("[proxy] needs at least one listen address".into());
             }
+        }
+        if let Some(u) = &c.udp {
+            u.rules()?;
         }
         Ok(c)
     }

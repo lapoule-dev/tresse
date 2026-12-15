@@ -16,14 +16,14 @@
 //! public_key = "<64 hex digits>"
 //! address = "10.77.0.2"
 //!
-//! [egress]                          # optional: the split TCP proxy (ADR 0011)
+//! [egress]                          # the split TCP proxy (ADR 0011) and UDP relay (ADR 0014)
 //! enabled = true                    # default
 //! allow = []                        # exceptions to the deny list
 //! deny = []                         # prefixes refused besides the defaults
 //! ```
 //!
-//! The PoP opens TCP connections for the streams devices open, except to
-//! its own networks: private, loopback, link-local (cloud metadata),
+//! The PoP opens TCP connections for the streams devices open, and sends
+//! the UDP datagrams they relay, except to its own networks: private, loopback, link-local (cloud metadata),
 //! shared, multicast and reserved ranges, and port 25.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -77,7 +77,7 @@ pub struct PopConfig {
     pub egress: EgressConfig,
 }
 
-/// TCP egress for the split proxy.
+/// Egress for the split TCP proxy and the UDP relay.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EgressConfig {
     #[serde(default = "yes")]

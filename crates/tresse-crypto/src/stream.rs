@@ -20,6 +20,9 @@ use crate::{CryptoError, StreamKeys};
 pub const STREAM_OVERHEAD: usize = 8 + 16;
 
 const AAD: &[u8] = b"tresse v1 stream";
+/// Relayed datagrams share the key and counter, never the associated data:
+/// a stream payload cannot be passed off as a datagram, nor the reverse.
+const AAD_DATAGRAM: &[u8] = b"tresse v1 datagram";
 
 /// Seals and opens stream payloads, or passes them in clear.
 pub enum StreamCipher {
@@ -72,8 +75,43 @@ impl StreamCipher {
         }
     }
 
+    /// Payload type of what [`StreamCipher::seal_datagram`] produces.
+    pub fn datagram_payload_type(&self) -> PayloadType {
+        match self {
+            Self::Sealed { .. } => PayloadType::DATAGRAM,
+            Self::Clear => PayloadType::DATAGRAM_CLEAR,
+        }
+    }
+
     /// Protect `frames` into `out`; returns the payload length.
     pub fn seal(&mut self, frames: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
+        self.seal_with(AAD, frames, out)
+    }
+
+    /// Protect one relayed datagram (ADR 0014).
+    pub fn seal_datagram(&mut self, frame: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
+        self.seal_with(AAD_DATAGRAM, frame, out)
+    }
+
+    /// Open a relayed datagram of type `ty`.
+    pub fn open_datagram(
+        &self,
+        ty: PayloadType,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        if ty != self.datagram_payload_type() {
+            return Err(CryptoError::Rejected);
+        }
+        self.open_with(AAD_DATAGRAM, payload, out)
+    }
+
+    fn seal_with(
+        &mut self,
+        aad: &[u8],
+        frames: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
         let len = frames.len() + self.overhead();
         let out = out.get_mut(..len).ok_or(CryptoError::BufferTooSmall)?;
         match self {
@@ -91,7 +129,7 @@ impl StreamCipher {
                 let (body, tag_out) = rest.split_at_mut(frames.len());
                 body.copy_from_slice(frames);
                 let tag = seal
-                    .encrypt_in_place_detached(&nonce(c), AAD, body)
+                    .encrypt_in_place_detached(&nonce(c), aad, body)
                     .map_err(|_| CryptoError::Rejected)?;
                 tag_out.copy_from_slice(&tag);
                 Ok(len)
@@ -111,6 +149,10 @@ impl StreamCipher {
         if ty != self.payload_type() {
             return Err(CryptoError::Rejected);
         }
+        self.open_with(AAD, payload, out)
+    }
+
+    fn open_with(&self, aad: &[u8], payload: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
         match self {
             Self::Clear => {
                 let out = out
@@ -132,7 +174,7 @@ impl StreamCipher {
                 out.copy_from_slice(body);
                 open.decrypt_in_place_detached(
                     &nonce(u64::from_be_bytes(c)),
-                    AAD,
+                    aad,
                     out,
                     Tag::from_slice(tag),
                 )
@@ -195,6 +237,25 @@ mod tests {
                 .is_err()
         );
         assert!(b.open(PayloadType::STREAM, &p[..10], &mut out).is_err());
+    }
+
+    #[test]
+    fn datagrams_and_stream_payloads_cannot_pass_for_each_other() {
+        let (mut a, b) = pair();
+        let mut p = [0u8; 64];
+        let mut out = [0u8; 64];
+        let n = a.seal_datagram(b"udp", &mut p).unwrap();
+        let m = b
+            .open_datagram(PayloadType::DATAGRAM, &p[..n], &mut out)
+            .unwrap();
+        assert_eq!(&out[..m], b"udp");
+        // Relabelled as a stream payload: the associated data differs.
+        assert!(b.open(PayloadType::STREAM, &p[..n], &mut out).is_err());
+        let n = a.seal(b"frames", &mut p).unwrap();
+        assert!(
+            b.open_datagram(PayloadType::DATAGRAM, &p[..n], &mut out)
+                .is_err()
+        );
     }
 
     #[test]
