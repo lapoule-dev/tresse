@@ -355,7 +355,10 @@ mod tun {
                 while !packets.is_empty() {
                     let n = packets.len().min(IDEAL_BATCH_SIZE);
                     if bufs.len() < n {
-                        bufs.resize_with(n, Vec::new);
+                        // GRO coalesces only into a buffer that can hold
+                        // the super-packet. Untouched capacity costs no
+                        // physical memory.
+                        bufs.resize_with(n, || Vec::with_capacity(SUPER));
                     }
                     for (b, p) in bufs.iter_mut().zip(packets.drain(..n)) {
                         // The virtio header goes in front of each packet.

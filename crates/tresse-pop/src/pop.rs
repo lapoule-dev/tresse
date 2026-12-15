@@ -195,15 +195,23 @@ impl<T: PacketDevice> Pop<T> {
             Arc::clone(&self.tun),
             Arc::clone(&self.shared),
         ));
-        let mut buf = vec![0u8; 2048];
+        let mut rx = tresse_io::RecvBatch::new()?;
+        let socket = Arc::clone(&self.socket);
         let result = loop {
-            let (n, from) = match self.socket.recv_from(&mut buf).await {
-                Ok(x) => x,
+            match std::future::poll_fn(|cx| rx.poll_recv(&socket, cx)).await {
+                Ok(_) => {}
                 // ICMP port unreachable and the like surface here: keep going.
-                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => break Err(e),
-            };
-            if let Some(data) = buf.get(..n) {
+            }
+            for (from, data) in rx.datagrams() {
                 self.on_datagram(data, from).await;
             }
         };
