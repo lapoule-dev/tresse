@@ -20,7 +20,7 @@
 
 use core::time::Duration;
 
-use tresse_proto::frame::{Frame, Frames, encode_all};
+use tresse_proto::frame::{Frame, Frames, abandon, encode_all};
 use tresse_proto::mac::{MacKey, seal};
 use tresse_proto::{
     COMPACT_HEADER_LEN, Class, CompactHeader, Flags, Frag, HEADER_LEN, Header, PacketKind,
@@ -125,6 +125,34 @@ pub trait Deliver {
 pub enum Event {
     PathAdded(u8),
     Path(Transition),
+    /// The peer closed a path with `PATH_ABANDON` (ADR 0015).
+    PathAbandoned {
+        path_id: u8,
+        code: u16,
+    },
+}
+
+/// Times a `PATH_ABANDON` is sent without an answer before giving up.
+pub const ABANDON_SENDS: u8 = 8;
+/// Shortest wait before sending a `PATH_ABANDON` again.
+const ABANDON_MIN_WAIT: Duration = Duration::from_millis(10);
+
+/// How the closing of a path is told to the peer (ADR 0015, point 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Abandon {
+    /// Open, or closed without telling the peer.
+    Quiet,
+    /// Closed here: the peer is told until it answers with its own
+    /// `PATH_ABANDON`, at most [`ABANDON_SENDS`] times.
+    Telling {
+        code: u16,
+        sends: u8,
+        next: Option<Instant>,
+    },
+    /// Closed here; the peer answered, or was told enough.
+    Told,
+    /// Closed by the peer: each of its `PATH_ABANDON` gets one answer.
+    ByPeer { answer: bool },
 }
 
 /// Properties of a path known to the caller, used by the scheduler.
@@ -172,6 +200,7 @@ enum Payload<'a> {
 struct Slot<const H: usize, const R: usize> {
     path: Path<H, R>,
     meta: PathMeta,
+    abandon: Abandon,
 }
 
 /// Stash size for user-space hosts with memory to spare (ADR 0013): 1 MiB
@@ -329,7 +358,11 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let challenge = self.rng.bytes8();
         let path = Path::new(path_id, self.role, self.path_cfg.clone(), now, challenge);
         if let Some(s) = self.paths.get_mut(free) {
-            *s = Some(Slot { path, meta });
+            *s = Some(Slot {
+                path,
+                meta,
+                abandon: Abandon::Quiet,
+            });
         }
         self.flows.unpin_path(path_id);
         self.events.push(Some(Event::PathAdded(path_id)));
@@ -338,10 +371,32 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
 
     /// Close a path at once: its interface went away. Its flows move at
     /// their next packet; its slot can be reused by [`Session::add_path`].
+    /// The peer is told with `PATH_ABANDON` on the other paths.
     pub fn close_path(&mut self, now: Instant, path_id: u8) -> Result<(), SessionError> {
+        self.abandon_path(now, path_id, abandon::INTERFACE_GONE)
+    }
+
+    /// Close a path at once and tell the peer why (`code`, ADR 0015), on
+    /// the paths still in service, until it answers.
+    pub fn abandon_path(
+        &mut self,
+        now: Instant,
+        path_id: u8,
+        code: u16,
+    ) -> Result<(), SessionError> {
         let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
         let t = match self.paths.get_mut(i) {
-            Some(Some(s)) => s.path.close(now),
+            Some(Some(s)) => {
+                let t = s.path.close(now);
+                if t.is_some() {
+                    s.abandon = Abandon::Telling {
+                        code,
+                        sends: 0,
+                        next: None,
+                    };
+                }
+                t
+            }
             _ => None,
         };
         self.note(t);
@@ -1083,6 +1138,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 tx,
             );
         }
+        self.flush_abandons(now, tx);
     }
 
     // ----- receiving -----
@@ -1180,8 +1236,111 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .and_then(|s| s.path.on_status(now, st));
                 self.note(t);
             }
+            Frame::PathAbandon { path_id, code } => self.on_abandon(now, path_id, code),
             _ => {}
         }
+    }
+
+    /// The peer closed `path_id`. Close it here too and answer, so the
+    /// peer stops telling; an answer to our own `PATH_ABANDON` ends ours.
+    fn on_abandon(&mut self, now: Instant, path_id: u8, code: u16) {
+        let Some(Some(s)) = self.slot_index(path_id).and_then(|i| self.paths.get_mut(i)) else {
+            return;
+        };
+        let t = s.path.close(now);
+        s.abandon = match s.abandon {
+            Abandon::Telling { .. } | Abandon::Told if t.is_none() => Abandon::Told,
+            _ => Abandon::ByPeer { answer: true },
+        };
+        if t.is_some() {
+            self.events
+                .push(Some(Event::PathAbandoned { path_id, code }));
+        }
+        self.note(t);
+    }
+
+    /// Wait before telling the peer again: a little more than one round
+    /// trip on the best path still in service.
+    fn abandon_wait(&self) -> Duration {
+        self.best(Class::Ctrl, None, None)
+            .and_then(|id| self.path(id))
+            .map_or(ABANDON_MIN_WAIT, |p| {
+                Duration::from_micros(Self::score(p).saturating_mul(2)).max(ABANDON_MIN_WAIT)
+            })
+    }
+
+    /// Send the `PATH_ABANDON` frames that are due, on the two best paths
+    /// in service (control traffic is duplicated).
+    fn flush_abandons(&mut self, now: Instant, tx: &mut impl Transmit) {
+        let Some(first) = self.best(Class::Ctrl, None, None) else {
+            return;
+        };
+        let second = self.best(Class::Ctrl, Some(first), None);
+        let wait = self.abandon_wait();
+        let mut len = 0usize;
+        for s in self.paths.iter_mut().flatten() {
+            let path_id = s.path.id();
+            let code = match s.abandon {
+                Abandon::Telling { next: Some(t), .. } if t > now => continue,
+                Abandon::Telling { sends, .. } if sends >= ABANDON_SENDS => {
+                    s.abandon = Abandon::Told;
+                    continue;
+                }
+                Abandon::Telling { code, .. } => code,
+                Abandon::ByPeer { answer: true } => abandon::NO_ERROR,
+                _ => continue,
+            };
+            let frame = Frame::PathAbandon { path_id, code };
+            let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN) else {
+                break;
+            };
+            let Ok(n) = encode_all(&[frame], dst) else {
+                break;
+            };
+            len += n;
+            s.abandon = match s.abandon {
+                Abandon::Telling { code, sends, .. } => Abandon::Telling {
+                    code,
+                    sends: sends.saturating_add(1),
+                    next: Some(now + wait),
+                },
+                _ => Abandon::ByPeer { answer: false },
+            };
+        }
+        if len == 0 {
+            return;
+        }
+        for path_id in [Some(first), second].into_iter().flatten() {
+            let global_seq = self.global_seq;
+            self.global_seq = self.global_seq.wrapping_add(1);
+            self.emit(
+                now,
+                path_id,
+                PacketKind::Control,
+                Class::Ctrl,
+                Flags::default(),
+                0,
+                PayloadType::NONE,
+                global_seq,
+                Payload::Frames(len),
+                Mark::None,
+                tx,
+            );
+        }
+    }
+
+    /// Next instant a `PATH_ABANDON` is due, if a path can carry it.
+    fn abandon_timeout(&self, now: Instant) -> Option<Instant> {
+        self.best(Class::Ctrl, None, None)?;
+        self.paths
+            .iter()
+            .flatten()
+            .filter_map(|s| match s.abandon {
+                Abandon::Telling { next, .. } => Some(next.unwrap_or(now)),
+                Abandon::ByPeer { answer: true } => Some(now),
+                _ => None,
+            })
+            .min()
     }
 
     // ----- time -----
@@ -1223,6 +1382,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .filter_map(|s| s.path.poll_timeout(now))
             .chain(paced)
             .chain(self.regroup_until.filter(|&t| t > now))
+            .chain(self.abandon_timeout(now))
             .min()
     }
 
