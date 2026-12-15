@@ -1,6 +1,10 @@
 //! A striped UDP flow over two shaped paths (ADR 0016): the relay carries
 //! more than either path, and the application sees its datagrams in order
 //! although the paths' delays differ.
+//!
+//! A smoke test in real time, with loose thresholds: the exact ones are in
+//! `tresse-sim` (tests/stripe.rs, ADR 0020), where a loaded CPU cannot
+//! move them.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -339,11 +343,16 @@ async fn a_striped_flow_beats_one_path_and_stays_in_order() {
     // thirds; both carry it all once warmed up. The echo is two-way and
     // balanced, so it is protected (ADR 0018): its repairs find no spare
     // room on the loaded paths and do not take theirs.
-    assert!(pct(one.up.got.len(), one.sent) < 75);
-    assert!(pct(both.up.got.len(), both.sent) > 95);
-    assert!(pct(both.down.got.len(), both.sent) > 95);
+    let (one_up, up, down) = (
+        pct(one.up.got.len(), one.sent),
+        pct(both.up.got.len(), both.sent),
+        pct(both.down.got.len(), both.sent),
+    );
+    assert!(one_up < 75, "one path carried {one_up}%");
+    assert!(up > 85 && down > 80, "striped: up {up}% down {down}%");
+    assert!(up > one_up + 10, "striped {up}% against one path {one_up}%");
     // The reorder buffers hide the 20 ms gap between the paths.
     assert!(s.pop.reordered.load(Ordering::Relaxed) > 0);
-    assert!(both.up.inversions() * 100 < both.up.got.len());
-    assert!(both.down.inversions() * 100 < both.down.got.len());
+    assert!(both.up.inversions() * 20 < both.up.got.len());
+    assert!(both.down.inversions() * 20 < both.down.got.len());
 }
