@@ -32,10 +32,7 @@ pub const CHUNKS: usize = 16;
 /// Largest chunk a [`StreamTx`] should send (larger ones are accepted, and
 /// bound memory less tightly).
 pub const CHUNK: usize = 16 * 1024;
-/// Largest frames carried in one payload, before sealing: one inner packet
-/// of the tunnel's default MTU (1380) plus WireGuard's 32 bytes, minus the
-/// AEAD's 24, so stream datagrams are no larger than tunnel datagrams.
-pub const MAX_FRAMES: usize = 1388;
+pub use tresse_relay::MAX_FRAMES;
 /// Streams opened by the peer waiting to be accepted.
 const ACCEPT_QUEUE: usize = 64;
 /// Reset code: the local application went away.
@@ -247,7 +244,6 @@ struct Pump {
 /// The driver's side.
 pub(crate) struct StreamHost {
     table: Box<Table>,
-    pub(crate) cipher: StreamCipher,
     pumps: HashMap<u32, Pump>,
     accept: Option<mpsc::Sender<Accepted>>,
     app_tx: mpsc::UnboundedSender<AppMsg>,
@@ -269,17 +265,19 @@ fn io_err(e: StreamError) -> io::Error {
 }
 
 impl StreamHost {
+    /// The setup's cipher goes to the relay engine: stream payloads and
+    /// relayed datagrams share its nonce counter (ADR 0020).
     pub(crate) fn new(
-        setup: StreamSetup,
+        side: Side,
+        config: Config,
         app_tx: mpsc::UnboundedSender<AppMsg>,
         wake: Arc<Notify>,
     ) -> io::Result<(Self, mpsc::Receiver<Accepted>)> {
-        let table = Box::new(Table::new(setup.side, setup.config, Heap).map_err(io_err)?);
+        let table = Box::new(Table::new(side, config, Heap).map_err(io_err)?);
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
         Ok((
             Self {
                 table,
-                cipher: setup.cipher,
                 pumps: HashMap::new(),
                 accept: Some(accept_tx),
                 app_tx,
@@ -421,9 +419,14 @@ impl StreamHost {
         }
     }
 
-    pub(crate) fn on_payload(&mut self, ty: tresse_proto::PayloadType, payload: &[u8]) {
+    pub(crate) fn on_payload(
+        &mut self,
+        cipher: &StreamCipher,
+        ty: tresse_proto::PayloadType,
+        payload: &[u8],
+    ) {
         let mut frames = [0u8; 2048];
-        match self.cipher.open(ty, payload, &mut frames) {
+        match cipher.open(ty, payload, &mut frames) {
             Ok(n) => self.table.on_payload(frames.get(..n).unwrap_or_default()),
             Err(_) => self.stats.open_rejected += 1,
         }

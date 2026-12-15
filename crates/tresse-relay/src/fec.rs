@@ -15,7 +15,7 @@
 //! new flows (a page load, a scan) so takes no state from the calls in
 //! progress, and does not cost a codec set up and forgotten per frame.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use std::time::Duration;
 use tresse_adapt::fec::{Decoder, Encoder, REPAIR_HEADER, Report};
@@ -23,7 +23,7 @@ use tresse_adapt::udp::{FEC_HEADER, encode_repair_header, encode_report};
 
 use tresse_core::Instant;
 
-use crate::streams::MAX_FRAMES;
+use crate::MAX_FRAMES;
 
 /// Largest coded symbol: a repair of it, with its headers, is no larger
 /// than a relay frame. Frames up to two bytes less are protected; larger
@@ -119,7 +119,9 @@ pub struct FecStats {
 /// FEC state of a session's flows.
 #[derive(Debug, Default)]
 pub struct FecFlows {
-    flows: HashMap<u32, Flow>,
+    /// Ordered, so that what is done for several flows at once comes out
+    /// in the same order on every run (ADR 0020).
+    flows: BTreeMap<u32, Flow>,
     stats: FecStats,
     /// No repair of any flow before this: the paths had no spare room.
     hold_until: Instant,

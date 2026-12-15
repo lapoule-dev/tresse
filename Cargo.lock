@@ -2138,6 +2138,7 @@ dependencies = [
  "tresse-core",
  "tresse-crypto",
  "tresse-proto",
+ "tresse-relay",
  "tresse-stream",
  "tun-rs",
 ]
@@ -2182,6 +2183,17 @@ dependencies = [
  "tresse-io",
  "tresse-proto",
  "tresse-stream",
+]
+
+[[package]]
+name = "tresse-relay"
+version = "0.0.0"
+dependencies = [
+ "tracing",
+ "tresse-adapt",
+ "tresse-core",
+ "tresse-crypto",
+ "tresse-proto",
 ]
 
 [[package]]
