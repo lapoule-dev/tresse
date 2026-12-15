@@ -34,6 +34,7 @@ use crate::packet::{AnyHeader, Dropped, authenticate};
 use crate::path::{LOSS_ONE, Need, Outcome, Path, PathState, Role, RxVerdict, Transition};
 use crate::ring::Ring;
 use crate::rng::SeededRng;
+use crate::stash::{Meta, NoStash, Stash, StashBuf};
 use crate::time::{Instant, micros};
 
 /// Largest datagram the session builds, header included.
@@ -68,6 +69,10 @@ pub struct SessionConfig {
     /// back are given this long to come back too before what they carried
     /// is given back (see `Path::give_back`).
     pub regroup: Duration,
+    /// Unreliable payloads sent longer ago than this are not reinjected
+    /// when their path fails: the sender's transport has retransmitted
+    /// them, or given up (ADR 0013).
+    pub reinject_max_age: Duration,
 }
 
 impl Default for SessionConfig {
@@ -78,8 +83,19 @@ impl Default for SessionConfig {
             default_rate_kbps: 10_000,
             host_late: Duration::from_millis(10),
             regroup: Duration::from_millis(10),
+            reinject_max_age: Duration::from_millis(250),
         }
     }
+}
+
+/// What a sent data packet's record carries besides its bytes.
+#[derive(Debug, Clone, Copy)]
+enum Mark {
+    None,
+    /// A reliable payload of the streams layer: its fate is reported.
+    Tag(u32),
+    /// An unreliable payload whose copy is in the stash.
+    Stash(u32),
 }
 
 /// Where the session sends datagrams. The caller maps `path_id` to a socket
@@ -158,9 +174,22 @@ struct Slot<const H: usize, const R: usize> {
     meta: PathMeta,
 }
 
+/// Stash size for user-space hosts with memory to spare (ADR 0013): 1 MiB
+/// covers the last 150 ms of a session sending 50 Mbit/s, the time it
+/// takes to declare a path suspect and get its packets out again.
+pub const HOST_STASH: usize = 1 << 20;
+
 /// One session. See the module documentation.
 #[derive(Debug)]
-pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 32> {
+///
+/// `S` stores the copies of sent payloads kept for reinjection (ADR 0013):
+/// none by default; see [`Session::with_stash`].
+pub struct Session<
+    const P: usize = 8,
+    const H: usize = 1024,
+    const R: usize = 32,
+    S: StashBuf = NoStash,
+> {
     id: u32,
     role: Role,
     keys: SessionKeys,
@@ -186,9 +215,15 @@ pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 3
     regroup_until: Option<Instant>,
     /// Latest instant the paths were told the session carries data.
     data_noted: Option<Instant>,
+    /// Copies of unreliable payloads in flight, for reinjection.
+    stash: Stash<S>,
+    /// Stash handles given back by failed paths, to send again.
+    reinject: Ring<u32, H>,
+    /// Payloads sent again on another path after theirs failed.
+    reinjected: u64,
 }
 
-impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
+impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Session<P, H, R, S> {
     /// Create a session. `seed` feeds path challenges; it must be secret and
     /// random (the caller owns entropy).
     pub fn new(
@@ -218,7 +253,25 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             all_down: false,
             regroup_until: None,
             data_noted: None,
+            stash: Stash::new(S::default()),
+            reinject: Ring::default(),
+            reinjected: 0,
         }
+    }
+
+    /// Keep copies of sent bulk payloads in `buf` (a power of two in size,
+    /// [`HOST_STASH`] where memory allows), to send them again on another
+    /// path when theirs fails (ADR 0013).
+    #[must_use]
+    pub fn with_stash(mut self, buf: S) -> Self {
+        self.stash = Stash::new(buf);
+        self
+    }
+
+    /// Unreliable payloads sent again on another path after theirs failed
+    /// (ADR 0013).
+    pub fn reinjected(&self) -> u64 {
+        self.reinjected
     }
 
     pub fn id(&self) -> u32 {
@@ -532,7 +585,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         payload_type: PayloadType,
         global_seq: u32,
         payload: Payload<'_>,
-        tag: Option<u32>,
+        mark: Mark,
         tx: &mut impl Transmit,
     ) -> bool {
         let payload_len = match payload {
@@ -559,9 +612,10 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         if total > MAX_DATAGRAM {
             return false;
         }
-        let recorded = match tag {
-            Some(tag) => slot.path.on_sent_tagged(now, total, tag),
-            None => slot.path.on_sent(now, total, kind == PacketKind::Data),
+        let recorded = match mark {
+            Mark::Tag(tag) => slot.path.on_sent_tagged(now, total, tag),
+            Mark::Stash(h) => slot.path.on_sent_stashed(now, total, h),
+            Mark::None => slot.path.on_sent(now, total, kind == PacketKind::Data),
         };
         let Ok(path_seq) = recorded else {
             return false;
@@ -630,6 +684,21 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         };
         let global_seq = self.global_seq;
         self.global_seq = self.global_seq.wrapping_add(1);
+        // Bulk is kept for reinjection; interactive traffic already goes on
+        // two paths, and a late copy of it is worth nothing.
+        let mark = if matches!(class, Class::Bulk | Class::Stripe) && plan.first.is_some() {
+            let meta = Meta {
+                class,
+                flow_label,
+                payload_type,
+                global_seq,
+            };
+            self.stash
+                .push(meta, payload)
+                .map_or(Mark::None, Mark::Stash)
+        } else {
+            Mark::None
+        };
         let mut report = SendReport::default();
         for (copy, path) in [plan.first, plan.duplicate].into_iter().enumerate() {
             let Some(path_id) = path else { continue };
@@ -648,7 +717,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 payload_type,
                 global_seq,
                 Payload::Bytes(payload),
-                None,
+                if copy == 0 { mark } else { Mark::None },
                 tx,
             );
             if sent {
@@ -748,7 +817,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             payload_type,
             global_seq,
             Payload::Bytes(payload),
-            Some(tag),
+            Mark::Tag(tag),
             tx,
         );
         if !sent {
@@ -775,7 +844,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 payload_type,
                 global_seq,
                 Payload::Bytes(payload),
-                None,
+                Mark::None,
                 tx,
             );
         }
@@ -854,9 +923,54 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             return;
         }
         self.regroup_until = None;
+        let queue = &mut self.reinject;
         for s in self.paths.iter_mut().flatten() {
             if s.path.state() == PathState::Suspect {
-                s.path.give_back();
+                s.path.give_back(now, self.cfg.reinject_max_age, |h| {
+                    queue.push(h);
+                });
+            }
+        }
+    }
+
+    /// Send again, on the paths still in service, the unreliable payloads a
+    /// failed path had in flight (ADR 0013). The copy keeps its
+    /// `global_seq`: whichever arrives first is delivered, the other dropped
+    /// as a duplicate. A payload that finds no room is dropped: the
+    /// sender's own transport will resend it, as it would have without
+    /// reinjection.
+    fn reinject(&mut self, now: Instant, tx: &mut impl Transmit) {
+        if self.reinject.is_empty() {
+            return;
+        }
+        let mut buf = [0u8; MAX_DATAGRAM];
+        while let Some(h) = self.reinject.pop() {
+            let Some((meta, payload)) = self.stash.get(h) else {
+                continue; // overwritten since
+            };
+            let len = payload.len();
+            let Some(dst) = buf.get_mut(..len) else {
+                continue;
+            };
+            dst.copy_from_slice(payload);
+            let Some(path_id) = self.pick_bulk(now, meta.flow_label, len).first else {
+                continue;
+            };
+            let sent = self.emit(
+                now,
+                path_id,
+                PacketKind::Data,
+                meta.class,
+                Flags::default().with(Flags::DUPLICATE),
+                meta.flow_label,
+                meta.payload_type,
+                meta.global_seq,
+                Payload::Bytes(buf.get(..len).unwrap_or(&[])),
+                Mark::Stash(h),
+                tx,
+            );
+            if sent {
+                self.reinjected += 1;
             }
         }
     }
@@ -864,6 +978,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
     /// Send whatever control frames the paths need.
     fn flush(&mut self, now: Instant, tx: &mut impl Transmit) {
         self.give_back(now);
+        self.reinject(now, tx);
         for i in 0..P {
             let Some(Some(slot)) = self.paths.get_mut(i) else {
                 continue;
@@ -899,7 +1014,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 PayloadType::NONE,
                 global_seq,
                 Payload::Frames(len),
-                None,
+                Mark::None,
                 tx,
             );
         }

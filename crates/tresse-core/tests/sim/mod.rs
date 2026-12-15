@@ -88,7 +88,12 @@ impl Deliver for In {
     }
 }
 
-pub type Sess = Session<8, 1024, 32>;
+/// With a stash for reinjection, as `tresse-io` uses.
+pub type Sess = Session<8, 1024, 32, Box<[u8]>>;
+
+fn stash() -> Box<[u8]> {
+    vec![0u8; tresse_core::HOST_STASH].into_boxed_slice()
+}
 
 pub struct World {
     pub now: Instant,
@@ -126,25 +131,31 @@ impl World {
         let k1 = MacKey([1; 16]);
         let k2 = MacKey([2; 16]);
         let now = Instant::from_micros(10_000_000);
-        let mut client = Box::new(Sess::new(
-            Role::Initiator,
-            42,
-            SessionKeys {
-                tx: k1.clone(),
-                rx: k2.clone(),
-            },
-            [7; 16],
-            path_cfg.clone(),
-            SessionConfig::default(),
-        ));
-        let pop = Box::new(Sess::new(
-            Role::Responder,
-            42,
-            SessionKeys { tx: k2, rx: k1 },
-            [8; 16],
-            path_cfg,
-            SessionConfig::default(),
-        ));
+        let mut client = Box::new(
+            Sess::new(
+                Role::Initiator,
+                42,
+                SessionKeys {
+                    tx: k1.clone(),
+                    rx: k2.clone(),
+                },
+                [7; 16],
+                path_cfg.clone(),
+                SessionConfig::default(),
+            )
+            .with_stash(stash()),
+        );
+        let pop = Box::new(
+            Sess::new(
+                Role::Responder,
+                42,
+                SessionKeys { tx: k2, rx: k1 },
+                [8; 16],
+                path_cfg,
+                SessionConfig::default(),
+            )
+            .with_stash(stash()),
+        );
         for (i, l) in links.iter().enumerate() {
             client
                 .add_path(now, i as u8, PathMeta { carrier: l.carrier })

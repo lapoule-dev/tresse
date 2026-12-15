@@ -151,6 +151,9 @@ struct Sent {
     fate: Fate,
     /// The caller's tag for a reliable payload: its fate is reported.
     tag: Option<u32>,
+    /// Handle of a copy of an unreliable payload kept by the session, to
+    /// send it again on another path if this one fails (ADR 0013).
+    stash: Option<u32>,
 }
 
 /// What became of a tagged (reliable) payload sent on a path.
@@ -647,7 +650,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
     /// `data` is false for control packets. Fails closed: nothing is recorded
     /// if the cap forbids the send.
     pub fn on_sent(&mut self, now: Instant, bytes: usize, data: bool) -> Result<u32, PathError> {
-        self.record_sent(now, bytes, data, None)
+        self.record_sent(now, bytes, data, None, None)
     }
 
     /// Like [`Path::on_sent`] for a reliable data payload: its fate will be
@@ -662,7 +665,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if !self.has_tag_room() {
             return Err(PathError::Full);
         }
-        self.record_sent(now, bytes, true, Some(tag))
+        self.record_sent(now, bytes, true, Some(tag), None)
     }
 
     /// Whether one more tagged payload can be tracked: its record must not
@@ -677,12 +680,25 @@ impl<const H: usize, const R: usize> Path<H, R> {
         self.outcomes.pop()
     }
 
+    /// Like [`Path::on_sent`] for an unreliable data payload whose copy the
+    /// session keeps under `stash`: it is handed back by
+    /// [`Path::give_back`] if this path fails with it in flight.
+    pub fn on_sent_stashed(
+        &mut self,
+        now: Instant,
+        bytes: usize,
+        stash: u32,
+    ) -> Result<u32, PathError> {
+        self.record_sent(now, bytes, true, None, Some(stash))
+    }
+
     fn record_sent(
         &mut self,
         now: Instant,
         bytes: usize,
         data: bool,
         tag: Option<u32>,
+        stash: Option<u32>,
     ) -> Result<u32, PathError> {
         if self.state == PathState::Closed {
             return Err(PathError::Closed);
@@ -705,6 +721,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             bytes: bytes32,
             fate: Fate::InFlight,
             tag,
+            stash,
         });
         if tag.is_some() {
             self.pace(now, bytes32);
@@ -1280,14 +1297,21 @@ impl<const H: usize, const R: usize> Path<H, R> {
 
     /// Give back the tagged payloads set aside when this path became
     /// suspect, reported not delivered, to be sent on another path. Called
-    /// by the session once another path is in service. Untagged records are
-    /// dropped with them.
-    pub fn give_back(&mut self) {
+    /// by the session once another path is in service. Unreliable payloads
+    /// sent within `max_age` whose copy the session kept are handed to
+    /// `reinject`, oldest first, to be sent again on that path (ADR 0013);
+    /// older ones, the sender's transport has already given up on.
+    pub fn give_back(&mut self, now: Instant, max_age: Duration, mut reinject: impl FnMut(u32)) {
         for p in self.sent.iter_mut() {
             if p.fate != Fate::Suspended {
                 continue;
             }
             p.fate = Fate::Lost;
+            if let Some(h) = p.stash
+                && now.saturating_since(p.at) <= max_age
+            {
+                reinject(h);
+            }
             if let Some(tag) = p.tag {
                 self.outcomes.push(Outcome {
                     tag,
