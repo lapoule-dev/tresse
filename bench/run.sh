@@ -177,7 +177,13 @@ start_wg_only() { # plain WireGuard over link A: the single-path baseline
   ip -n tc addr add 10.88.0.2/24 dev wgc; ip -n tc link set wgc up mtu 1380
   ip -n tc route add 192.0.2.0/24 dev wgc
   ip netns exec tp "$ROOT/scripts/pop-nat.sh" wgp 10.88.0.0/24 vi1
-  ip netns exec tc ping -c 3 -i 0.2 -W 2 192.0.2.2 > /dev/null
+  # Up once a ping crosses: a lost handshake is retried only after 5 s,
+  # and loss-both loses 3 % on link A.
+  local tries=0
+  until ip netns exec tc ping -c 1 -W 1 192.0.2.2 > /dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 20 ] || { echo "wg-only: no ping across the tunnel"; return 1; }
+  done
 }
 
 event() { # scenario: runs in the background, from EVENT_AT
