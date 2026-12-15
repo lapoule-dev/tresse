@@ -2197,6 +2197,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tresse-sim"
+version = "0.0.0"
+dependencies = [
+ "tresse-adapt",
+ "tresse-core",
+ "tresse-crypto",
+ "tresse-proto",
+ "tresse-relay",
+]
+
+[[package]]
 name = "tresse-stream"
 version = "0.0.0"
 dependencies = [
