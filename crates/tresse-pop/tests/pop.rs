@@ -1,7 +1,7 @@
 //! Roadmap PR 7: the PoP accepts a two-path session from a test peer.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use tresse_io::{
 use tresse_pop::{CryptoChoice, Pop, PopConfig, PopHandle};
 
 const DEVICE_ADDR: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+const DEVICE_ADDR6: Ipv6Addr = Ipv6Addr::new(0xfd77, 0, 0, 0, 0, 0, 0, 2);
 
 fn sock() -> UdpSocket {
     bind_udp(&BindSpec::any("127.0.0.1:0".parse().unwrap())).unwrap()
@@ -43,10 +44,12 @@ crypto = "{}"
 [tun]
 address = "10.77.0.1"
 prefix = 24
+address6 = "fd77::1"
 [[device]]
 name = "laptop"
 public_key = "{}"
 address = "{DEVICE_ADDR}"
+address6 = "{DEVICE_ADDR6}"
 "#,
         to_hex(&pop_key.private),
         if crypto == CryptoChoice::Null {
@@ -85,6 +88,25 @@ fn packet(src: Ipv4Addr, dst: Ipv4Addr, seq: u32) -> Vec<u8> {
 
 fn seq_of(p: &[u8]) -> u32 {
     u32::from_be_bytes(p[28..32].try_into().unwrap())
+}
+
+fn packet6(src: Ipv6Addr, dst: Ipv6Addr, seq: u32) -> Vec<u8> {
+    let mut p = vec![0u8; 52];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&12u16.to_be_bytes());
+    p[6] = 17;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&src.octets());
+    p[24..40].copy_from_slice(&dst.octets());
+    p[40..42].copy_from_slice(&40000u16.to_be_bytes());
+    p[42..44].copy_from_slice(&9000u16.to_be_bytes());
+    p[44..46].copy_from_slice(&12u16.to_be_bytes());
+    p[48..52].copy_from_slice(&seq.to_be_bytes());
+    p
+}
+
+fn seq6_of(p: &[u8]) -> u32 {
+    u32::from_be_bytes(p[48..52].try_into().unwrap())
 }
 
 /// A client: handshake on its first socket, then a driver with two paths.
@@ -137,6 +159,7 @@ async fn client(env: &Env, crypto: CryptoChoice) -> (DriverHandle, MemPeer, Esta
             binding,
             PathMeta {
                 carrier: 208_001 + u32::from(path_id),
+                backup: false,
             },
         )
         .await
@@ -300,4 +323,46 @@ async fn replayed_first_message_is_refused() {
     let wrong = handshake_mac_key(&[9; 32]);
     let len = encode_handshake(&wrong, &p, &mut pkt).unwrap();
     assert!(!answered(&s, env.pop.local_addr(), &pkt[..len]).await);
+}
+
+async fn recv(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv6_is_routed_both_ways() {
+    let mut env = start_pop(CryptoChoice::Null).await;
+    let (h, mut dev, _) = client(&env, CryptoChoice::Null).await;
+    let internet: Ipv6Addr = "2001:db8::9".parse().unwrap();
+    dev.tx
+        .send(packet6(DEVICE_ADDR6, internet, 1))
+        .await
+        .unwrap();
+    assert_eq!(seq6_of(&recv(&mut env.pop_tun.rx).await), 1);
+    env.pop_tun
+        .tx
+        .send(packet6(internet, DEVICE_ADDR6, 2))
+        .await
+        .unwrap();
+    assert_eq!(seq6_of(&recv(&mut dev.rx).await), 2);
+    // Another source address of the prefix is not let out.
+    dev.tx
+        .send(packet6("fd77::99".parse().unwrap(), internet, 3))
+        .await
+        .unwrap();
+    dev.tx
+        .send(packet6(DEVICE_ADDR6, internet, 4))
+        .await
+        .unwrap();
+    assert_eq!(
+        seq6_of(&recv(&mut env.pop_tun.rx).await),
+        4,
+        "spoofed packet left the PoP"
+    );
+    let s = env.pop.sessions().await;
+    assert_eq!(s[0].address6, Some(DEVICE_ADDR6));
+    h.shutdown().await;
 }

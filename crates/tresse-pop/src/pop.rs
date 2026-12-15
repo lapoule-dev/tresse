@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use tresse_proxy::{Egress, EgressPolicy, UdpEgress};
 use tresse_stream::Side;
 
 use crate::config::{CryptoChoice, PopConfig};
-use crate::device::{SESSION_QUEUE, SessionDevice, ipv4_dst};
+use crate::device::{SESSION_QUEUE, SessionDevice, ip_dst};
 
 /// Handshakes answered per second, at most: each costs Diffie-Hellman
 /// operations. A cookie mechanism (WireGuard's) can replace this cap later.
@@ -36,6 +36,7 @@ pub struct SessionInfo {
     pub device: String,
     pub session_id: u32,
     pub address: Ipv4Addr,
+    pub address6: Option<Ipv6Addr>,
     pub stats: Stats,
 }
 
@@ -43,6 +44,7 @@ pub struct SessionInfo {
 struct DeviceState {
     name: String,
     address: Ipv4Addr,
+    address6: Option<Ipv6Addr>,
     session_id: Option<u32>,
     /// Timestamp of the last accepted handshake.
     last_ts: u64,
@@ -53,14 +55,14 @@ struct Shared {
     /// Session id → (device index, driver).
     sessions: HashMap<u32, (usize, DriverHandle)>,
     /// Inner address → the session's packet queue.
-    routes: HashMap<Ipv4Addr, mpsc::Sender<Vec<u8>>>,
+    routes: HashMap<IpAddr, mpsc::Sender<Vec<u8>>>,
 }
 
 /// Handle to a running PoP.
 #[derive(Debug, Clone)]
 pub struct PopHandle {
     shared: Arc<Mutex<Shared>>,
-    devices: Arc<Vec<(String, Ipv4Addr)>>,
+    devices: Arc<Vec<(String, Ipv4Addr, Option<Ipv6Addr>)>>,
     local: SocketAddr,
 }
 
@@ -82,13 +84,14 @@ impl PopHandle {
         let mut out = Vec::new();
         for (session_id, d, h) in list {
             let Ok(stats) = h.stats().await else { continue };
-            let Some((device, address)) = self.devices.get(d).cloned() else {
+            let Some((device, address, address6)) = self.devices.get(d).cloned() else {
                 continue;
             };
             out.push(SessionInfo {
                 device,
                 session_id,
                 address,
+                address6,
                 stats,
             });
         }
@@ -141,9 +144,17 @@ impl<T: PacketDevice> Pop<T> {
             if devices.iter().any(|x: &DeviceState| x.address == d.address) {
                 return Err(bad(format!("device {}: duplicate address", d.name)));
             }
+            if d.address6.is_some()
+                && devices
+                    .iter()
+                    .any(|x: &DeviceState| x.address6 == d.address6)
+            {
+                return Err(bad(format!("device {}: duplicate IPv6 address", d.name)));
+            }
             devices.push(DeviceState {
                 name: d.name.clone(),
                 address: d.address,
+                address6: d.address6,
                 session_id: None,
                 last_ts: 0,
             });
@@ -155,7 +166,7 @@ impl<T: PacketDevice> Pop<T> {
             devices: Arc::new(
                 devices
                     .iter()
-                    .map(|d| (d.name.clone(), d.address))
+                    .map(|d| (d.name.clone(), d.address, d.address6))
                     .collect(),
             ),
             local,
@@ -290,6 +301,7 @@ impl<T: PacketDevice> Pop<T> {
         d.last_ts = est.timestamp;
         d.session_id = Some(est.session_id);
         let address = d.address;
+        let address6 = d.address6;
         let name = d.name.clone();
 
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
@@ -297,6 +309,7 @@ impl<T: PacketDevice> Pop<T> {
             rx: tokio::sync::Mutex::new(rx),
             tun: Arc::clone(&self.tun),
             address,
+            address6,
         });
         let crypto = match self.crypto {
             CryptoChoice::Null => AnyModule::Null(NullModule),
@@ -346,7 +359,10 @@ impl<T: PacketDevice> Pop<T> {
                 .shared
                 .lock()
                 .map_err(|_| io::Error::other("poisoned"))?;
-            s.routes.insert(address, tx);
+            if let Some(a) = address6 {
+                s.routes.insert(IpAddr::V6(a), tx.clone());
+            }
+            s.routes.insert(IpAddr::V4(address), tx);
             s.sessions.insert(est.session_id, (i, handle))
         };
         if let Some((_, old)) = old {
@@ -365,7 +381,7 @@ async fn route_from_tun<T: PacketDevice>(tun: Arc<T>, shared: Arc<Mutex<Shared>>
             return;
         };
         let Some(pkt) = buf.get(..n) else { continue };
-        let Some(dst) = ipv4_dst(pkt) else { continue };
+        let Some(dst) = ip_dst(pkt) else { continue };
         let tx = shared.lock().ok().and_then(|s| s.routes.get(&dst).cloned());
         if let Some(tx) = tx {
             // Full queue: drop, as an overloaded link would.

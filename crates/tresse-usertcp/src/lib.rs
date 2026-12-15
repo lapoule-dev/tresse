@@ -190,15 +190,18 @@ pub struct NewConn {
 }
 
 /// The TCP part of an IP packet: (source, destination, SYN without ACK).
+/// Source, destination, and whether the packet opens a connection to take.
+/// A SYN with a TTL below [`tresse_proxy::PROBE_TTL`] is a path probe
+/// (`traceroute -T`): it is left to the tunnel, where routers answer it.
 fn parse_tcp(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, bool)> {
-    let (src, dst, payload) = match pkt.first()? >> 4 {
+    let (src, dst, ttl, payload) = match pkt.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new_checked(pkt).ok()?;
             if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
                 return None;
             }
             let (s, d): (Ipv4Address, Ipv4Address) = (ip.src_addr(), ip.dst_addr());
-            (IpAddr::V4(s), IpAddr::V4(d), ip.payload())
+            (IpAddr::V4(s), IpAddr::V4(d), ip.hop_limit(), ip.payload())
         }
         6 => {
             let ip = Ipv6Packet::new_checked(pkt).ok()?;
@@ -206,7 +209,7 @@ fn parse_tcp(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, bool)> {
                 return None;
             }
             let (s, d): (Ipv6Address, Ipv6Address) = (ip.src_addr(), ip.dst_addr());
-            (IpAddr::V6(s), IpAddr::V6(d), ip.payload())
+            (IpAddr::V6(s), IpAddr::V6(d), ip.hop_limit(), ip.payload())
         }
         _ => return None,
     };
@@ -214,7 +217,7 @@ fn parse_tcp(pkt: &[u8]) -> Option<(SocketAddr, SocketAddr, bool)> {
     if !tcp.verify_checksum(&IpAddress::from(src), &IpAddress::from(dst)) {
         return None;
     }
-    let opening = tcp.syn() && !tcp.ack();
+    let opening = tcp.syn() && !tcp.ack() && ttl >= tresse_proxy::PROBE_TTL;
     Some((
         SocketAddr::new(src, tcp.src_port()),
         SocketAddr::new(dst, tcp.dst_port()),

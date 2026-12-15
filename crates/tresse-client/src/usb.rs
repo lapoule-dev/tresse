@@ -57,9 +57,10 @@ fn driver(dir: &Path) -> Option<String> {
     Some(target.file_name()?.to_str()?.to_owned())
 }
 
-/// Allocates path ids for pooled interfaces. An id is not reused within a
-/// session while another is free: the PoP keeps a closed path's replay
-/// window, so a reopened interface gets a fresh id.
+/// Allocates path ids for pooled interfaces, in turn over all 256. An id
+/// comes back after the others; by then it is retired on both ends and
+/// used under a new generation of header key (ADR 0015). One not retired
+/// yet is refused by the session and the next is tried.
 #[derive(Debug, Clone)]
 pub struct IdPool {
     reserved: Vec<u8>,

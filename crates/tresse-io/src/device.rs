@@ -80,7 +80,7 @@ impl PacketDevice for MemDevice {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tun {
     use std::io;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::PacketDevice;
 
@@ -91,6 +91,8 @@ mod tun {
         pub name: Option<String>,
         /// Address and prefix length of the tunnel interface.
         pub ipv4: (Ipv4Addr, u8),
+        /// IPv6 address and prefix length, if the tunnel carries IPv6.
+        pub ipv6: Option<(Ipv6Addr, u8)>,
         pub mtu: u16,
     }
 
@@ -99,6 +101,9 @@ mod tun {
         let mut b = tun_rs::DeviceBuilder::new()
             .ipv4(spec.ipv4.0, spec.ipv4.1, None)
             .mtu(spec.mtu);
+        if let Some((a, p)) = spec.ipv6 {
+            b = b.ipv6(a, p);
+        }
         if let Some(name) = &spec.name {
             b = b.name(name.clone());
         }

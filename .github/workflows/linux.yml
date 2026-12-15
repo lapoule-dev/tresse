@@ -90,7 +90,7 @@ jobs:
           # `apt-get update` when one of them fails (seen with Microsoft's).
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update -q || true
-          sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go
+          sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go traceroute
           sudo modprobe sch_netem 2>/dev/null \
             || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) \
             || echo "netem unavailable"
@@ -110,6 +110,12 @@ jobs:
         run: sudo -E tests/e2e/proxy.sh target/release wireguard
       - name: Split TCP proxy, user-space capture (the iOS code path)
         run: sudo -E tests/e2e/proxy.sh target/release wireguard user
+      - name: UDP relay under load (release)
+        run: cargo test --release -p tresse-proxy --test load -- --nocapture --include-ignored --test-threads 1
+      - name: ICMP, UDP and TCP over IPv4 and IPv6, relay and proxy on
+        run: |
+          sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard tproxy
+          sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard user
 
   # Test bench and gate B (roadmap PR 9): every scenario in every mode under
   # netem; the report goes to the job summary and as an artifact.
@@ -133,8 +139,16 @@ jobs:
         run: |
           cat bench-out/report.md >> "$GITHUB_STEP_SUMMARY"
           target/release/tresse-bench report bench-out --gate > /dev/null
+      # One UDP flow relayed and striped over both links (ADR 0014, 0015),
+      # offered more than link A carries alone on the capped links.
+      - name: Run the bench, striped UDP
+        run: sudo -E REQUIRE_NETEM=1 MODES=udp-wg bench/run.sh target/release bench-udp steady cut-a cap cap-cut-a loss-both
+      - name: Report, striped UDP
+        run: cat bench-udp/report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bench
-          path: bench-out
+          path: |
+            bench-out
+            bench-udp

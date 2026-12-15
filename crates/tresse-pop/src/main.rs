@@ -70,6 +70,7 @@ async fn run(cfg: PopConfig) -> Result<(), Box<dyn std::error::Error>> {
     let tun = Arc::new(open_tun(&TunSpec {
         name: cfg.tun.name.clone(),
         ipv4: (cfg.tun.address, cfg.tun.prefix),
+        ipv6: cfg.tun.address6.map(|a| (a, cfg.tun.prefix6)),
         mtu: cfg.tun.mtu,
     })?);
     let (pop, handle) = tresse_pop::Pop::new(&cfg, socket, tun)?;

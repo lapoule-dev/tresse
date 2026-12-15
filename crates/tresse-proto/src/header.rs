@@ -77,6 +77,16 @@ pub fn peek_kind(buf: &[u8]) -> Result<PacketKind> {
     PacketKind::from_nibble(b & 0x0F)
 }
 
+/// Path id of a data, control or compact packet, read before its MAC is
+/// checked: the header key depends on the path (ADR 0015). Nothing else
+/// may be trusted before the check.
+pub fn peek_path_id(buf: &[u8]) -> Result<u8> {
+    match peek_kind(buf)? {
+        PacketKind::Hop => Err(Error::InvalidField("path_id")),
+        _ => buf.get(2).copied().ok_or(Error::Truncated),
+    }
+}
+
 /// Traffic class. Classification happens before encryption; its result
 /// travels in clear (BRIEF section 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

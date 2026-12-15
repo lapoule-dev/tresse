@@ -12,6 +12,7 @@ use core::fmt;
 use core::hash::Hasher;
 
 use siphasher::sip::SipHasher24;
+use siphasher::sip128::{Hasher128, SipHasher24 as SipHasher128};
 
 use crate::header::{CompactHeader, Header, PacketKind, peek_kind};
 use crate::hop::HopEnvelope;
@@ -27,6 +28,18 @@ impl fmt::Debug for MacKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MacKey(..)")
     }
+}
+
+/// Header key of one path (ADR 0015): a pseudo-random function of the
+/// session's header key, the path id and the generation of that id, so a
+/// packet captured under an earlier use of the id fails the check of a
+/// later one.
+pub fn path_key(session: &MacKey, path_id: u8, generation: u32) -> MacKey {
+    let mut h = SipHasher128::new_with_key(&session.0);
+    h.write(b"tresse path key");
+    h.write_u8(path_id);
+    h.write_u32(generation);
+    MacKey(h.finish128().as_bytes())
 }
 
 fn compute(key: &MacKey, kind: PacketKind, parts: &[&[u8]]) -> u64 {

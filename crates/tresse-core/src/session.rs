@@ -20,8 +20,9 @@
 
 use core::time::Duration;
 
-use tresse_proto::frame::{Frame, Frames, encode_all};
-use tresse_proto::mac::{MacKey, seal};
+use tresse_proto::frame::{Frame, Frames, abandon, encode_all};
+use tresse_proto::mac::{MacKey, path_key, seal};
+use tresse_proto::peek_path_id;
 use tresse_proto::{
     COMPACT_HEADER_LEN, Class, CompactHeader, Flags, Frag, HEADER_LEN, Header, PacketKind,
     PayloadType, seq,
@@ -73,6 +74,13 @@ pub struct SessionConfig {
     /// when their path fails: the sender's transport has retransmitted
     /// them, or given up (ADR 0013).
     pub reinject_max_age: Duration,
+    /// Bytes of data a backup path may carry per minute as probes and
+    /// shadow copies while an available path is in service (ADR 0015), so
+    /// re-evaluation does not spend a metered allowance.
+    pub backup_probe_bytes: u32,
+    /// An abandoned path is retired after 3 × the largest smoothed RTT of
+    /// the session without news of it, and never sooner than this.
+    pub retire_min: Duration,
 }
 
 impl Default for SessionConfig {
@@ -84,6 +92,8 @@ impl Default for SessionConfig {
             host_late: Duration::from_millis(10),
             regroup: Duration::from_millis(10),
             reinject_max_age: Duration::from_millis(250),
+            backup_probe_bytes: 64 * 1024,
+            retire_min: Duration::from_secs(1),
         }
     }
 }
@@ -125,6 +135,37 @@ pub trait Deliver {
 pub enum Event {
     PathAdded(u8),
     Path(Transition),
+    /// The peer closed a path with `PATH_ABANDON` (ADR 0015).
+    PathAbandoned {
+        path_id: u8,
+        code: u16,
+    },
+    /// A closed path's slot was freed; its id can be used again, under a
+    /// new generation (ADR 0015).
+    PathRetired(u8),
+}
+
+/// Times a `PATH_ABANDON` is sent without an answer before giving up.
+pub const ABANDON_SENDS: u8 = 8;
+/// Shortest wait before sending a `PATH_ABANDON` again.
+const ABANDON_MIN_WAIT: Duration = Duration::from_millis(10);
+
+/// How the closing of a path is told to the peer (ADR 0015, point 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Abandon {
+    /// Open, or closed without telling the peer.
+    Quiet,
+    /// Closed here: the peer is told until it answers with its own
+    /// `PATH_ABANDON`, at most [`ABANDON_SENDS`] times.
+    Telling {
+        code: u16,
+        sends: u8,
+        next: Option<Instant>,
+    },
+    /// Closed here; the peer answered, or was told enough.
+    Told,
+    /// Closed by the peer: each of its `PATH_ABANDON` gets one answer.
+    ByPeer { answer: bool },
 }
 
 /// Properties of a path known to the caller, used by the scheduler.
@@ -132,7 +173,16 @@ pub enum Event {
 pub struct PathMeta {
     /// Mobile network (MCC × 1000 + MNC); 0 if unknown or not cellular.
     pub carrier: u32,
+    /// Keep this path for backup (metered, capped, low battery): it
+    /// carries data only when no available path is in service. The peer
+    /// is told with `PATH_PREFERENCE` (ADR 0015).
+    pub backup: bool,
 }
+
+/// Times a `PATH_PREFERENCE` is sent for one change.
+const PREFERENCE_SENDS: u8 = 3;
+/// Window of [`SessionConfig::backup_probe_bytes`].
+const BACKUP_BUDGET_WINDOW: Duration = Duration::from_secs(60);
 
 /// Errors of session operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +222,41 @@ enum Payload<'a> {
 struct Slot<const H: usize, const R: usize> {
     path: Path<H, R>,
     meta: PathMeta,
+    abandon: Abandon,
+    pref: Preference,
+    /// Generation of the path id this slot uses, and the header keys
+    /// derived for it (ADR 0015).
+    generation: u32,
+    tx: MacKey,
+    rx: MacKey,
+    /// Once abandoned: when the slot is freed if nothing more is heard.
+    retire_at: Option<Instant>,
+    /// Our `PATH_CREDIT` went out with this path.
+    credit_sent: bool,
+}
+
+/// Backup status of a path, ours and the peer's (ADR 0015, point 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Preference {
+    /// Sequence of our latest `PATH_PREFERENCE` for the path.
+    seq: u32,
+    /// Copies of it still to send, and when the next is due.
+    sends: u8,
+    next: Option<Instant>,
+    /// The peer keeps the path for backup.
+    peer_backup: bool,
+    /// Highest sequence seen from the peer.
+    peer_seq: Option<u32>,
+    /// Data bytes carried as a backup since `budget_since`.
+    budget_used: u32,
+    budget_since: Option<Instant>,
+}
+
+impl<const H: usize, const R: usize> Slot<H, R> {
+    /// Kept for backup, by either end: each follows the stricter choice.
+    fn backup(&self) -> bool {
+        self.meta.backup || self.pref.peer_backup
+    }
 }
 
 /// Stash size for user-space hosts with memory to spare (ADR 0013): 1 MiB
@@ -221,6 +306,16 @@ pub struct Session<
     reinject: Ring<u32, H>,
     /// Payloads sent again on another path after theirs failed.
     reinjected: u64,
+    /// Generation of each path id: bumped each time a slot using the id
+    /// is freed (ADR 0015).
+    generations: [u32; 256],
+    /// Highest number of open paths the peer accepts (`PATH_CREDIT`).
+    peer_credit: Option<u8>,
+    /// Some path is kept for backup, by either end: the scheduler checks
+    /// the backup rules only then.
+    has_backup: bool,
+    /// Some `PATH_ABANDON` or `PATH_PREFERENCE` may be due.
+    announcing: bool,
 }
 
 impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Session<P, H, R, S> {
@@ -256,6 +351,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             stash: Stash::new(S::default()),
             reinject: Ring::default(),
             reinjected: 0,
+            generations: [0; 256],
+            peer_credit: None,
+            has_backup: false,
+            announcing: false,
         }
     }
 
@@ -305,45 +404,152 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         path_id: u8,
         meta: PathMeta,
     ) -> Result<(), SessionError> {
+        let closed = |s: &Option<Slot<H, R>>| {
+            s.as_ref()
+                .is_some_and(|s| s.path.state() == PathState::Closed)
+        };
         if let Some(i) = self.slot_index(path_id) {
-            let closed = self
-                .paths
-                .get(i)
-                .and_then(|s| s.as_ref())
-                .is_some_and(|s| s.path.state() == PathState::Closed);
-            if !closed {
+            let slot = self.paths.get(i).and_then(|s| s.as_ref());
+            // An abandoned id is used again only once retired: a late
+            // PATH_ABANDON naming it would close the new opening.
+            if !self.paths.get(i).is_some_and(closed) || slot.is_some_and(|s| s.retire_at.is_some())
+            {
                 return Err(SessionError::PathExists);
             }
-            if let Some(s) = self.paths.get_mut(i) {
-                *s = None;
+            // Closed without telling (silence): free it now. The new
+            // opening uses the next generation, which the peer recognises
+            // from its first packet.
+            self.free_slot(i);
+        }
+        if let Some(credit) = self.peer_credit {
+            let open = self
+                .paths
+                .iter()
+                .filter(|s| s.is_some() && !closed(s))
+                .count();
+            if open >= usize::from(credit) {
+                return Err(SessionError::Full);
             }
         }
         let free = self
             .paths
             .iter()
-            .position(|s| {
-                s.as_ref()
-                    .is_none_or(|s| s.path.state() == PathState::Closed)
-            })
+            .position(Option::is_none)
+            .or_else(|| self.paths.iter().position(closed))
             .ok_or(SessionError::Full)?;
+        self.free_slot(free);
+        let generation = self
+            .generations
+            .get(usize::from(path_id))
+            .copied()
+            .unwrap_or(0);
         let challenge = self.rng.bytes8();
         let path = Path::new(path_id, self.role, self.path_cfg.clone(), now, challenge);
+        let tx = path_key(&self.keys.tx, path_id, generation);
+        let rx = path_key(&self.keys.rx, path_id, generation);
         if let Some(s) = self.paths.get_mut(free) {
-            *s = Some(Slot { path, meta });
+            *s = Some(Slot {
+                path,
+                meta,
+                abandon: Abandon::Quiet,
+                pref: Preference {
+                    sends: if meta.backup { PREFERENCE_SENDS } else { 0 },
+                    ..Preference::default()
+                },
+                generation,
+                tx,
+                rx,
+                retire_at: None,
+                credit_sent: false,
+            });
         }
         self.flows.unpin_path(path_id);
         self.events.push(Some(Event::PathAdded(path_id)));
+        self.announcing |= meta.backup;
+        self.note_backups();
         Ok(())
+    }
+
+    /// Free a slot, if used: its path id moves to the next generation, so
+    /// nothing sent under the old one is accepted again (ADR 0015).
+    fn free_slot(&mut self, i: usize) {
+        let Some(slot) = self.paths.get_mut(i).and_then(Option::take) else {
+            return;
+        };
+        let id = slot.path.id();
+        if let Some(g) = self.generations.get_mut(usize::from(id)) {
+            *g = slot.generation.wrapping_add(1);
+        }
+        self.flows.unpin_path(id);
+        self.events.push(Some(Event::PathRetired(id)));
+        self.note_backups();
+    }
+
+    /// Delay before an abandoned path is retired: 3 × the largest smoothed
+    /// RTT of the paths in use, at least `retire_min`.
+    fn retire_delay(&self) -> Duration {
+        let largest = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| s.path.state() != PathState::Closed)
+            .map(|s| s.path.rtt().srtt())
+            .max()
+            .unwrap_or(Duration::ZERO);
+        (largest * 3).max(self.cfg.retire_min)
+    }
+
+    /// Free the abandoned paths nothing was heard of for one retirement
+    /// delay, once the peer was told.
+    fn retire(&mut self, now: Instant) {
+        for i in 0..P {
+            let due = self.paths.get(i).and_then(|s| s.as_ref()).is_some_and(|s| {
+                // Outcomes of its tagged payloads are polled first.
+                !matches!(s.abandon, Abandon::Telling { .. })
+                    && s.retire_at.is_some_and(|t| t <= now)
+                    && !s.path.has_outcomes()
+            });
+            if due {
+                self.free_slot(i);
+            }
+        }
     }
 
     /// Close a path at once: its interface went away. Its flows move at
     /// their next packet; its slot can be reused by [`Session::add_path`].
+    /// The peer is told with `PATH_ABANDON` on the other paths.
     pub fn close_path(&mut self, now: Instant, path_id: u8) -> Result<(), SessionError> {
+        self.abandon_path(now, path_id, abandon::INTERFACE_GONE)
+    }
+
+    /// Close a path at once and tell the peer why (`code`, ADR 0015), on
+    /// the paths still in service, until it answers.
+    pub fn abandon_path(
+        &mut self,
+        now: Instant,
+        path_id: u8,
+        code: u16,
+    ) -> Result<(), SessionError> {
         let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
         let t = match self.paths.get_mut(i) {
-            Some(Some(s)) => s.path.close(now),
+            Some(Some(s)) => {
+                let t = s.path.close(now);
+                if t.is_some() {
+                    s.abandon = Abandon::Telling {
+                        code,
+                        sends: 0,
+                        next: None,
+                    };
+                }
+                t
+            }
             _ => None,
         };
+        let at = now + self.retire_delay();
+        if let Some(Some(s)) = self.paths.get_mut(i) {
+            s.retire_at = Some(at);
+        }
+        self.announcing = true;
         self.note(t);
         Ok(())
     }
@@ -352,8 +558,15 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     pub fn set_path_meta(&mut self, path_id: u8, meta: PathMeta) -> Result<(), SessionError> {
         let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
         if let Some(Some(s)) = self.paths.get_mut(i) {
+            if s.meta.backup != meta.backup {
+                s.pref.seq = s.pref.seq.wrapping_add(1);
+                s.pref.sends = PREFERENCE_SENDS;
+                s.pref.next = None;
+            }
             s.meta = meta;
         }
+        self.announcing = true;
+        self.note_backups();
         Ok(())
     }
 
@@ -382,11 +595,44 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .saturating_add(loss.saturating_mul(4))
     }
 
+    /// Recompute [`Session::has_backup`] after a change of preference.
+    fn note_backups(&mut self) {
+        self.has_backup = self.paths.iter().flatten().any(Slot::backup);
+    }
+
+    /// Whether an available path (not kept for backup) can carry `class`.
+    fn available_in_service(&self, class: Class) -> bool {
+        self.paths
+            .iter()
+            .flatten()
+            .any(|s| !s.backup() && s.path.usable_for(class))
+    }
+
+    /// Whether `s` may carry `class` now: fit for it, and not kept for
+    /// backup while an available path can carry it (ADR 0015).
+    fn in_service(&self, s: &Slot<H, R>, class: Class) -> bool {
+        s.path.usable_for(class)
+            && (!self.has_backup || !s.backup() || !self.available_in_service(class))
+    }
+
+    /// Whether `s` may carry `bytes` of probe or shadow copy at `now`: a
+    /// backup path only within its budget while an available path works.
+    fn may_probe(&self, now: Instant, s: &Slot<H, R>, bytes: usize) -> bool {
+        if !self.has_backup || !s.backup() || !self.available_in_service(Class::Bulk) {
+            return true;
+        }
+        let used = match s.pref.budget_since {
+            Some(t) if now.saturating_since(t) < BACKUP_BUDGET_WINDOW => s.pref.budget_used,
+            _ => 0,
+        };
+        u64::from(used) + bytes as u64 <= u64::from(self.cfg.backup_probe_bytes)
+    }
+
     fn best(&self, class: Class, except: Option<u8>, carrier_not: Option<u32>) -> Option<u8> {
         self.paths
             .iter()
             .flatten()
-            .filter(|s| s.path.usable_for(class))
+            .filter(|s| self.in_service(s, class))
             .filter(|s| Some(s.path.id()) != except)
             .filter(|s| {
                 carrier_not.is_none_or(|c| c == 0 || s.meta.carrier == 0 || s.meta.carrier != c)
@@ -411,11 +657,35 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let duplicate = self
             .best(Class::Rt, Some(first), carrier)
             .or_else(|| self.best(Class::Rt, Some(first), None))
-            .or_else(|| self.best(Class::Bulk, Some(first), None));
+            .or_else(|| self.best(Class::Bulk, Some(first), None))
+            .or_else(|| self.backup_duplicate(first));
         SendReport {
             first: Some(first),
             duplicate,
         }
+    }
+
+    /// A backup path for an interactive duplicate, when fewer than two
+    /// available paths are in service (ADR 0015).
+    fn backup_duplicate(&self, first: u8) -> Option<u8> {
+        if !self.has_backup {
+            return None;
+        }
+        let available = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| !s.backup() && s.path.usable_for(Class::Rt))
+            .count();
+        if available >= 2 {
+            return None;
+        }
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| s.backup() && s.path.id() != first && s.path.usable_for(Class::Rt))
+            .min_by_key(|s| Self::score(&s.path))
+            .map(|s| s.path.id())
     }
 
     /// Estimated time to deliver `bytes` more on a path, in µs.
@@ -423,10 +693,41 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         // The rate the peer reports follows what was sent on the path; the
         // windowed maximum keeps a path that got little traffic from looking
         // slow forever.
-        let rate = match s.path.peer_delivery_kbps().max(s.path.bandwidth_kbps()) {
+        let rate = match Self::measured_kbps(s) {
             0 => self.cfg.default_rate_kbps,
             r => r,
         };
+        self.completion_at(s, bytes, rate)
+    }
+
+    fn measured_kbps(s: &Slot<H, R>) -> u32 {
+        s.path.peer_delivery_kbps().max(s.path.bandwidth_kbps())
+    }
+
+    /// Like [`Session::completion_us`] for a striped payload. A path that
+    /// shows no queue delivered all it was given: its measured rate says
+    /// how much it got, not how much it can carry, and judged on it a path
+    /// that got little would stay unused while another overflows. Such a
+    /// path is credited at least `default_rate_kbps`; once it queues, its
+    /// measured rate holds.
+    fn stripe_cost_us(&self, s: &Slot<H, R>, bytes: usize) -> u64 {
+        let rtt = s.path.rtt();
+        let queueing = match (rtt.latest(), rtt.min()) {
+            (Some(last), Some(min)) => {
+                last.saturating_sub(min) > (min / 4).max(Duration::from_millis(5))
+            }
+            _ => false,
+        };
+        let measured = Self::measured_kbps(s);
+        let rate = if queueing && measured > 0 {
+            measured
+        } else {
+            measured.max(self.cfg.default_rate_kbps)
+        };
+        self.completion_at(s, bytes, rate)
+    }
+
+    fn completion_at(&self, s: &Slot<H, R>, bytes: usize, rate: u32) -> u64 {
         let queued = s.path.bytes_in_flight().saturating_add(bytes as u64);
         // bits / (kbit/s) = ms; × 1000 = µs.
         let drain = queued.saturating_mul(8_000) / u64::from(rate.max(1));
@@ -449,7 +750,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         loss > LOSS_MOVE
             && self.paths.iter().flatten().any(|s| {
                 s.path.id() != pinned.id()
-                    && s.path.usable_for(Class::Bulk)
+                    && self.in_service(s, Class::Bulk)
                     && s.path.loss_q16() < loss / 2
             })
     }
@@ -460,10 +761,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             duplicate: None,
         };
         if let Some((pinned, last)) = self.flows.get(flow_label) {
-            let keep = self.path(pinned).is_some_and(|p| {
-                p.usable_for(Class::Bulk)
+            let keep = self.slot(pinned).is_some_and(|s| {
+                self.in_service(s, Class::Bulk)
                     && now.saturating_since(last) < self.cfg.flowlet_gap
-                    && !self.should_leave(p)
+                    && !self.should_leave(&s.path)
             });
             if keep {
                 if !self.path(pinned).is_some_and(|p| p.has_room(bytes)) {
@@ -486,7 +787,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .iter()
             .flatten()
             .filter(|s| {
-                s.path.usable_for(Class::Bulk)
+                self.in_service(s, Class::Bulk)
                     && s.path.has_room(bytes)
                     && !self.should_leave(&s.path)
             })
@@ -508,11 +809,44 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
     }
 
+    /// Path for one striped payload (a relayed flow spread over every path,
+    /// ADR 0016): where it would arrive first among the paths with room in
+    /// their window, each payload on its own. Paths back in service carry
+    /// their probe like tagged payloads do, so they are re-evaluated with
+    /// real data. Nothing waits: without room, the payload is dropped and
+    /// the flow's own transport slows down.
+    fn pick_stripe(&self, now: Instant, bytes: usize) -> SendReport {
+        let any_usable = self
+            .paths
+            .iter()
+            .flatten()
+            .any(|s| s.path.usable_for(Class::Stripe));
+        let best = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| {
+                (self.in_service(s, Class::Stripe) && s.path.has_room(bytes))
+                    || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
+            })
+            .min_by_key(|s| self.stripe_cost_us(s, bytes))
+            .map(|s| s.path.id());
+        let first = match best {
+            Some(p) => Some(p),
+            None if any_usable => None,
+            None => self.best_with_fallback(Class::Bulk),
+        };
+        SendReport {
+            first,
+            duplicate: None,
+        }
+    }
+
     /// Path for a tagged payload: where it would arrive first, among the
     /// paths fit for bulk with room in their window, their pace and their
     /// history.
     fn pick_tagged(&self, now: Instant, bytes: usize) -> Result<u8, SessionError> {
-        let usable = |s: &&Slot<H, R>| s.path.usable_for(Class::Bulk);
+        let usable = |s: &&Slot<H, R>| self.in_service(s, Class::Bulk);
         let any_usable = self.paths.iter().flatten().any(|s| usable(&s));
         let candidates = self.paths.iter().flatten().filter(|s| {
             // No `should_leave` here: losses of tagged payloads are
@@ -522,7 +856,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             // service carry a small probe of real data, so they are
             // re-evaluated at once, whatever the others do.
             let room = (usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now))
-                || s.path.can_probe(bytes)
+                || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
                 || (!any_usable && s.path.can_rescue(bytes));
             room && s.path.has_tag_room()
         });
@@ -553,18 +887,20 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .flatten()
             .filter(|s| s.path.id() != primary)
             .filter(|s| {
-                s.path.usable_for(Class::Bulk) && s.path.has_room(bytes) && s.path.can_send(bytes)
+                self.in_service(s, Class::Bulk) && s.path.has_room(bytes) && s.path.can_send(bytes)
             })
             .min_by_key(|s| self.completion_us(s, bytes))
             .map(|s| s.path.id())
     }
 
     /// A path to carry a shadow copy of a tagged payload sent on `primary`.
-    fn pick_shadow(&self, primary: u8, bytes: usize) -> Option<u8> {
+    fn pick_shadow(&self, now: Instant, primary: u8, bytes: usize) -> Option<u8> {
         self.paths
             .iter()
             .flatten()
-            .filter(|s| s.path.id() != primary && s.path.can_shadow(bytes))
+            .filter(|s| {
+                s.path.id() != primary && s.path.can_shadow(bytes) && self.may_probe(now, s, bytes)
+            })
             .min_by_key(|s| s.path.bytes_in_flight())
             .map(|s| s.path.id())
     }
@@ -595,6 +931,16 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Some(i) = self.slot_index(path_id) else {
             return false;
         };
+        // Data on a backup path while an available one works counts against
+        // its probe budget.
+        let charge = kind == PacketKind::Data
+            && self.has_backup
+            && self
+                .paths
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.backup())
+            && self.available_in_service(Class::Bulk);
         let compact_ok = kind == PacketKind::Data
             && class == Class::Rt
             && payload_len <= self.cfg.compact_max_payload
@@ -620,6 +966,18 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Ok(path_seq) = recorded else {
             return false;
         };
+        if charge {
+            let b = &mut slot.pref;
+            if b.budget_since
+                .is_none_or(|t| now.saturating_since(t) >= BACKUP_BUDGET_WINDOW)
+            {
+                b.budget_since = Some(now);
+                b.budget_used = 0;
+            }
+            b.budget_used = b
+                .budget_used
+                .saturating_add(u32::try_from(total).unwrap_or(u32::MAX));
+        }
         if kind == PacketKind::Data {
             self.note_data(now);
         }
@@ -654,7 +1012,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Some(datagram) = out.get_mut(..total) else {
             return false;
         };
-        if seal(&self.keys.tx, datagram).is_err() {
+        let Some(Some(slot)) = self.paths.get(i) else {
+            return false;
+        };
+        if seal(&slot.tx, datagram).is_err() {
             return false;
         }
         tx.transmit(path_id, datagram);
@@ -676,7 +1037,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
         let plan = match class {
             Class::Rt => self.pick_rt(),
-            Class::Bulk | Class::Stripe => self.pick_bulk(now, flow_label, payload.len()),
+            Class::Bulk => self.pick_bulk(now, flow_label, payload.len()),
+            Class::Stripe => self.pick_stripe(now, payload.len()),
             Class::Ctrl => SendReport {
                 first: self.best_with_fallback(Class::Ctrl),
                 duplicate: None,
@@ -735,7 +1097,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .paths
                     .iter()
                     .flatten()
-                    .any(|s| s.path.usable_for(Class::Bulk));
+                    .any(|s| s.path.usable_for(class));
             return Err(if congested {
                 SessionError::Congested
             } else {
@@ -829,9 +1191,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let total = HEADER_LEN + payload.len();
         let copy = if urgent {
             self.pick_urgent_copy(path_id, total)
-                .or_else(|| self.pick_shadow(path_id, total))
+                .or_else(|| self.pick_shadow(now, path_id, total))
         } else {
-            self.pick_shadow(path_id, total)
+            self.pick_shadow(now, path_id, total)
         };
         if let Some(shadow) = copy {
             self.emit(
@@ -1002,6 +1364,18 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             if len == 0 {
                 continue;
             }
+            // Once per path: how many paths this end accepts (ADR 0015).
+            if !slot.credit_sent {
+                let credit = Frame::PathCredit {
+                    paths: u8::try_from(P).unwrap_or(u8::MAX),
+                };
+                if let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN)
+                    && let Ok(n) = encode_all(&[credit], dst)
+                {
+                    len += n;
+                    slot.credit_sent = true;
+                }
+            }
             let global_seq = self.global_seq;
             self.global_seq = self.global_seq.wrapping_add(1);
             self.emit(
@@ -1018,6 +1392,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 tx,
             );
         }
+        self.flush_announcements(now, tx);
     }
 
     // ----- receiving -----
@@ -1031,11 +1406,40 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         deliver: &mut impl Deliver,
     ) -> Result<u8, Dropped> {
         self.enter(now);
-        let pkt = authenticate(&self.keys.rx, bytes)?;
+        // The header key depends on the path and the generation of its id
+        // (ADR 0015).
+        let path_id = peek_path_id(bytes).map_err(Dropped::Malformed)?;
+        let current = self.slot_index(path_id);
+        let (generation, key) = match current
+            .and_then(|i| self.paths.get(i))
+            .and_then(|s| s.as_ref())
+        {
+            Some(s) => (s.generation, s.rx.clone()),
+            None => {
+                let g = self
+                    .generations
+                    .get(usize::from(path_id))
+                    .copied()
+                    .unwrap_or(0);
+                (g, path_key(&self.keys.rx, path_id, g))
+            }
+        };
+        let (pkt, reopened) = match authenticate(&key, bytes) {
+            Ok(p) => (p, false),
+            // The peer opened the id again under the next generation
+            // before this end retired it.
+            Err(Dropped::BadMac) if self.role == Role::Responder && current.is_some() => {
+                let next = path_key(&self.keys.rx, path_id, generation.wrapping_add(1));
+                (authenticate(&next, bytes)?, true)
+            }
+            Err(e) => return Err(e),
+        };
         if pkt.session_id() != self.id {
             return Err(Dropped::BadMac);
         }
-        let path_id = pkt.path_id();
+        if reopened && let Some(i) = current {
+            self.free_slot(i);
+        }
         if self.slot_index(path_id).is_none() {
             if self.role != Role::Responder {
                 return Err(Dropped::BadMac);
@@ -1050,6 +1454,13 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             return Err(Dropped::BadMac);
         };
         let (verdict, t) = slot.path.on_packet(now, &pkt);
+        if verdict == RxVerdict::Closed && slot.retire_at.is_some() {
+            // Still news of an abandoned path: its retirement waits.
+            let at = now + self.retire_delay();
+            if let Some(Some(s)) = self.paths.get_mut(i) {
+                s.retire_at = Some(at);
+            }
+        }
         self.note(t);
         match verdict {
             RxVerdict::Accept { .. } => {}
@@ -1115,8 +1526,221 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .and_then(|s| s.path.on_status(now, st));
                 self.note(t);
             }
+            Frame::PathAbandon { path_id, code } => self.on_abandon(now, path_id, code),
+            Frame::PathCredit { paths } => self.peer_credit = Some(paths),
+            Frame::PathPreference {
+                path_id,
+                status,
+                status_seq,
+            } => {
+                if let Some(Some(s)) = self.slot_index(path_id).and_then(|i| self.paths.get_mut(i))
+                {
+                    // Reordered across paths, an older preference must not
+                    // undo a newer one.
+                    let newer = s
+                        .pref
+                        .peer_seq
+                        .is_none_or(|p| (status_seq.wrapping_sub(p) as i32) > 0);
+                    if newer {
+                        s.pref.peer_seq = Some(status_seq);
+                        // Unknown statuses are taken as available.
+                        s.pref.peer_backup = status == 1;
+                        self.flows.unpin_path(path_id);
+                        self.note_backups();
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The peer closed `path_id`. Close it here too and answer, so the
+    /// peer stops telling; an answer to our own `PATH_ABANDON` ends ours.
+    fn on_abandon(&mut self, now: Instant, path_id: u8, code: u16) {
+        let at = now + self.retire_delay();
+        let Some(Some(s)) = self.slot_index(path_id).and_then(|i| self.paths.get_mut(i)) else {
+            return;
+        };
+        // Still news of the path: its retirement waits.
+        s.retire_at = Some(at);
+        let t = s.path.close(now);
+        s.abandon = match s.abandon {
+            Abandon::Telling { .. } | Abandon::Told if t.is_none() => Abandon::Told,
+            _ => Abandon::ByPeer { answer: true },
+        };
+        if t.is_some() {
+            self.events
+                .push(Some(Event::PathAbandoned { path_id, code }));
+        }
+        self.announcing = true;
+        self.note(t);
+    }
+
+    /// Wait before telling the peer again: a little more than one round
+    /// trip on the best path still in service.
+    fn abandon_wait(&self) -> Duration {
+        self.best(Class::Ctrl, None, None)
+            .and_then(|id| self.path(id))
+            .map_or(ABANDON_MIN_WAIT, |p| {
+                Duration::from_micros(Self::score(p).saturating_mul(2)).max(ABANDON_MIN_WAIT)
+            })
+    }
+
+    /// Send the `PATH_ABANDON` and `PATH_PREFERENCE` frames that are due,
+    /// on the two best paths in service (control traffic is duplicated);
+    /// a preference also goes on the path it names, whose first packet
+    /// opens it at the peer.
+    fn flush_announcements(&mut self, now: Instant, tx: &mut impl Transmit) {
+        if !self.announcing {
+            return;
+        }
+        let pending = self.paths.iter().flatten().any(|s| {
+            s.pref.sends > 0
+                || matches!(
+                    s.abandon,
+                    Abandon::Telling { .. } | Abandon::ByPeer { answer: true }
+                )
+        });
+        if !pending {
+            self.announcing = false;
+            return;
+        }
+        let Some(first) = self.best(Class::Ctrl, None, None) else {
+            return;
+        };
+        let second = self.best(Class::Ctrl, Some(first), None);
+        let wait = self.abandon_wait();
+        let mut len = 0usize;
+        // Paths named by a preference sent now, as a bit set of path ids.
+        let mut named = [0u64; 4];
+        for s in self.paths.iter_mut().flatten() {
+            let path_id = s.path.id();
+            let due = s.pref.sends > 0
+                && s.pref.next.is_none_or(|t| t <= now)
+                && s.path.state() != PathState::Closed;
+            if !due {
+                continue;
+            }
+            let frame = Frame::PathPreference {
+                path_id,
+                status: u8::from(s.meta.backup),
+                status_seq: s.pref.seq,
+            };
+            let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN) else {
+                break;
+            };
+            let Ok(n) = encode_all(&[frame], dst) else {
+                break;
+            };
+            len += n;
+            s.pref.sends -= 1;
+            s.pref.next = Some(now + wait);
+            if let Some(w) = named.get_mut(usize::from(path_id / 64)) {
+                *w |= 1 << (path_id % 64);
+            }
+        }
+        for s in self.paths.iter_mut().flatten() {
+            let path_id = s.path.id();
+            let code = match s.abandon {
+                Abandon::Telling { next: Some(t), .. } if t > now => continue,
+                Abandon::Telling { sends, .. } if sends >= ABANDON_SENDS => {
+                    s.abandon = Abandon::Told;
+                    continue;
+                }
+                Abandon::Telling { code, .. } => code,
+                Abandon::ByPeer { answer: true } => abandon::NO_ERROR,
+                _ => continue,
+            };
+            let frame = Frame::PathAbandon { path_id, code };
+            let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN) else {
+                break;
+            };
+            let Ok(n) = encode_all(&[frame], dst) else {
+                break;
+            };
+            len += n;
+            s.abandon = match s.abandon {
+                Abandon::Telling { code, sends, .. } => Abandon::Telling {
+                    code,
+                    sends: sends.saturating_add(1),
+                    next: Some(now + wait),
+                },
+                _ => Abandon::ByPeer { answer: false },
+            };
+        }
+        if len == 0 {
+            return;
+        }
+        let is_named = |id: u8| {
+            named
+                .get(usize::from(id / 64))
+                .is_some_and(|w| w & (1 << (id % 64)) != 0)
+        };
+        let own = (0..P).map(|i| {
+            self.paths
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.path.id())
+                .filter(|&id| is_named(id) && id != first && Some(id) != second)
+        });
+        let mut targets = [None; P];
+        for (t, id) in targets.iter_mut().zip(own) {
+            *t = id;
+        }
+        let targets = [Some(first), second].into_iter().chain(targets);
+        for path_id in targets.flatten() {
+            let global_seq = self.global_seq;
+            self.global_seq = self.global_seq.wrapping_add(1);
+            self.emit(
+                now,
+                path_id,
+                PacketKind::Control,
+                Class::Ctrl,
+                Flags::default(),
+                0,
+                PayloadType::NONE,
+                global_seq,
+                Payload::Frames(len),
+                Mark::None,
+                tx,
+            );
+        }
+    }
+
+    /// Next retirement of an abandoned path, once its peer was told and its
+    /// outcomes polled.
+    fn retire_timeout(&self) -> Option<Instant> {
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| !matches!(s.abandon, Abandon::Telling { .. }) && !s.path.has_outcomes())
+            .filter_map(|s| s.retire_at)
+            .min()
+    }
+
+    /// Next instant a `PATH_ABANDON` or `PATH_PREFERENCE` is due, if a
+    /// path can carry it.
+    fn announce_timeout(&self, now: Instant) -> Option<Instant> {
+        if !self.announcing {
+            return None;
+        }
+        self.best(Class::Ctrl, None, None)?;
+        self.paths
+            .iter()
+            .flatten()
+            .filter_map(|s| match s.abandon {
+                Abandon::Telling { next, .. } => Some(next.unwrap_or(now)),
+                Abandon::ByPeer { answer: true } => Some(now),
+                _ => None,
+            })
+            .chain(
+                self.paths
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.pref.sends > 0 && s.path.state() != PathState::Closed)
+                    .map(|s| s.pref.next.unwrap_or(now)),
+            )
+            .min()
     }
 
     // ----- time -----
@@ -1158,12 +1782,15 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .filter_map(|s| s.path.poll_timeout(now))
             .chain(paced)
             .chain(self.regroup_until.filter(|&t| t > now))
+            .chain(self.announce_timeout(now))
+            .chain(self.retire_timeout())
             .min()
     }
 
     /// Let time pass: update path states and send due control frames.
     pub fn on_timeout(&mut self, now: Instant, tx: &mut impl Transmit) {
         self.enter(now);
+        self.retire(now);
         self.tagged_waiting = false;
         for i in 0..P {
             let t = self

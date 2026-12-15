@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 use tresse_adapt::Policy;
-use tresse_adapt::udp::{build_udp, parse_udp};
+use tresse_adapt::udp::{build_udp, fragment_ip, join_fragments, parse_fragment, parse_udp};
 use tresse_core::{PathConfig, PathMeta, PathState, Role, SessionConfig, SessionKeys};
 use tresse_crypto::{NullModule, StreamCipher, StreamKeys};
 use tresse_io::{
@@ -114,7 +114,14 @@ async fn setup(rules: ProxyRules, policy: EgressPolicy) -> Setup {
         learn: false,
     };
     client
-        .add_path(0, binding, PathMeta { carrier: 208_001 })
+        .add_path(
+            0,
+            binding,
+            PathMeta {
+                carrier: 208_001,
+                backup: false,
+            },
+        )
         .await
         .unwrap()
         .unwrap();
@@ -161,7 +168,7 @@ fn app(port: u16) -> SocketAddr {
 
 async fn send(apps: &MemPeer, from: SocketAddr, to: SocketAddr, dscp: u8, payload: &[u8]) {
     let mut buf = [0u8; 2048];
-    let n = build_udp(from, to, dscp, payload, &mut buf).unwrap();
+    let n = build_udp(from, to, dscp, 64, payload, &mut buf).unwrap();
     apps.tx.send(buf[..n].to_vec()).await.unwrap();
 }
 
@@ -290,4 +297,150 @@ async fn unselected_udp_stays_in_the_tunnel() {
     assert_eq!(parse_udp(&pkt).unwrap().payload, b"tunnel");
     assert_eq!(s.client.up.load(Ordering::Relaxed), 0);
     assert_eq!(s.pop.flows.load(Ordering::Relaxed), 0);
+}
+
+/// A server that sends each datagram back as it is, up to the largest.
+async fn mirror() -> SocketAddr {
+    let s = UdpSocket::bind(LOCAL).await.unwrap();
+    tresse_proxy::udp::room_for_largest(&s);
+    let addr = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            let (n, from) = s.recv_from(&mut buf).await.unwrap();
+            s.send_to(&buf[..n], from).await.unwrap();
+        }
+    });
+    addr
+}
+
+/// The IP fragments the sender's kernel would make of a datagram, for a
+/// device of MTU 1380.
+fn fragments(from: SocketAddr, to: SocketAddr, payload: &[u8], id: u32) -> Vec<Vec<u8>> {
+    let mut whole = vec![0u8; 65_600];
+    let n = build_udp(from, to, 0, 64, payload, &mut whole).unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1500];
+    let mut i = 0;
+    while let Some((len, more)) = fragment_ip(&whole[..n], 1380, id, i, &mut buf) {
+        out.push(buf[..len].to_vec());
+        i += 1;
+        if !more {
+            break;
+        }
+    }
+    out
+}
+
+/// Reads fragments from the device until a datagram is whole: its
+/// payload, the TTL it was written with, and how many fragments.
+async fn whole_reply(apps: &mut MemPeer) -> (Vec<u8>, u8, usize) {
+    let mut data = vec![0u8; 65_600];
+    let (mut header, mut end, mut got, mut count) = (None, None, 0usize, 0);
+    loop {
+        let pkt = timeout(WAIT, apps.rx.recv())
+            .await
+            .expect("no reply")
+            .unwrap();
+        assert!(
+            pkt.len() <= 1380,
+            "written larger than the MTU: {}",
+            pkt.len()
+        );
+        count += 1;
+        let Some(f) = parse_fragment(&pkt) else {
+            let u = parse_udp(&pkt).unwrap();
+            return (u.payload.to_vec(), pkt[8], 1);
+        };
+        data[f.offset..f.offset + f.data.len()].copy_from_slice(f.data);
+        got += f.data.len();
+        if f.offset == 0 {
+            header = Some((f.header.to_vec(), pkt[8]));
+        }
+        if !f.more {
+            end = Some(f.offset + f.data.len());
+        }
+        if let (Some((h, ttl)), Some(e)) = (&header, end)
+            && got >= e
+        {
+            let mut back = vec![0u8; 65_600];
+            let n = join_fragments(h, 17, &data[..e], &mut back).unwrap();
+            let u = parse_udp(&back[..n]).unwrap();
+            return (u.payload.to_vec(), *ttl, count);
+        }
+    }
+}
+
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fragmented_datagram_is_relayed_whole_and_comes_back_fragmented() {
+    let server = mirror().await;
+    let mut s = setup(ProxyRules::default(), loopback_allowed()).await;
+    let payload = pattern(5000);
+    let frags = fragments(app(6000), server, &payload, 77);
+    assert_eq!(frags.len(), 4);
+    // Out of order, as a network may deliver them.
+    for f in frags.iter().rev() {
+        s.apps.tx.send(f.clone()).await.unwrap();
+    }
+    let (back, ttl, count) = whole_reply(&mut s.apps).await;
+    assert_eq!(back, payload);
+    assert_eq!(count, 4, "written as fragments of the device's MTU");
+    assert_eq!(ttl, 63, "the PoP counts as one hop");
+    let c = |x: &std::sync::atomic::AtomicU64| x.load(Ordering::Relaxed);
+    assert_eq!(c(&s.client.reassembled), 1);
+    assert_eq!(c(&s.client.cut), 1, "5000 bytes go up in pieces");
+    assert_eq!(c(&s.pop.cut), 1, "and come down in pieces");
+    assert_eq!(c(&s.client.fragmented), 1);
+    assert!(
+        timeout(Duration::from_millis(200), s.pop_tun.rx.recv())
+            .await
+            .is_err(),
+        "nothing in the tunnel"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_largest_datagrams_cross_both_ways() {
+    let server = mirror().await;
+    let mut s = setup(ProxyRules::default(), loopback_allowed()).await;
+    for (i, size) in [1352usize, 1353, 1400, 9000, 65_507 - 20]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = pattern(size);
+        for f in fragments(app(6100), server, &payload, 100 + i as u32) {
+            s.apps.tx.send(f).await.unwrap();
+        }
+        let (back, _, _) = whole_reply(&mut s.apps).await;
+        assert_eq!(back.len(), size);
+        assert!(back == payload, "{size} bytes changed on the way");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragments_of_unselected_udp_go_to_the_tunnel() {
+    let server = mirror().await;
+    let mut s = setup(
+        rules(vec![server.port().wrapping_add(1)]),
+        loopback_allowed(),
+    )
+    .await;
+    let frags = fragments(app(6200), server, &pattern(3000), 9);
+    for f in &frags {
+        s.apps.tx.send(f.clone()).await.unwrap();
+    }
+    let mut seen = Vec::new();
+    for _ in 0..frags.len() {
+        let pkt = timeout(WAIT, s.pop_tun.rx.recv())
+            .await
+            .expect("not tunnelled")
+            .unwrap();
+        seen.push(pkt);
+    }
+    assert_eq!(seen, frags, "the same fragments, in order");
+    assert_eq!(s.client.up.load(Ordering::Relaxed), 0);
 }

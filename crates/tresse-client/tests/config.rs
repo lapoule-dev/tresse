@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tresse_client::ClientConfig;
-use tresse_client::config::parse_prefix;
+use tresse_client::config::{parse_any_prefix, parse_prefix};
 use tresse_client::control::format_status;
 use tresse_core::PathState;
 use tresse_io::{PathInfo, Stats};
@@ -21,11 +21,13 @@ prefix = 24
 fn parses_paths_and_defaults() {
     let c = ClientConfig::from_toml(&format!(
         "{BASE}[[path]]\nid = 0\ninterface = \"wlan0\"\npop = \"203.0.113.10:51820\"\n\
-         [[path]]\nid = 1\npop = \"203.0.113.10:51820\"\ncarrier = 208001\n"
+         [[path]]\nid = 1\npop = \"203.0.113.10:51820\"\ncarrier = 208001\nmetered = true\n"
     ))
     .unwrap();
     assert_eq!(c.paths.len(), 2);
     assert_eq!(c.paths[1].carrier, 208_001);
+    assert!(!c.paths[0].metered);
+    assert!(c.paths[1].metered);
     assert_eq!(c.paths[1].interface, None);
     assert_eq!(c.tun.mtu, 1380);
     assert_eq!(c.control.to_str(), Some("/run/tresse/client.sock"));
@@ -44,6 +46,22 @@ fn rejects_bad_configs() {
         parse_prefix("10.0.0.0/8"),
         Some(("10.0.0.0".parse().unwrap(), 8))
     );
+    assert_eq!(
+        parse_any_prefix("2001:db8::/32"),
+        Some(("2001:db8::".parse().unwrap(), 32))
+    );
+    assert!(parse_any_prefix("::/129").is_none());
+    let path = "[[path]]\nid = 0\npop = \"[2001:db8::1]:51820\"\n";
+    let v6 = BASE.replace("\"0.0.0.0/1\"", "\"0.0.0.0/1\", \"::/1\"") + path;
+    assert!(
+        ClientConfig::from_toml(&v6).is_err(),
+        "IPv6 route without address6"
+    );
+    let v6 = v6.replace("[tun]\n", "[tun]\naddress6 = \"fd77::2\"\n");
+    let c = ClientConfig::from_toml(&v6).unwrap();
+    assert_eq!(c.tun.address6, Some("fd77::2".parse().unwrap()));
+    assert_eq!(c.tun.prefix6, 64);
+    assert!(c.paths[0].pop.is_ipv6(), "a PoP reached over IPv6");
 }
 
 #[test]
@@ -53,7 +71,9 @@ fn parses_the_udp_relay() {
         "{BASE}{path}[udp]\nports = [443, 3478]\nexclude = [\"10.0.0.0/8\"]\n"
     ))
     .unwrap();
-    let rules = c.udp.unwrap().rules().unwrap();
+    let udp = c.udp.unwrap();
+    assert!(udp.stripe, "striped by default");
+    let rules = udp.rules().unwrap();
     assert!(rules.matches("142.250.1.1".parse().unwrap(), 3478));
     assert!(!rules.matches("142.250.1.1".parse().unwrap(), 53));
     assert!(!rules.matches("10.1.1.1".parse().unwrap(), 443));
