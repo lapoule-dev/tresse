@@ -13,10 +13,14 @@
 
 pub mod device;
 pub mod driver;
+pub mod handshake;
 pub mod socket;
 
 pub use device::{MemDevice, MemPeer, PacketDevice};
-pub use driver::{Command, Driver, DriverConfig, DriverHandle, PathBinding, PathInfo, Stats};
+pub use driver::{
+    Command, Driver, DriverConfig, DriverHandle, Inbound, PathBinding, PathInfo, Stats,
+};
+pub use handshake::{ConnectOptions, connect};
 pub use socket::{BindSpec, Interface, bind_udp};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

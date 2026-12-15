@@ -105,6 +105,19 @@ impl TryFrom<u8> for Class {
     }
 }
 
+/// Session id of a data, control or compact packet, read **before**
+/// authentication: only to find which session's key verifies the MAC.
+pub fn peek_session_id(buf: &[u8]) -> Result<u32> {
+    match peek_kind(buf)? {
+        PacketKind::Data | PacketKind::Control | PacketKind::Compact => {
+            let mut r = Reader::new(buf);
+            r.u32()?;
+            r.u32()
+        }
+        other => Err(Error::BadKind(other as u8)),
+    }
+}
+
 /// Header flags. Unknown bits are carried and authenticated, and ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Flags(pub u8);
