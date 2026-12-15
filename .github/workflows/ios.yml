@@ -39,12 +39,14 @@ jobs:
         with:
           name: Tresse.xcframework
           path: target/xcframework/Tresse.xcframework
-      # The Xcode project arrives with PR 12; until then this step is a
-      # no-op. On the same runner: macOS arm64 runners are scarce, and a
-      # second job waits for one, at times until it is cancelled.
+      # The project is generated (apps/ios/project.yml), then built for
+      # the simulator without signing: the Swift shell compiles and links
+      # against the Rust library. A packet tunnel cannot run there.
       - name: Build the app and the tunnel extension for the simulator
         run: |
-          if [ ! -d apps/ios/Tresse.xcodeproj ]; then echo "no Xcode project yet"; exit 0; fi
-          xcodebuild -project apps/ios/Tresse.xcodeproj -scheme Tresse \
+          brew install xcodegen
+          cd apps/ios
+          xcodegen generate
+          xcodebuild -project Tresse.xcodeproj -scheme Tresse \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO build
