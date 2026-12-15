@@ -23,6 +23,12 @@ pub mod types {
     pub const FEC_REPAIR: u8 = 0x07;
     /// Reserved: PoP handover (M8).
     pub const POP_HANDOVER: u8 = 0x08;
+    /// Close one named path, sent on any path (ADR 0015).
+    pub const PATH_ABANDON: u8 = 0x09;
+    /// Mark a path available or backup (ADR 0015).
+    pub const PATH_PREFERENCE: u8 = 0x0A;
+    /// Highest number of paths open at once the sender accepts (ADR 0015).
+    pub const PATH_CREDIT: u8 = 0x0B;
     pub const NODE_HELLO: u8 = 0x10;
     pub const HANDSHAKE: u8 = 0x11;
     pub const PATH_PROPERTIES: u8 = 0x12;
@@ -32,6 +38,17 @@ pub mod types {
     pub const TOKEN: u8 = 0x16;
     pub const REVOKE: u8 = 0x17;
     pub const RECEIPT: u8 = 0x18;
+}
+
+/// `PATH_ABANDON` codes (ADR 0015). A receiver treats an unknown code as
+/// [`abandon::NO_ERROR`].
+pub mod abandon {
+    pub const NO_ERROR: u16 = 0;
+    pub const INTERFACE_GONE: u16 = 1;
+    pub const CLOSED_BY_USER: u16 = 2;
+    pub const TOKEN_ENDED: u16 = 3;
+    pub const VALIDATION_FAILED: u16 = 4;
+    pub const IDLE: u16 = 5;
 }
 
 /// Short node identifier: the first 8 bytes of a hash of the node's public
@@ -332,6 +349,22 @@ pub enum Frame<'a> {
         token_id: u32,
     },
     Receipt(Receipt),
+    /// Close the path `path_id`; `code` says why (ADR 0015).
+    PathAbandon {
+        path_id: u8,
+        code: u16,
+    },
+    /// `status` 0: available, 1: backup. Ignored unless `status_seq` is
+    /// above the last one seen for the path (ADR 0015).
+    PathPreference {
+        path_id: u8,
+        status: u8,
+        status_seq: u32,
+    },
+    /// Highest number of paths open at once the sender accepts.
+    PathCredit {
+        paths: u8,
+    },
     /// A frame type this node does not know; skipped.
     Unknown {
         frame_type: u8,
@@ -358,6 +391,9 @@ impl Frame<'_> {
             Frame::Token(_) => TOKEN,
             Frame::Revoke { .. } => REVOKE,
             Frame::Receipt(_) => RECEIPT,
+            Frame::PathAbandon { .. } => PATH_ABANDON,
+            Frame::PathPreference { .. } => PATH_PREFERENCE,
+            Frame::PathCredit { .. } => PATH_CREDIT,
             Frame::Unknown { frame_type, .. } => *frame_type,
         }
     }
@@ -377,6 +413,9 @@ impl Frame<'_> {
             Frame::Token(t) => t.len(),
             Frame::Revoke { .. } => 4,
             Frame::Receipt(_) => Receipt::LEN,
+            Frame::PathAbandon { .. } => 3,
+            Frame::PathPreference { .. } => 6,
+            Frame::PathCredit { .. } => 1,
             Frame::Unknown { body, .. } => body.len(),
         }
     }
@@ -458,6 +497,20 @@ impl Frame<'_> {
                 w.u64(r.bytes)?;
                 w.put(&r.signature)?;
             }
+            Frame::PathAbandon { path_id, code } => {
+                w.u8(*path_id)?;
+                w.u16(*code)?;
+            }
+            Frame::PathPreference {
+                path_id,
+                status,
+                status_seq,
+            } => {
+                w.u8(*path_id)?;
+                w.u8(*status)?;
+                w.u32(*status_seq)?;
+            }
+            Frame::PathCredit { paths } => w.u8(*paths)?,
             Frame::Unknown { body, .. } => w.put(body)?,
         }
         Ok(w.written())
@@ -542,6 +595,16 @@ fn decode_body<'a>(frame_type: u8, body: &'a [u8]) -> Result<Frame<'a>> {
             bytes: r.u64()?,
             signature: r.array()?,
         }),
+        PATH_ABANDON => Frame::PathAbandon {
+            path_id: r.u8()?,
+            code: r.u16()?,
+        },
+        PATH_PREFERENCE => Frame::PathPreference {
+            path_id: r.u8()?,
+            status: r.u8()?,
+            status_seq: r.u32()?,
+        },
+        PATH_CREDIT => Frame::PathCredit { paths: r.u8()? },
         other => {
             return Ok(Frame::Unknown {
                 frame_type: other,

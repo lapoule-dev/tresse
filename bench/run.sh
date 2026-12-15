@@ -8,10 +8,13 @@
 # Modes:     tresse-null, tresse-wg, wg-only (plain WireGuard over link A),
 #            proxy-wg (tresse-wg, the bulk TCP flow through the split proxy,
 #            ADR 0011; the probe still crosses the tunnel), user-wg (the
-#            same with the user-space capture, ADR 0012).
+#            same with the user-space capture, ADR 0012), udp-wg (tresse-wg,
+#            the bulk flow is UDP, relayed and striped over both links,
+#            ADR 0014 and 0015).
+#            udp-wg is not in the default list: MODES="udp-wg" to run it.
 # Usage:     sudo bench/run.sh <bin-dir> <out-dir> [scenario...]
 # Env:       MODES="tresse-null tresse-wg proxy-wg user-wg wg-only"  DURATION=10  EVENT_AT=3
-#            BULK_RATE=20M  REQUIRE_NETEM=0
+#            BULK_RATE=20M  UDP_CAPPED_RATE=40M  REQUIRE_NETEM=0
 set -euo pipefail
 BIN="$(cd "$1" && pwd)"; OUT="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -46,6 +49,9 @@ base_a() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo "$CAPPED_A" ;; *
 base_b() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo "$CAPPED_B" ;; *) echo "$UNCAPPED_B" ;; esac; }
 # Offered bulk: unbounded (iperf3 -b 0) on capped links, BULK_RATE elsewhere.
 bulk_rate() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo 0 ;; *) echo "$BULK_RATE" ;; esac; }
+# UDP has no congestion control of its own here: on capped links, offer more
+# than link A carries alone (30 Mbit/s), less than both (45).
+udp_rate() { case "$1" in cap|cap-cut-a|loss-ramp|loss-both) echo "${UDP_CAPPED_RATE:-40M}" ;; *) echo "$BULK_RATE" ;; esac; }
 
 teardown() {
   set +e
@@ -97,7 +103,7 @@ link_b() { "$@" tc vb0; "$@" tp vb1; }
 
 val() { echo "$1" | sed -n "s/^$2 = \"\(.*\)\"/\1/p"; }
 
-start_tresse() { # work crypto [tproxy|user]
+start_tresse() { # work crypto [tproxy|user|udp]
   local work="$1" crypto="$2" proxy="${3:-}" pk ck
   pk="$("$BIN/tresse-pop" keygen)"; ck="$("$BIN/tresse-pop" keygen)"
   cat > "$work/pop.toml" <<TOML
@@ -134,7 +140,8 @@ interface = "vb0"
 pop = "10.2.0.2:51820"
 carrier = 208010
 TOML
-  if [ -n "$proxy" ]; then printf '[proxy]\ncapture = "%s"\nlisten = ["0.0.0.0:7071"]\nports = [5201]\n' "$proxy" >> "$work/client.toml"; fi
+  if [ "$proxy" = udp ]; then printf '[udp]\nports = [5201]\n' >> "$work/client.toml"
+  elif [ -n "$proxy" ]; then printf '[proxy]\ncapture = "%s"\nlisten = ["0.0.0.0:7071"]\nports = [5201]\n' "$proxy" >> "$work/client.toml"; fi
   ip netns exec tp "$BIN/tresse-pop" run -c "$work/pop.toml" > "$work/pop.log" 2>&1 &
   sleep 0.3
   ip netns exec tp "$ROOT/scripts/pop-nat.sh" tresse0 10.77.0.0/24 vi1
@@ -212,16 +219,22 @@ run_one() { # scenario mode
     tresse-wg) start_tresse "$work" wireguard ;;
     proxy-wg) start_tresse "$work" wireguard tproxy ;;
     user-wg) start_tresse "$work" wireguard user ;;
+    udp-wg) start_tresse "$work" wireguard udp ;;
     wg-only) start_wg_only "$work" ;;
   esac
   local count=$((DURATION * 50))
-  ip netns exec ti iperf3 -s -D --logfile "$work/iperf-s.log"
+  # -J: with --get-server-output, the receiver's report comes back as JSON.
+  ip netns exec ti iperf3 -s -D -J --logfile "$work/iperf-s.log"
   ip netns exec ti "$BIN/tresse-bench" probe recv --listen 192.0.2.2:5004 --expect "$count" \
     --out "$dir/probe.json" &
   local recv=$!
   sleep 0.3
   # Bounded: over a dead path (the baseline after a cut) TCP never ends.
-  timeout $((DURATION + 5)) ip netns exec tc iperf3 -c 192.0.2.2 -t "$DURATION" -b "$(bulk_rate "$s")" -J \
+  local flow=(-b "$(bulk_rate "$s")")
+  # UDP: datagrams under the tunnel's MTU (fragments are not relayed), and
+  # the receiver's report, which counts what arrived.
+  [ "$m" = udp-wg ] && flow=(-u -l 1200 -b "$(udp_rate "$s")" --get-server-output)
+  timeout $((DURATION + 5)) ip netns exec tc iperf3 -c 192.0.2.2 -t "$DURATION" "${flow[@]}" -J \
     > "$dir/iperf.json" 2>/dev/null &
   local bulk=$!
   event "$s" &

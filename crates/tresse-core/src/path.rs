@@ -1329,6 +1329,11 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
     }
 
+    /// Outcomes of tagged payloads not yet polled.
+    pub fn has_outcomes(&self) -> bool {
+        !self.outcomes.is_empty()
+    }
+
     fn abandon_tagged(&mut self) {
         let mut freed = 0u64;
         for p in self.sent.iter_mut() {

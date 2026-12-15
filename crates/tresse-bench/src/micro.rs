@@ -124,6 +124,7 @@ impl Pair {
                 id,
                 PathMeta {
                     carrier: 208_000 + u32::from(id),
+                    backup: false,
                 },
             );
         }

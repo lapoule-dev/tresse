@@ -68,3 +68,14 @@ fn kinds_are_domain_separated() {
     assert!(verify(&KEY, &data).unwrap());
     assert!(!verify(&KEY, &control).unwrap());
 }
+
+#[test]
+fn path_keys_differ_by_path_and_generation() {
+    use tresse_proto::mac::path_key;
+    let k = MacKey([9; 16]);
+    let a = path_key(&k, 1, 0);
+    assert_ne!(a, path_key(&k, 2, 0));
+    assert_ne!(a, path_key(&k, 1, 1));
+    assert_ne!(a, path_key(&MacKey([8; 16]), 1, 0));
+    assert_eq!(a, path_key(&k, 1, 0));
+}

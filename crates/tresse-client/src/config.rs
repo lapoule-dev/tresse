@@ -5,12 +5,14 @@
 //! pop_public_key = "<64 hex digits>"
 //! crypto = "wireguard"                 # or "null"
 //! control = "/run/tresse/client.sock"
-//! routes = ["0.0.0.0/1", "128.0.0.0/1"]
+//! routes = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
 //!
 //! [tun]
 //! name = "tresse0"
 //! address = "10.77.0.2"
 //! prefix = 24
+//! address6 = "fd77::2"                 # optional: IPv6 in the tunnel
+//! prefix6 = 64
 //! mtu = 1380
 //!
 //! [[path]]
@@ -18,6 +20,7 @@
 //! interface = "wlan0"
 //! pop = "203.0.113.10:51820"
 //! carrier = 0                          # MCC*1000+MNC of a cellular path
+//! metered = false                      # true: backup only (ADR 0015)
 //!
 //! [usb]                                # optional: pool tethered phones
 //! pop = "203.0.113.10:51820"           # default: the first path's PoP
@@ -37,6 +40,7 @@
 //! ports = [443, 3478, 19302]           # empty: every port
 //! destinations = []                    # prefixes; empty: everywhere
 //! exclude = []
+//! stripe = true                        # spread each flow over every path (ADR 0016)
 //! ```
 //!
 //! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
@@ -46,7 +50,7 @@
 //! are taken from the TUN and leave from the PoP as plain UDP, one PoP
 //! socket per application socket.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -65,8 +69,17 @@ pub struct TunConfig {
     pub name: Option<String>,
     pub address: Ipv4Addr,
     pub prefix: u8,
+    /// IPv6 address of the tunnel, if it carries IPv6 (`prefix6`).
+    #[serde(default)]
+    pub address6: Option<Ipv6Addr>,
+    #[serde(default = "default_prefix6")]
+    pub prefix6: u8,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+}
+
+fn default_prefix6() -> u8 {
+    64
 }
 
 fn default_mtu() -> u16 {
@@ -87,6 +100,10 @@ pub struct PathConfig {
     /// Mobile network (MCC × 1000 + MNC), 0 if not cellular or unknown.
     #[serde(default)]
     pub carrier: u32,
+    /// Keep this path for backup: it carries data only when no other path
+    /// is in service, and the PoP is told to do the same (ADR 0015).
+    #[serde(default)]
+    pub metered: bool,
 }
 
 /// Pooling of phones tethered over USB.
@@ -184,6 +201,9 @@ impl ProxyConfig {
 pub struct UdpRelayConfig {
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// Stripe flows that are not real-time over every path.
+    #[serde(default = "yes")]
+    pub stripe: bool,
     #[serde(default)]
     pub destinations: Vec<String>,
     #[serde(default)]
@@ -214,7 +234,7 @@ pub struct ClientConfig {
     pub crypto: CryptoChoice,
     #[serde(default = "default_control")]
     pub control: PathBuf,
-    /// IPv4 prefixes routed into the tunnel.
+    /// IPv4 and IPv6 prefixes routed into the tunnel.
     #[serde(default)]
     pub routes: Vec<String>,
     pub tun: TunConfig,
@@ -247,7 +267,13 @@ impl ClientConfig {
             return Err("path ids must be distinct".into());
         }
         for r in &c.routes {
-            parse_prefix(r).ok_or_else(|| format!("route {r}: expected a.b.c.d/len"))?;
+            match parse_any_prefix(r) {
+                Some((IpAddr::V6(_), _)) if c.tun.address6.is_none() => {
+                    return Err(format!("route {r}: IPv6 needs [tun] address6"));
+                }
+                Some(_) => {}
+                None => return Err(format!("route {r}: expected an address/len")),
+            }
         }
         if let Some(p) = &c.proxy {
             p.rules()?;
@@ -262,10 +288,22 @@ impl ClientConfig {
     }
 }
 
+/// Parse an IPv4 or IPv6 prefix, `address/len`.
+pub fn parse_any_prefix(s: &str) -> Option<(IpAddr, u8)> {
+    let (a, l) = s.split_once('/')?;
+    let len: u8 = l.parse().ok()?;
+    let a: IpAddr = a.parse().ok()?;
+    (len <= if a.is_ipv4() { 32 } else { 128 }).then_some((a, len))
+}
+
 /// Parse `a.b.c.d/len`.
 pub fn parse_prefix(s: &str) -> Option<(Ipv4Addr, u8)> {
     let (a, l) = s.split_once('/')?;
     let len: u8 = l.parse().ok()?;
     (len <= 32).then_some(())?;
     Some((a.parse().ok()?, len))
+}
+
+fn yes() -> bool {
+    true
 }

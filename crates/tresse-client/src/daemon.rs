@@ -179,6 +179,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let tun = Arc::new(open_tun(&TunSpec {
         name: cfg.tun.name.clone(),
         ipv4: (cfg.tun.address, cfg.tun.prefix),
+        ipv6: cfg.tun.address6.map(|a| (a, cfg.tun.prefix6)),
         mtu: cfg.tun.mtu,
     })?);
     let tun_name = tun.name()?;
@@ -216,7 +217,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let udp = cfg
         .udp
         .as_ref()
-        .map(|u| u.rules())
+        .map(|u| u.rules().map(|r| (r, u.stripe)))
         .transpose()
         .map_err(bad)?;
     let mtu = cfg.tun.mtu;
@@ -234,7 +235,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             )?;
             (d, h)
         }
-        Some(rules) => {
+        Some((rules, stripe)) => {
             let stats = Arc::new(UdpStats::default());
             let (split, captured) = UdpSplit::new(Arc::clone(&tun), rules, Arc::clone(&stats));
             let (d, h, down) = start_capturing(
@@ -249,7 +250,11 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             )?;
             let down = down.ok_or_else(|| io::Error::other("no datagram queue"))?;
             tokio::spawn(tresse_proxy::run_client(
-                UdpConfig::default(),
+                UdpConfig {
+                    stripe,
+                    mtu: usize::from(cfg.tun.mtu),
+                    ..UdpConfig::default()
+                },
                 captured,
                 down,
                 h.clone(),
@@ -268,7 +273,14 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             learn: false,
         };
         handle
-            .add_path(p.id, binding, PathMeta { carrier: p.carrier })
+            .add_path(
+                p.id,
+                binding,
+                PathMeta {
+                    carrier: p.carrier,
+                    backup: p.metered,
+                },
+            )
             .await?
             .map_err(|e| io::Error::other(format!("path {}: {e:?}", p.id)))?;
     }
@@ -382,7 +394,14 @@ async fn add_bound(
     };
     // Carrier unknown: a phone's operator is not visible from here.
     match handle
-        .add_path(id, binding, PathMeta { carrier: 0 })
+        .add_path(
+            id,
+            binding,
+            PathMeta {
+                carrier: 0,
+                backup: false,
+            },
+        )
         .await?
     {
         Ok(()) => Ok(true),

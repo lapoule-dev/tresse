@@ -25,7 +25,8 @@ pub mod seq;
 pub use error::Error;
 pub use frame::{Chain, Frame, Frames, NodeId};
 pub use header::{
-    Class, CompactHeader, Flags, Frag, Header, PacketKind, PayloadType, peek_kind, peek_session_id,
+    Class, CompactHeader, Flags, Frag, Header, PacketKind, PayloadType, peek_kind, peek_path_id,
+    peek_session_id,
 };
 pub use hop::{HopEnvelope, HopFlags};
 
