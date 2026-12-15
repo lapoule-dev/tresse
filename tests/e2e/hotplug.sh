@@ -118,7 +118,8 @@ GAP=$(awk -F'icmp_seq=' '/bytes from/{split($2,a," "); s=a[1]+0; if (s-p-1>m) m=
 echo "- link B unplugged during a 50 Hz ping: longest gap $GAP packet(s) of 20 ms" >> "$REPORT"
 sleep 0.5
 ctl | grep -q '^usb vb0' && fail "vb0 still pooled after unplug"
-ctl | grep -qE "^$B1 +Closed " || fail "path $B1 not closed"
+# Closed, or already retired and no longer listed (ADR 0015).
+ctl | grep -qE "^$B1 +(Probing|Active|Suspect|Standby) " && fail "path $B1 not closed"
 [ "$GAP" -le 2 ] || fail "outage on unplug: $GAP pings lost in a row"
 
 # 4. Plugged in again: a fresh path id.
