@@ -66,7 +66,8 @@ should use every link at once.
 | `tresse-adapt` | Classification, flow labels, forward error correction. `no_std`, no I/O |
 | `tresse-crypto` | Crypto modules and session establishment (Noise IK) |
 | `tresse-stream` | Reliable multiplexed streams over a session |
-| `tresse-io` | Sockets bound to interfaces, TUN, the event loop driving the core |
+| `tresse-relay` | The relay engine without I/O: session, crypto, classifier, relayed datagrams and their FEC; tested in simulated time (ADR 0020) |
+| `tresse-io` | Sockets bound to interfaces, TUN, the event loop driving the relay engine |
 | `tresse-proxy` | Split TCP proxy and UDP relay |
 | `tresse-usertcp` | User-space TCP termination (smoltcp), for platforms without TPROXY |
 | `tresse-client` | Linux client daemon and `tresse-ctl` |
