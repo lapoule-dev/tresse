@@ -52,6 +52,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  # Instructions per packet of the core, the classifier and the crypto,
+  # against bench/profile-baseline.json (roadmap PR 10a). Instruction counts
+  # do not depend on the runner's load, unlike wall time.
+  profile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo build --release -p tresse-bench
+      - run: bench/profile.sh --check bench/profile-baseline.json
+      - run: cargo run --release -p tresse-bench -- micro --budget-ms 500 >> "$GITHUB_STEP_SUMMARY"
+
   # Short fuzzing run of the wire-format decoders on every pull request.
   fuzz:
     runs-on: ubuntu-latest

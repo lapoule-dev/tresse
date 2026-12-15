@@ -10,6 +10,7 @@
 //!
 //! Scenarios (netem, cuts, trace replay) are driven by `bench/run.sh`.
 
+mod micro;
 mod probe;
 mod report;
 
@@ -42,11 +43,35 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         gate_ms: u64,
     },
+    /// Micro-benchmarks of the per-packet work (core, classification, crypto).
+    Micro {
+        /// Wall time per case, ms.
+        #[arg(long, default_value_t = 1000)]
+        budget_ms: u64,
+        /// Only the cases whose name contains this.
+        #[arg(long)]
+        only: Option<String>,
+        /// Also write the results as JSON here.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().cmd {
         Cmd::Probe { side } => probe::run(side),
         Cmd::Report { dir, gate, gate_ms } => report::run(&dir, gate, gate_ms),
+        Cmd::Micro {
+            budget_ms,
+            only,
+            json,
+        } => {
+            let rs = micro::run(budget_ms, only.as_deref());
+            print!("{}", micro::render(&rs));
+            if let Some(path) = json {
+                std::fs::write(path, serde_json::to_string_pretty(&rs)?)?;
+            }
+            Ok(())
+        }
     }
 }

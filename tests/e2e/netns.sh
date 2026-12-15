@@ -99,6 +99,8 @@ sleep 0.5
 ip netns exec tp "$(dirname "$0")/../../scripts/pop-nat.sh" tresse0 10.77.0.0/24 vi1
 ip netns exec ti iperf3 -s -D --logfile "$WORK/iperf-server.log"
 ip netns exec tc "$BIN/tresse-client" run -c "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
+CLIENT_PID=$!
+POP_PID=$(pgrep -n -f "tresse-pop run -c $WORK/pop.toml")
 
 ctl() { ip netns exec tc "$BIN/tresse-ctl" -s "$WORK/client.sock" status; }
 for _ in $(seq 1 50); do
@@ -129,10 +131,22 @@ loss_of() { sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' "$1"; }
 # 2. Throughput, both links up, with a 50 Hz ping alongside (baseline).
 ip netns exec tc ping -i 0.02 -c 150 -W 1 192.0.2.2 > "$WORK/ping-load.log" &
 PING=$!
+# CPU time (user + system) of a process, in clock ticks.
+ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+C0=$(ticks "$CLIENT_PID"); P0=$(ticks "$POP_PID")
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -J > "$WORK/iperf1.json" || fail "iperf3"
+C1=$(ticks "$CLIENT_PID"); P1=$(ticks "$POP_PID")
 wait $PING || true
 mbps() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(round(d['end']['sum_received']['bits_per_second']/1e6,1))" "$1"; }
 echo "- iperf3, both links: $(mbps "$WORK/iperf1.json") Mbit/s" >> "$REPORT"
+python3 - "$WORK/iperf1.json" $((C1 - C0)) $((P1 - P0)) "$(getconf CLK_TCK)" >> "$REPORT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+gbit = d["end"]["sum_received"]["bytes"] * 8 / 1e9
+hz = int(sys.argv[4])
+c, p = int(sys.argv[2]) / hz, int(sys.argv[3]) / hz
+print(f"- CPU per Gbit carried: client {c / gbit:.2f} s, PoP {p / gbit:.2f} s ({gbit:.2f} Gbit in the run)")
+PY
 echo "- 50 Hz ping under that load, no cut: $(loss_of "$WORK/ping-load.log") % loss, longest gap $(max_gap "$WORK/ping-load.log" 150) packet(s)" >> "$REPORT"
 
 # 3. Cut link A (everything dropped both ways) during a ping stream and a transfer.
