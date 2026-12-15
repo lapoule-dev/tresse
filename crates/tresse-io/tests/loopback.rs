@@ -420,3 +420,33 @@ async fn removed_path_closes_at_once_and_a_new_one_opens() {
     s.client.shutdown().await;
     s.pop.shutdown().await;
 }
+
+/// An idle session must sleep between its timers: a deadline left in the
+/// past made the driver call back at once, again and again, and spin a core
+/// (on a phone, the battery) while nothing was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_session_does_not_spin() {
+    let mut s = setup(NullModule, NullModule).await;
+    exchange(&mut s).await;
+    let runs = |st: tresse_io::Stats| st.timer_runs;
+    let (c0, p0) = (
+        runs(s.client.stats().await.unwrap()),
+        runs(s.pop.stats().await.unwrap()),
+    );
+    sleep(Duration::from_secs(2)).await;
+    let (c1, p1) = (
+        runs(s.client.stats().await.unwrap()),
+        runs(s.pop.stats().await.unwrap()),
+    );
+    eprintln!(
+        "timer runs in 2 s idle: client {}, pop {}",
+        c1 - c0,
+        p1 - p0
+    );
+    // Two paths, statuses every 20 ms while the window of activity lasts,
+    // then every second: a few hundred at most.
+    assert!(c1 - c0 < 1_000, "client ran its timers {} times", c1 - c0);
+    assert!(p1 - p0 < 1_000, "pop ran its timers {} times", p1 - p0);
+    s.client.shutdown().await;
+    s.pop.shutdown().await;
+}
