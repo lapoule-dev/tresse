@@ -28,7 +28,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
 use tresse_adapt::{Classifier, Policy};
 use tresse_core::{
-    Deliver, Delivery, Event, Instant, PathConfig, PathMeta, PathState, Role, Session,
+    Deliver, Delivery, Event, HOST_STASH, Instant, PathConfig, PathMeta, PathState, Role, Session,
     SessionConfig, SessionError, SessionKeys, Transmit,
 };
 use tresse_crypto::{CryptoError, CryptoModule, Opened, Sealed};
@@ -304,9 +304,12 @@ impl Deliver for Inbox {
     }
 }
 
+/// The session a host runs: with a stash for reinjection (ADR 0013).
+type HostSession = Session<8, 1024, 32, Box<[u8]>>;
+
 /// One session's event loop.
 pub struct Driver<D: PacketDevice, C: CryptoModule> {
-    session: Box<Session>,
+    session: Box<HostSession>,
     crypto: C,
     classifier: Classifier,
     device: Arc<D>,
@@ -394,14 +397,17 @@ impl<D: PacketDevice, C: CryptoModule> std::fmt::Debug for Driver<D, C> {
 impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     /// Build a driver; run it with [`Driver::run`].
     pub fn new(cfg: DriverConfig, device: Arc<D>, crypto: C) -> (Self, DriverHandle) {
-        let session = Box::new(Session::new(
-            cfg.role,
-            cfg.session_id,
-            cfg.keys,
-            cfg.seed,
-            cfg.path,
-            cfg.session,
-        ));
+        let session = Box::new(
+            Session::new(
+                cfg.role,
+                cfg.session_id,
+                cfg.keys,
+                cfg.seed,
+                cfg.path,
+                cfg.session,
+            )
+            .with_stash(vec![0u8; HOST_STASH].into_boxed_slice()),
+        );
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
         let (cmd_tx, commands) = mpsc::channel(16);
         let (app_tx, app_rx) = mpsc::unbounded_channel();

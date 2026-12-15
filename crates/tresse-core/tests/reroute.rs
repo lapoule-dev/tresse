@@ -224,3 +224,47 @@ fn a_standby_path_is_found_fast_when_the_others_fail() {
         cfg.probe_interval
     );
 }
+
+/// Reinjection (ADR 0013): the bulk packets in flight on a path when it is
+/// cut are sent again on the other path once it is declared suspect, so
+/// none is missing at the receiver, and none is delivered twice.
+#[test]
+fn bulk_in_flight_on_a_cut_path_is_reinjected() {
+    let mut w = World::new(two_paths(), PathConfig::default());
+    let bulk = |w: &mut World, _i: u64| w.client_send(Class::Bulk, 7, 1000);
+    w.run(ms(2000), bulk);
+    let cut = w.now;
+    w.links[0].up = false;
+    w.run(ms(2000), bulk);
+    let seq = |p: &[u8]| u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+    let got: Vec<u32> = w
+        .pop_received()
+        .iter()
+        .filter(|r| r.class == Class::Bulk)
+        .map(|r| seq(&r.payload))
+        .collect();
+    let unique: HashSet<u32> = got.iter().copied().collect();
+    assert_eq!(unique.len(), got.len(), "a payload was delivered twice");
+    // Everything sent up to 500 ms before the end should have arrived.
+    let end = w.now;
+    let missing: Vec<u32> = w
+        .sent_by_client
+        .iter()
+        .filter(|(at, _)| end.saturating_since(*at) > ms(500))
+        .map(|&(_, n)| n)
+        .filter(|n| !unique.contains(n))
+        .collect();
+    let around_cut = w
+        .sent_by_client
+        .iter()
+        .filter(|(at, _)| *at >= cut && at.saturating_since(cut) < ms(100))
+        .count();
+    println!(
+        "reinjected {}, missing {} of {} sent around the cut",
+        w.client.reinjected(),
+        missing.len(),
+        around_cut
+    );
+    assert!(w.client.reinjected() > 0);
+    assert!(missing.is_empty(), "missing after the cut: {missing:?}");
+}
