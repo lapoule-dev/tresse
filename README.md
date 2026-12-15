@@ -67,6 +67,7 @@ should use every link at once.
 | `tresse-crypto` | Crypto modules and session establishment (Noise IK) |
 | `tresse-stream` | Reliable multiplexed streams over a session |
 | `tresse-relay` | The relay engine without I/O: session, crypto, classifier, relayed datagrams and their FEC; tested in simulated time (ADR 0020) |
+| `tresse-sim` | Relay engines on seeded links in simulated time: quality tests that replay to the packet |
 | `tresse-io` | Sockets bound to interfaces, TUN, the event loop driving the relay engine |
 | `tresse-proxy` | Split TCP proxy and UDP relay |
 | `tresse-usertcp` | User-space TCP termination (smoltcp), for platforms without TPROXY |
