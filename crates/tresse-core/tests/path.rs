@@ -209,3 +209,16 @@ fn config_defaults_follow_the_brief() {
     assert_eq!(c.feedback_interval, ms(20));
     assert_eq!(c.suspect_intervals, 3);
 }
+
+#[test]
+fn a_dead_path_does_not_revive_when_it_becomes_idle() {
+    // Regression: going idle raises the silence threshold from 60 ms to 3 s;
+    // that alone must not bring a dead path back to Active.
+    let mut pair = Pair::new(ms(10));
+    pair.establish();
+    pair.up = false;
+    pair.run(ms(700), Some(ms(10)));
+    assert_eq!(pair.client.state(), PathState::Standby);
+    pair.run(ms(3000), None); // no more data: the path goes idle
+    assert_eq!(pair.client.state(), PathState::Standby);
+}
