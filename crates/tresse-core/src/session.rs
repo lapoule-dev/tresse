@@ -320,6 +320,11 @@ pub struct Session<
     has_backup: bool,
     /// Some `PATH_ABANDON` or `PATH_PREFERENCE` may be due.
     announcing: bool,
+    /// Striped bytes waiting in the caller's ingress queue (see
+    /// [`Session::set_stripe_backlog`]): ECF's `k`.
+    stripe_backlog: u64,
+    /// ECF's hysteresis: the last decision was to wait for the fast path.
+    ecf_waiting: bool,
 }
 
 impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Session<P, H, R, S> {
@@ -358,6 +363,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             generations: [0; 256],
             peer_credit: None,
             has_backup: false,
+            stripe_backlog: 0,
+            ecf_waiting: false,
             announcing: false,
         }
     }
@@ -815,11 +822,20 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
 
     /// Path for one striped payload (a relayed flow spread over every path,
     /// ADR 0016): where it would arrive first among the paths with room in
-    /// their window, each payload on its own. Paths back in service carry
-    /// their probe like tagged payloads do, so they are re-evaluated with
-    /// real data. Nothing waits: without room, the payload is dropped and
-    /// the flow's own transport slows down.
-    fn pick_stripe(&self, now: Instant, bytes: usize) -> SendReport {
+    /// their window and their pace (BBR: the pace first, the window as a
+    /// bound), each payload on its own. Paths back in service carry their
+    /// probe like tagged payloads do, so they are re-evaluated with real
+    /// data. Without room, nothing: the caller's ingress queue keeps the
+    /// payload (ADR 0021).
+    ///
+    /// With a backlog in that queue, ECF (Lim et al., CoNEXT 2017, §4,
+    /// Algorithm 1): when the fastest path is full and a slower one has
+    /// room, waiting for the fast one is better if `n · RTT_f < (1 +
+    /// waiting · β)(RTT_s + δ)`, `n = 1 + k / W_f`, and the backlog would
+    /// still take the slow path at least `2 RTT_f + δ` (`k / W_s · RTT_s`);
+    /// `δ` is the larger RTT variation, `β = 1/4`. Without a backlog
+    /// (`k = 0`), the slow path is used: nothing is gained by waiting.
+    fn pick_stripe(&mut self, now: Instant, bytes: usize) -> SendReport {
         let any_usable = self
             .paths
             .iter()
@@ -830,11 +846,17 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .iter()
             .flatten()
             .filter(|s| {
-                (self.in_service(s, Class::Stripe) && s.path.has_room(bytes))
+                (self.in_service(s, Class::Stripe)
+                    && s.path.has_stripe_room(bytes)
+                    && s.path.pacing_ready(now))
                     || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
             })
             .min_by_key(|s| self.stripe_cost_us(s, bytes))
             .map(|s| s.path.id());
+        let best = match best {
+            Some(id) if self.stripe_backlog > 0 => self.ecf(id),
+            other => other,
+        };
         let first = match best {
             Some(p) => Some(p),
             None if any_usable => None,
@@ -844,6 +866,84 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             first,
             duplicate: None,
         }
+    }
+
+    /// ECF's decision for the path `slow` the scheduler would use (see
+    /// [`Session::pick_stripe`]): `slow`, or nothing to wait for the
+    /// fastest path.
+    fn ecf(&mut self, slow: u8) -> Option<u8> {
+        let fast = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| self.in_service(s, Class::Stripe))
+            .min_by_key(|s| s.path.rtt().srtt())
+            .map(|s| &s.path)?;
+        let s = self.path(slow)?;
+        if fast.id() == slow {
+            self.ecf_waiting = false;
+            return Some(slow);
+        }
+        let (rtt_f, rtt_s) = (micros(fast.rtt().srtt()), micros(s.rtt().srtt()));
+        let delta = micros(fast.rtt().rttvar().max(s.rtt().rttvar()));
+        let (w_f, w_s) = (fast.stripe_window().max(1), s.stripe_window().max(1));
+        let k = self.stripe_backlog;
+        // n · RTT_f < (1 + waiting · β)(RTT_s + δ), times 4 · W_f.
+        let lhs = w_f
+            .saturating_add(k)
+            .saturating_mul(rtt_f)
+            .saturating_mul(4);
+        let beta = if self.ecf_waiting { 5 } else { 4 };
+        let rhs = rtt_s
+            .saturating_add(delta)
+            .saturating_mul(beta)
+            .saturating_mul(w_f);
+        if lhs < rhs {
+            // k / W_s · RTT_s ≥ 2 RTT_f + δ, times W_s.
+            let wait = k.saturating_mul(rtt_s)
+                >= rtt_f
+                    .saturating_mul(2)
+                    .saturating_add(delta)
+                    .saturating_mul(w_s);
+            if wait {
+                self.ecf_waiting = true;
+                return None;
+            }
+            return Some(slow);
+        }
+        self.ecf_waiting = false;
+        Some(slow)
+    }
+
+    /// When a path's pace next lets a striped payload go, if one holds it
+    /// now: the caller's ingress queue is tried again then.
+    pub fn stripe_release(&self, now: Instant) -> Option<Instant> {
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| self.in_service(s, Class::Stripe))
+            .filter_map(|s| s.path.pacing_release(now))
+            .min()
+    }
+
+    /// Striped bytes waiting in the caller's ingress queue, for ECF (see
+    /// [`Session::pick_stripe`]). The caller sets it before sending from
+    /// that queue, and to zero when it is empty.
+    pub fn set_stripe_backlog(&mut self, bytes: u64) {
+        self.stripe_backlog = bytes;
+    }
+
+    /// Whether a striped payload of `len` bytes would be sent now. If not,
+    /// the paths held the sender: their next samples measure the links,
+    /// not its demand (BBRv3 §4.1.2), as when a payload is dropped.
+    pub fn stripe_ready(&mut self, now: Instant, len: usize) -> bool {
+        let ready = self.pick_stripe(now, len).first.is_some();
+        if !ready {
+            for s in self.paths.iter_mut().flatten() {
+                s.path.note_limited();
+            }
+        }
+        ready
     }
 
     /// Path for a tagged payload: where it would arrive first, among the
@@ -970,6 +1070,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Ok(path_seq) = recorded else {
             return false;
         };
+        if kind == PacketKind::Data && class == Class::Stripe && !matches!(mark, Mark::Tag(_)) {
+            slot.path.pace_stripe(now, total);
+        }
         if charge {
             let b = &mut slot.pref;
             if b.budget_since
@@ -1048,6 +1151,13 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 duplicate: None,
             },
         };
+        if class == Class::Stripe && plan.first.is_none() {
+            // Dropped at the ingress for want of room: the flow is not
+            // application-limited, the paths' samples measure the links.
+            for s in self.paths.iter_mut().flatten() {
+                s.path.note_limited();
+            }
+        }
         let global_seq = self.global_seq;
         self.global_seq = self.global_seq.wrapping_add(1);
         // Bulk is kept for reinjection; interactive traffic already goes on

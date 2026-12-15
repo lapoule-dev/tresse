@@ -161,6 +161,29 @@ pop = "203.0.113.10:51820"
 NAT at the PoP is the host's: `scripts/pop-nat.sh`. Capture of TCP and UDP
 for the proxy and relay: `scripts/client-tproxy.sh`.
 
+## Literature
+
+The network core takes its mechanisms from published work rather than
+inventing them. What each source gave, and where it lives
+(`docs/adr/0021-stripe-window.md`,
+`docs/research/stripe-window-literature.md`):
+
+| Source | Idea taken | Where |
+|---|---|---|
+| BBRv3, draft-ietf-ccwg-bbr-07 (Cardwell et al.) | Model the path by delivery rate and minimum RTT; startup gain; pacing first, window second; **app-limited samples never lower the bandwidth estimate**; restart from idle at the known rate | `tresse-core::path` |
+| SCReAMv2, draft-ietf-ccwg-rfc8298bis-screamv2 (Johansson, Ericsson) | Queue delay as the congestion signal; loss counted as congestion only when the queue is also high. Its window law is not used: it drives an elastic encoder, a relay can only queue or drop | `tresse-core::path` (delay judgement) |
+| RFC 3550 (RTP) | Interarrival jitter estimator, behind the adaptive delay threshold | `tresse-core::path` |
+| CoDel, RFC 8289 (Nichols, Jacobson) | Judge a queue by its minimum sojourn time over an interval, not its length; drop spacing by `interval/sqrt(count)` | `tresse-relay::fq_codel` |
+| FQ-CoDel, RFC 8290 (Høiland-Jørgensen et al.) | Per-flow queues, deficit round robin, priority to sparse flows, overflow drops from the fattest flow | `tresse-relay::fq_codel` |
+| ECF, Lim, Nahum, Towsley, Gibbens, CoNEXT 2017 | With a backlog, skip the slow path when waiting for the fast one finishes sooner; hysteresis β = 1/4, margin from RTT variance | `tresse-core::session` (`ecf`) |
+| BLEST, Ferlin, Alay, Mehani, Boreli, IFIP Networking 2016 | Estimate head-of-line blocking before using a slow path. Read, not implemented: its correction factor needs a receiver signal tresse does not carry; ECF makes the same choice from sender state | ADR 0021 |
+| RFC 7661 (Fairhurst et al.) | Keep a validated window through application-limited periods | `tresse-core::path` |
+| Copa (Arun, Balakrishnan, NSDI 2018), Sprout (Winstein et al., NSDI 2013) | Read for their delay estimators (standing RTT, forecast of deliverable bytes); not implemented | research sheet |
+| cake-autorate | Rate tracking on variable links (LTE, Starlink) from delay deltas; reference for the satellite scenario to come | research sheet |
+| Tanveer et al. 2023, Mohan et al. WWW 2024 | Starlink reconfigures every 15 s: delay steps that are not congestion | research sheet |
+| Sliding-window random linear codes (RLNC; cf. RFC 8681) | Sliding-window random linear repair at an adaptive rate for interactive flows | `tresse-relay::fec` |
+| RFC 9000 / RFC 9002 (QUIC), Multipath QUIC drafts | Path validation by challenge, 3× anti-amplification limit, per-path loss detection and packet number spaces | `tresse-core::path` |
+
 ## Documents
 
 - [BRIEF.md](BRIEF.md): the specification — the promise, principles,
