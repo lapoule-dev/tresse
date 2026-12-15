@@ -5,12 +5,14 @@
 //! pop_public_key = "<64 hex digits>"
 //! crypto = "wireguard"                 # or "null"
 //! control = "/run/tresse/client.sock"
-//! routes = ["0.0.0.0/1", "128.0.0.0/1"]
+//! routes = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
 //!
 //! [tun]
 //! name = "tresse0"
 //! address = "10.77.0.2"
 //! prefix = 24
+//! address6 = "fd77::2"                 # optional: IPv6 in the tunnel
+//! prefix6 = 64
 //! mtu = 1380
 //!
 //! [[path]]
@@ -47,7 +49,7 @@
 //! are taken from the TUN and leave from the PoP as plain UDP, one PoP
 //! socket per application socket.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -66,8 +68,17 @@ pub struct TunConfig {
     pub name: Option<String>,
     pub address: Ipv4Addr,
     pub prefix: u8,
+    /// IPv6 address of the tunnel, if it carries IPv6 (`prefix6`).
+    #[serde(default)]
+    pub address6: Option<Ipv6Addr>,
+    #[serde(default = "default_prefix6")]
+    pub prefix6: u8,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+}
+
+fn default_prefix6() -> u8 {
+    64
 }
 
 fn default_mtu() -> u16 {
@@ -218,7 +229,7 @@ pub struct ClientConfig {
     pub crypto: CryptoChoice,
     #[serde(default = "default_control")]
     pub control: PathBuf,
-    /// IPv4 prefixes routed into the tunnel.
+    /// IPv4 and IPv6 prefixes routed into the tunnel.
     #[serde(default)]
     pub routes: Vec<String>,
     pub tun: TunConfig,
@@ -251,7 +262,13 @@ impl ClientConfig {
             return Err("path ids must be distinct".into());
         }
         for r in &c.routes {
-            parse_prefix(r).ok_or_else(|| format!("route {r}: expected a.b.c.d/len"))?;
+            match parse_any_prefix(r) {
+                Some((IpAddr::V6(_), _)) if c.tun.address6.is_none() => {
+                    return Err(format!("route {r}: IPv6 needs [tun] address6"));
+                }
+                Some(_) => {}
+                None => return Err(format!("route {r}: expected an address/len")),
+            }
         }
         if let Some(p) = &c.proxy {
             p.rules()?;
@@ -264,6 +281,14 @@ impl ClientConfig {
         }
         Ok(c)
     }
+}
+
+/// Parse an IPv4 or IPv6 prefix, `address/len`.
+pub fn parse_any_prefix(s: &str) -> Option<(IpAddr, u8)> {
+    let (a, l) = s.split_once('/')?;
+    let len: u8 = l.parse().ok()?;
+    let a: IpAddr = a.parse().ok()?;
+    (len <= if a.is_ipv4() { 32 } else { 128 }).then_some((a, len))
 }
 
 /// Parse `a.b.c.d/len`.

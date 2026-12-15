@@ -179,6 +179,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let tun = Arc::new(open_tun(&TunSpec {
         name: cfg.tun.name.clone(),
         ipv4: (cfg.tun.address, cfg.tun.prefix),
+        ipv6: cfg.tun.address6.map(|a| (a, cfg.tun.prefix6)),
         mtu: cfg.tun.mtu,
     })?);
     let tun_name = tun.name()?;
@@ -251,6 +252,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             tokio::spawn(tresse_proxy::run_client(
                 UdpConfig {
                     stripe,
+                    mtu: usize::from(cfg.tun.mtu),
                     ..UdpConfig::default()
                 },
                 captured,

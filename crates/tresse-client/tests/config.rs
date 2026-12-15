@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tresse_client::ClientConfig;
-use tresse_client::config::parse_prefix;
+use tresse_client::config::{parse_any_prefix, parse_prefix};
 use tresse_client::control::format_status;
 use tresse_core::PathState;
 use tresse_io::{PathInfo, Stats};
@@ -44,6 +44,22 @@ fn rejects_bad_configs() {
         parse_prefix("10.0.0.0/8"),
         Some(("10.0.0.0".parse().unwrap(), 8))
     );
+    assert_eq!(
+        parse_any_prefix("2001:db8::/32"),
+        Some(("2001:db8::".parse().unwrap(), 32))
+    );
+    assert!(parse_any_prefix("::/129").is_none());
+    let path = "[[path]]\nid = 0\npop = \"[2001:db8::1]:51820\"\n";
+    let v6 = BASE.replace("\"0.0.0.0/1\"", "\"0.0.0.0/1\", \"::/1\"") + path;
+    assert!(
+        ClientConfig::from_toml(&v6).is_err(),
+        "IPv6 route without address6"
+    );
+    let v6 = v6.replace("[tun]\n", "[tun]\naddress6 = \"fd77::2\"\n");
+    let c = ClientConfig::from_toml(&v6).unwrap();
+    assert_eq!(c.tun.address6, Some("fd77::2".parse().unwrap()));
+    assert_eq!(c.tun.prefix6, 64);
+    assert!(c.paths[0].pop.is_ipv6(), "a PoP reached over IPv6");
 }
 
 #[test]

@@ -26,7 +26,7 @@
 //! the UDP datagrams they relay, except to its own networks: private, loopback, link-local (cloud metadata),
 //! shared, multicast and reserved ranges, and port 25.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::Deserialize;
 use tresse_proxy::{Cidr, EgressPolicy};
@@ -45,8 +45,18 @@ pub struct TunConfig {
     pub name: Option<String>,
     pub address: Ipv4Addr,
     pub prefix: u8,
+    /// IPv6 address of the tunnel, with `prefix6`: carries the devices'
+    /// IPv6 traffic.
+    #[serde(default)]
+    pub address6: Option<Ipv6Addr>,
+    #[serde(default = "default_prefix6")]
+    pub prefix6: u8,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+}
+
+fn default_prefix6() -> u8 {
+    64
 }
 
 /// Inner MTU: 1500 minus IP, UDP, the tresse header and WireGuard's overhead,
@@ -62,6 +72,9 @@ pub struct DeviceConfig {
     /// The device's inner address: packets to it go to its session, and its
     /// session may only send from it.
     pub address: Ipv4Addr,
+    /// The device's inner IPv6 address, if it has one: same rules.
+    #[serde(default)]
+    pub address6: Option<Ipv6Addr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

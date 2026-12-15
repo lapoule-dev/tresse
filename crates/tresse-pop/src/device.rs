@@ -1,7 +1,7 @@
 //! The packet device of one session at the PoP: a slice of the shared TUN.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, mpsc};
@@ -16,24 +16,27 @@ pub(crate) struct SessionDevice<T: PacketDevice> {
     pub(crate) rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     pub(crate) tun: Arc<T>,
     pub(crate) address: Ipv4Addr,
+    pub(crate) address6: Option<Ipv6Addr>,
 }
 
-/// Source address of an IPv4 packet.
-pub(crate) fn ipv4_src(p: &[u8]) -> Option<Ipv4Addr> {
-    if p.first()? >> 4 != 4 {
-        return None;
+/// Source address of an IPv4 or IPv6 packet.
+pub(crate) fn ip_src(p: &[u8]) -> Option<IpAddr> {
+    match p.first()? >> 4 {
+        4 => Some(IpAddr::V4(<[u8; 4]>::try_from(p.get(12..16)?).ok()?.into())),
+        6 => Some(IpAddr::V6(<[u8; 16]>::try_from(p.get(8..24)?).ok()?.into())),
+        _ => None,
     }
-    let b: [u8; 4] = p.get(12..16)?.try_into().ok()?;
-    Some(Ipv4Addr::from(b))
 }
 
-/// Destination address of an IPv4 packet.
-pub(crate) fn ipv4_dst(p: &[u8]) -> Option<Ipv4Addr> {
-    if p.first()? >> 4 != 4 {
-        return None;
+/// Destination address of an IPv4 or IPv6 packet.
+pub(crate) fn ip_dst(p: &[u8]) -> Option<IpAddr> {
+    match p.first()? >> 4 {
+        4 => Some(IpAddr::V4(<[u8; 4]>::try_from(p.get(16..20)?).ok()?.into())),
+        6 => Some(IpAddr::V6(
+            <[u8; 16]>::try_from(p.get(24..40)?).ok()?.into(),
+        )),
+        _ => None,
     }
-    let b: [u8; 4] = p.get(16..20)?.try_into().ok()?;
-    Some(Ipv4Addr::from(b))
 }
 
 impl<T: PacketDevice> PacketDevice for SessionDevice<T> {
@@ -53,8 +56,14 @@ impl<T: PacketDevice> PacketDevice for SessionDevice<T> {
     }
 
     async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        if ipv4_src(packet) != Some(self.address) {
-            // Spoofed or IPv6 (not routed in the MVP): dropped silently.
+        let own = match ip_src(packet) {
+            Some(IpAddr::V4(a)) => a == self.address,
+            Some(IpAddr::V6(a)) => Some(a) == self.address6,
+            None => false,
+        };
+        if !own {
+            // Spoofed, or IPv6 from a device that has no IPv6 address:
+            // dropped silently.
             return Ok(packet.len());
         }
         self.tun.send(packet).await
