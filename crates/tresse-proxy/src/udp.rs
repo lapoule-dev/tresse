@@ -23,6 +23,12 @@
 //! arrives first, and the receiving end puts them back in order with a
 //! [`Reorder`] buffer per flow before handing them on, so the application
 //! sees no more reordering than a single path would show.
+//!
+//! **An IP hop** (ADR 0017): the relay forwards a datagram one TTL lower,
+//! as a router would. A datagram the sender's kernel fragmented to the
+//! tunnel's MTU is put back together before it is relayed; one larger
+//! than a frame crosses in pieces; on its way down to the device, one
+//! larger than the MTU is fragmented again.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -36,15 +42,22 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tresse_adapt::reorder::{Reorder, ReorderStats, WaitBounds};
-use tresse_adapt::udp::{Mode, build_udp, parse_udp};
+use tresse_adapt::udp::{
+    DEFAULT_TTL, FragKey, MAX_UDP_PAYLOAD, Mode, Part, build_udp, fragment_ip, join_fragments,
+    parse_fragment, parse_udp,
+};
 use tresse_adapt::{Classifier, Policy};
-use tresse_io::{Datagram, DriverHandle, PacketDevice};
+use tresse_io::{Datagram, DriverHandle, MAX_PIECE, PacketDevice};
 use tresse_proto::Class;
 
 use crate::policy::{EgressPolicy, ProxyRules};
 
-/// Largest datagram relayed, with room for its IP and UDP headers.
-const BUF: usize = 2048;
+/// Largest IP packet: a whole datagram, with its headers.
+const BUF: usize = 65_536;
+/// Datagrams being put back together from fragments at once.
+const DEFRAG_SLOTS: usize = 64;
+/// A datagram whose fragments do not all arrive within this is dropped.
+const DEFRAG_WAIT: Duration = Duration::from_secs(2);
 /// Captured datagrams queued for the relay task.
 const CAPTURE_QUEUE: usize = 1024;
 /// Datagrams a striped flow's reorder buffer holds: 512 is 60 ms of a
@@ -67,6 +80,9 @@ pub struct UdpConfig {
     pub stripe: bool,
     /// Wait of the reorder buffers.
     pub reorder: WaitBounds,
+    /// Client: MTU of the device; larger datagrams are written to it as
+    /// fragments.
+    pub mtu: usize,
 }
 
 impl Default for UdpConfig {
@@ -78,6 +94,7 @@ impl Default for UdpConfig {
             max_remotes: 16,
             stripe: true,
             reorder: WaitBounds::default(),
+            mtu: 1380,
         }
     }
 }
@@ -100,6 +117,12 @@ pub struct UdpStats {
     pub skipped: AtomicU64,
     /// Striped datagrams that arrived after their gap was given up.
     pub late: AtomicU64,
+    /// Datagrams put back together from IP fragments (client, going up).
+    pub reassembled: AtomicU64,
+    /// Datagrams relayed in more than one piece.
+    pub cut: AtomicU64,
+    /// Datagrams written down as IP fragments (client).
+    pub fragmented: AtomicU64,
 }
 
 impl UdpStats {
@@ -136,7 +159,8 @@ fn admit(
         out.push(d);
         return;
     }
-    let r = r.get_or_insert_with(|| Box::new(Reorder::new(bounds)));
+    // Each end numbers a flow's frames from 0.
+    let r = r.get_or_insert_with(|| Box::new(Reorder::starting_at(bounds, 0)));
     let before = r.stats();
     out.extend(r.push(now_us, d.seq, d));
     while let Some(x) = r.pop(now_us) {
@@ -167,13 +191,134 @@ async fn until(origin: Instant, at_us: Option<u64>) {
     }
 }
 
+/// Send datagram `d` through `driver` whole, or in pieces of at most
+/// [`MAX_PIECE`] bytes; each takes the next number of `seq`. Returns
+/// whether every piece was queued.
+fn send_cut(driver: &DriverHandle, mut d: Datagram, seq: &mut u16, stats: &UdpStats) -> bool {
+    if d.payload.len() <= MAX_PIECE {
+        d.seq = *seq;
+        d.part = Part::Whole;
+        *seq = seq.wrapping_add(1);
+        return driver.send_datagram(d);
+    }
+    inc(&stats.cut);
+    let n = d.payload.len().div_ceil(MAX_PIECE);
+    let mut all = true;
+    for (i, chunk) in d.payload.chunks(MAX_PIECE).enumerate() {
+        let d = Datagram {
+            seq: *seq,
+            part: Part::nth(i, n),
+            payload: chunk.to_vec(),
+            ..d
+        };
+        *seq = seq.wrapping_add(1);
+        all &= driver.send_datagram(d);
+    }
+    all
+}
+
+/// Puts a flow's datagrams back together from their pieces, which come in
+/// order (after the reorder buffer, if any).
+#[derive(Debug, Default)]
+struct Joiner {
+    /// The datagram so far and the sequence number of its next piece.
+    open: Option<(Datagram, u16)>,
+}
+
+impl Joiner {
+    /// Pass `ready` through: whole datagrams go on, pieces are joined; a
+    /// datagram with a missing piece is dropped.
+    fn join(&mut self, ready: &mut Vec<Datagram>, stats: &UdpStats) {
+        if ready.iter().all(|d| d.part == Part::Whole) && self.open.is_none() {
+            return;
+        }
+        let mut out = Vec::with_capacity(ready.len());
+        for d in ready.drain(..) {
+            if d.part.starts() {
+                if self.open.take().is_some() {
+                    inc(&stats.dropped);
+                }
+                if d.part.ends() {
+                    out.push(d);
+                } else {
+                    let next = d.seq.wrapping_add(1);
+                    self.open = Some((d, next));
+                }
+                continue;
+            }
+            match self.open.take() {
+                Some((mut whole, next))
+                    if next == d.seq
+                        && whole.payload.len() + d.payload.len() <= MAX_UDP_PAYLOAD =>
+                {
+                    whole.payload.extend_from_slice(&d.payload);
+                    if d.part.ends() {
+                        whole.part = Part::Whole;
+                        out.push(whole);
+                    } else {
+                        self.open = Some((whole, d.seq.wrapping_add(1)));
+                    }
+                }
+                // A piece missing, or a datagram too large: dropped.
+                Some(_) => inc(&stats.dropped),
+                // The rest of a datagram whose start was lost.
+                None => {}
+            }
+        }
+        *ready = out;
+    }
+}
+
 /// One UDP datagram the device's applications sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Captured {
     pub app: SocketAddr,
     pub remote: SocketAddr,
     pub rt: bool,
+    /// TTL (hop limit) it was sent with.
+    pub ttl: u8,
     pub payload: Vec<u8>,
+}
+
+/// A datagram being put back together from its fragments.
+#[derive(Debug)]
+struct Partial {
+    since: Instant,
+    /// The fragments as they came, for the tunnel if it is not relayed.
+    raw: Vec<Vec<u8>>,
+    data: Vec<u8>,
+    /// Byte ranges received.
+    have: Vec<(usize, usize)>,
+    header: Option<Vec<u8>>,
+    end: Option<usize>,
+}
+
+impl Partial {
+    fn complete(&self) -> bool {
+        let (Some(end), Some(_)) = (self.end, &self.header) else {
+            return false;
+        };
+        let mut ranges = self.have.clone();
+        ranges.sort_unstable();
+        let mut at = 0;
+        for (a, b) in ranges {
+            if a > at {
+                return false;
+            }
+            at = at.max(b);
+        }
+        at >= end
+    }
+}
+
+/// What to do with a packet read from the device.
+enum Offer {
+    /// To the tunnel, as it is.
+    Tunnel,
+    /// Taken: relayed, held, or dropped.
+    Taken,
+    /// The fragments of a datagram that is not relayed: to the tunnel.
+    Release(Vec<Vec<u8>>),
 }
 
 /// The driver's packet device, with selected UDP taken for the relay.
@@ -184,6 +329,9 @@ pub struct UdpSplit<T> {
     classifier: Classifier,
     captured: mpsc::Sender<Captured>,
     stats: Arc<UdpStats>,
+    defrag: Mutex<HashMap<FragKey, Partial>>,
+    /// Fragments released to the tunnel, handed out before new packets.
+    released: Mutex<VecDeque<Vec<u8>>>,
 }
 
 impl<T: PacketDevice> UdpSplit<T> {
@@ -202,38 +350,150 @@ impl<T: PacketDevice> UdpSplit<T> {
             classifier: Classifier::new([0; 16], Policy::Rules),
             captured,
             stats,
+            defrag: Mutex::new(HashMap::new()),
+            released: Mutex::new(VecDeque::new()),
         };
         (split, rx)
     }
 
-    /// `true` if the packet is for the tunnel.
-    fn offer(&self, pkt: &[u8]) -> bool {
+    fn offer(&self, pkt: &[u8]) -> Offer {
+        if let Some(f) = parse_fragment(pkt) {
+            return if f.key.proto == 17 {
+                self.fragment(pkt)
+            } else {
+                Offer::Tunnel
+            };
+        }
+        match self.capture(pkt) {
+            true => Offer::Taken,
+            false => Offer::Tunnel,
+        }
+    }
+
+    /// Relay a whole UDP packet if the rules select it; `false` if it is
+    /// for the tunnel.
+    fn capture(&self, pkt: &[u8]) -> bool {
         let Some(u) = parse_udp(pkt) else {
-            return true;
+            return false;
         };
         // Path probes (traceroute) stay in the tunnel: relayed, they would
-        // leave the PoP with a fresh TTL and show no hop.
+        // be answered by the remote instead of the hop where they expire.
         if u.is_probe() || !self.rules.matches(u.dst.ip(), u.dst.port()) {
-            return true;
+            return false;
         }
         let c = Captured {
             app: u.src,
             remote: u.dst,
             rt: self.classifier.classify(pkt).class == Class::Rt,
+            ttl: u.ttl,
             payload: u.payload.to_vec(),
         };
         if self.captured.try_send(c).is_err() {
             inc(&self.stats.dropped);
         }
-        false
+        true
+    }
+
+    /// A fragment of a UDP datagram: held until the datagram is whole, then
+    /// relayed, or its fragments released to the tunnel.
+    fn fragment(&self, pkt: &[u8]) -> Offer {
+        let Some(f) = parse_fragment(pkt) else {
+            return Offer::Tunnel;
+        };
+        let Ok(mut table) = self.defrag.lock() else {
+            return Offer::Tunnel;
+        };
+        let now = Instant::now();
+        table.retain(|_, p| now.duration_since(p.since) < DEFRAG_WAIT);
+        if !table.contains_key(&f.key) && table.len() >= DEFRAG_SLOTS {
+            // Full: this datagram goes as fragments, unrelayed.
+            return Offer::Tunnel;
+        }
+        let p = table.entry(f.key).or_insert_with(|| Partial {
+            since: now,
+            raw: Vec::new(),
+            data: Vec::new(),
+            have: Vec::new(),
+            header: None,
+            end: None,
+        });
+        let end = f.offset.saturating_add(f.data.len());
+        if end > MAX_UDP_PAYLOAD + 8 || p.raw.len() >= 64 {
+            table.remove(&f.key);
+            inc(&self.stats.dropped);
+            return Offer::Taken;
+        }
+        p.raw.push(pkt.to_vec());
+        if p.data.len() < end {
+            p.data.resize(end, 0);
+        }
+        if let Some(dst) = p.data.get_mut(f.offset..end) {
+            dst.copy_from_slice(f.data);
+        }
+        p.have.push((f.offset, end));
+        if f.offset == 0 {
+            p.header = Some(f.header.to_vec());
+        }
+        if !f.more {
+            p.end = Some(end);
+        }
+        if !p.complete() {
+            return Offer::Taken;
+        }
+        let Some(p) = table.remove(&f.key) else {
+            return Offer::Taken;
+        };
+        drop(table);
+        let (Some(header), Some(end)) = (p.header, p.end) else {
+            return Offer::Taken;
+        };
+        let mut whole = vec![0u8; header.len() + end];
+        let joined = join_fragments(
+            &header,
+            f.key.proto,
+            p.data.get(..end).unwrap_or_default(),
+            &mut whole,
+        )
+        .and_then(|n| whole.get(..n));
+        match joined {
+            Some(w) if self.capture(w) => {
+                inc(&self.stats.reassembled);
+                Offer::Taken
+            }
+            _ => Offer::Release(p.raw),
+        }
+    }
+
+    /// The next packet for the tunnel, from what was read into `buf`.
+    fn pass(&self, buf: &mut [u8], n: usize) -> Option<usize> {
+        match self.offer(buf.get(..n).unwrap_or_default()) {
+            Offer::Tunnel => Some(n),
+            Offer::Taken => None,
+            Offer::Release(frags) => {
+                if let Ok(mut q) = self.released.lock() {
+                    q.extend(frags);
+                }
+                self.next_released(buf)
+            }
+        }
+    }
+
+    fn next_released(&self, buf: &mut [u8]) -> Option<usize> {
+        let p = self.released.lock().ok()?.pop_front()?;
+        let dst = buf.get_mut(..p.len())?;
+        dst.copy_from_slice(&p);
+        Some(p.len())
     }
 }
 
 impl<T: PacketDevice> PacketDevice for UdpSplit<T> {
     async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if let Some(n) = self.next_released(buf) {
+                return Ok(n);
+            }
             let n = self.inner.recv(buf).await?;
-            if self.offer(buf.get(..n).unwrap_or_default()) {
+            if let Some(n) = self.pass(buf, n) {
                 return Ok(n);
             }
         }
@@ -245,8 +505,11 @@ impl<T: PacketDevice> PacketDevice for UdpSplit<T> {
 
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if let Some(n) = self.next_released(buf) {
+                return Ok(n);
+            }
             let n = self.inner.try_recv(buf)?;
-            if self.offer(buf.get(..n).unwrap_or_default()) {
+            if let Some(n) = self.pass(buf, n) {
                 return Ok(n);
             }
         }
@@ -266,6 +529,7 @@ struct ClientFlow {
     /// Next sequence number going up.
     seq: u16,
     restore: Option<Box<Restore>>,
+    joiner: Joiner,
 }
 
 /// Client end: relay what [`UdpSplit`] takes through `driver`, and write
@@ -285,7 +549,12 @@ pub async fn run_client<T: PacketDevice>(
     // Flows with datagrams held for order.
     let mut holding: HashSet<u32> = HashSet::new();
     let mut next_flow = 1u32;
-    let mut buf = vec![0u8; BUF];
+    let mut down_out = DownOut {
+        whole: vec![0u8; BUF],
+        frag: vec![0u8; BUF],
+        mtu: cfg.mtu,
+        id: 0,
+    };
     let mut ready: Vec<Datagram> = Vec::new();
     let mut sweep = tokio::time::interval(sweep_every(cfg.idle));
     loop {
@@ -310,22 +579,20 @@ pub async fn run_client<T: PacketDevice>(
                         let f = next_flow;
                         next_flow = next_flow.wrapping_add(1);
                         by_app.insert(c.app, f);
-                        flows.insert(f, ClientFlow { app: c.app, last: now, seq: 0, restore: None });
+                        flows.insert(f, ClientFlow { app: c.app, last: now, seq: 0, restore: None, joiner: Joiner::default() });
                         inc(&stats.flows);
                         f
                     }
                 };
                 let Some(f) = flows.get_mut(&flow) else { continue };
                 f.last = now;
-                let seq = f.seq;
-                f.seq = f.seq.wrapping_add(1);
                 let mode = match (c.rt, cfg.stripe) {
                     (true, _) => Mode::Rt,
                     (false, true) => Mode::Stripe,
                     (false, false) => Mode::Bulk,
                 };
-                let d = Datagram { flow, remote: c.remote, mode, seq, payload: c.payload };
-                if driver.send_datagram(d) {
+                let d = Datagram { flow, remote: c.remote, mode, seq: 0, ttl: c.ttl, part: Part::Whole, payload: c.payload };
+                if send_cut(&driver, d, &mut f.seq, &stats) {
                     inc(&stats.up);
                 } else {
                     inc(&stats.dropped);
@@ -340,13 +607,14 @@ pub async fn run_client<T: PacketDevice>(
                 };
                 f.last = Instant::now();
                 admit(&mut f.restore, cfg.reorder, us_since(origin), d, &mut ready, &stats);
+                f.joiner.join(&mut ready, &stats);
                 let app = f.app;
                 if f.restore.as_ref().is_some_and(|r| !r.is_empty()) {
                     holding.insert(flow);
                 } else {
                     holding.remove(&flow);
                 }
-                write_down(&mut ready, app, &*device, &mut buf, &stats).await;
+                write_down(&mut ready, app, &*device, &mut down_out, &stats).await;
             }
             () = until(origin, wake) => {
                 let now_us = us_since(origin);
@@ -357,11 +625,12 @@ pub async fn run_client<T: PacketDevice>(
                         continue;
                     };
                     expire(&mut f.restore, now_us, &mut ready, &stats);
+                    f.joiner.join(&mut ready, &stats);
                     if f.restore.as_ref().is_none_or(|r| r.is_empty()) {
                         holding.remove(&flow);
                     }
                     let app = f.app;
-                    write_down(&mut ready, app, &*device, &mut buf, &stats).await;
+                    write_down(&mut ready, app, &*device, &mut down_out, &stats).await;
                 }
             }
             _ = sweep.tick() => {
@@ -374,26 +643,55 @@ pub async fn run_client<T: PacketDevice>(
     }
 }
 
-/// Write the datagrams `ready` for the application at `app` as IP packets.
+/// Buffers of the client's writes to the device.
+#[derive(Debug)]
+struct DownOut {
+    whole: Vec<u8>,
+    frag: Vec<u8>,
+    mtu: usize,
+    /// Identification of the next fragmented datagram.
+    id: u32,
+}
+
+/// Write the datagrams `ready` for the application at `app` as IP packets,
+/// one TTL lower than they reached the PoP (the PoP is a hop), fragmented
+/// when larger than the device's MTU.
 async fn write_down<T: PacketDevice>(
     ready: &mut Vec<Datagram>,
     app: SocketAddr,
     device: &T,
-    buf: &mut [u8],
+    out: &mut DownOut,
     stats: &UdpStats,
 ) {
     for d in ready.drain(..) {
         let dscp = if d.mode == Mode::Rt { 46 } else { 0 };
-        let Some(n) = build_udp(d.remote, app, dscp, &d.payload, buf) else {
+        let ttl = d.ttl.saturating_sub(1).max(1);
+        let Some(n) = build_udp(d.remote, app, dscp, ttl, &d.payload, &mut out.whole) else {
             inc(&stats.dropped);
             continue;
         };
-        match device.send(buf.get(..n).unwrap_or_default()).await {
-            Ok(_) => inc(&stats.down),
-            Err(e) => {
+        let whole = out.whole.get(..n).unwrap_or_default();
+        if n > out.mtu {
+            out.id = out.id.wrapping_add(1);
+            inc(&stats.fragmented);
+        }
+        let mut i = 0;
+        let mut ok = true;
+        while let Some((len, more)) = fragment_ip(whole, out.mtu, out.id, i, &mut out.frag) {
+            if let Err(e) = device.send(out.frag.get(..len).unwrap_or_default()).await {
                 tracing::debug!(error = %e, "relayed datagram not written");
-                inc(&stats.dropped);
+                ok = false;
+                break;
             }
+            i += 1;
+            if !more {
+                break;
+            }
+        }
+        if ok && i > 0 {
+            inc(&stats.down);
+        } else {
+            inc(&stats.dropped);
         }
     }
 }
@@ -424,17 +722,23 @@ struct FlowShared {
     mode: AtomicU8,
 }
 
+/// A datagram for a flow's socket: remote, TTL, payload.
+type Outgoing = (SocketAddr, u8, Vec<u8>);
+/// Datagrams queued for one flow's socket.
+const FLOW_QUEUE: usize = 1024;
+
 #[derive(Debug)]
 struct PopFlow {
-    socket: Arc<UdpSocket>,
+    up: mpsc::Sender<Outgoing>,
     shared: Arc<FlowShared>,
-    reader: JoinHandle<()>,
+    task: JoinHandle<()>,
     restore: Option<Box<Restore>>,
+    joiner: Joiner,
 }
 
 impl Drop for PopFlow {
     fn drop(&mut self) {
-        self.reader.abort();
+        self.task.abort();
     }
 }
 
@@ -472,13 +776,14 @@ impl UdpEgress {
                 d = up.recv() => {
                     let Some(d) = d else { break };
                     let flow = d.flow;
-                    if !self.ensure(&d, &mut flows, &driver, ms()).await {
+                    if !self.ensure(&d, &mut flows, &driver, ms()) {
                         continue;
                     }
                     let Some(f) = flows.get_mut(&flow) else { continue };
                     f.shared.last.store(ms(), Ordering::Relaxed);
                     f.shared.mode.store(mode_byte(d.mode), Ordering::Relaxed);
                     admit(&mut f.restore, self.cfg.reorder, us_since(origin), d, &mut ready, &self.stats);
+                    f.joiner.join(&mut ready, &self.stats);
                     if f.restore.as_ref().is_some_and(|r| !r.is_empty()) {
                         holding.insert(flow);
                     } else {
@@ -495,6 +800,7 @@ impl UdpEgress {
                             continue;
                         };
                         expire(&mut f.restore, now_us, &mut ready, &self.stats);
+                        f.joiner.join(&mut ready, &self.stats);
                         if f.restore.as_ref().is_none_or(|r| r.is_empty()) {
                             holding.remove(&flow);
                         }
@@ -512,7 +818,7 @@ impl UdpEgress {
     }
 
     /// The flow of `d`, opened if new and the policy permits its remote.
-    async fn ensure(
+    fn ensure(
         &self,
         d: &Datagram,
         flows: &mut HashMap<u32, PopFlow>,
@@ -531,7 +837,7 @@ impl UdpEgress {
             inc(&self.stats.dropped);
             return false;
         }
-        match self.open(d.flow, d.remote, driver.clone(), now).await {
+        match self.open(d.flow, d.remote, driver.clone(), now) {
             Ok(f) => {
                 flows.insert(d.flow, f);
                 inc(&self.stats.flows);
@@ -545,9 +851,16 @@ impl UdpEgress {
         }
     }
 
-    /// Send what is ready of a flow to its remotes.
-    fn send_up(&self, f: &PopFlow, ready: &mut Vec<Datagram>) {
+    /// Hand what is ready of a flow to its socket's task, one TTL lower
+    /// than the application sent it: the PoP is a hop. Never waits.
+    fn send_up(&self, f: &mut PopFlow, ready: &mut Vec<Datagram>) {
         for d in ready.drain(..) {
+            let ttl = d.ttl.saturating_sub(1);
+            if ttl == 0 {
+                // Cannot happen with the probe bypass; a router would drop it.
+                inc(&self.stats.dropped);
+                continue;
+            }
             if !self.policy.permits(d.remote.ip(), d.remote.port()) {
                 tracing::debug!(remote = %d.remote, "UDP egress refused by policy");
                 inc(&self.stats.forbidden);
@@ -561,40 +874,33 @@ impl UdpEgress {
                 }
                 r.push_back(d.remote);
             }
-            // Never wait: a full socket buffer drops, as UDP does.
-            match f.socket.try_send_to(&d.payload, d.remote) {
-                Ok(_) => inc(&self.stats.up),
-                Err(e) => {
-                    tracing::trace!(error = %e, remote = %d.remote, "UDP egress send");
-                    inc(&self.stats.dropped);
-                }
+            // A full queue drops, as a full socket buffer would.
+            if f.up.try_send((d.remote, ttl, d.payload)).is_err() {
+                inc(&self.stats.dropped);
             }
         }
     }
 
-    async fn open(
+    /// Open a flow: its task opens the socket and does all the waiting, so
+    /// the relay loop makes no system call (opening a socket can take
+    /// milliseconds, when the kernel grows the process's descriptor table).
+    fn open(
         &self,
         flow: u32,
         first: SocketAddr,
         driver: DriverHandle,
         now: u64,
     ) -> io::Result<PopFlow> {
-        let any = match first.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        };
-        let socket = Arc::new(UdpSocket::bind(SocketAddr::new(any, 0)).await?);
-        // A fresh socket is not known writable until the reactor says so:
-        // without this, the flow's first datagram would be dropped.
-        socket.writable().await?;
+        let (up, queue) = mpsc::channel(FLOW_QUEUE);
         let shared = Arc::new(FlowShared {
             remotes: Mutex::new(VecDeque::new()),
             last: AtomicU64::new(now),
             mode: AtomicU8::new(0),
         });
-        let reader = tokio::spawn(read_flow(
+        let task = tokio::spawn(run_flow(
             flow,
-            Arc::clone(&socket),
+            first,
+            queue,
             Arc::clone(&shared),
             driver,
             Arc::clone(&self.stats),
@@ -602,28 +908,72 @@ impl UdpEgress {
             now,
         ));
         Ok(PopFlow {
-            socket,
+            up,
             shared,
-            reader,
+            task,
             restore: None,
+            joiner: Joiner::default(),
         })
     }
 }
 
-/// Relay what a flow's socket receives from the remotes it sent to.
-async fn read_flow(
+/// A flow's socket: sends what the relay queues, at the TTL it asks for,
+/// and relays what comes back from the remotes the flow sent to.
+#[allow(clippy::too_many_arguments)]
+async fn run_flow(
     flow: u32,
-    socket: Arc<UdpSocket>,
+    first: SocketAddr,
+    mut queue: mpsc::Receiver<Outgoing>,
     shared: Arc<FlowShared>,
     driver: DriverHandle,
     stats: Arc<UdpStats>,
     start: Instant,
     start_ms: u64,
 ) {
-    let mut buf = vec![0u8; BUF];
+    // Room for the largest datagram, never written to before it is read
+    // into: a flow costs its pages only once it receives large datagrams.
+    let any = match first.ip() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let socket = match UdpSocket::bind(SocketAddr::new(any, 0)).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(error = %e, flow, "UDP egress socket");
+            inc(&stats.dropped);
+            return;
+        }
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(BUF);
     let mut seq = 0u16;
+    let mut ttl = DEFAULT_TTL;
     loop {
-        let (n, from) = match socket.recv_from(&mut buf).await {
+        let got = tokio::select! {
+            out = queue.recv() => {
+                let Some((remote, want, payload)) = out else { return };
+                if want != ttl {
+                    let sock = socket2::SockRef::from(&socket);
+                    let set = match remote {
+                        SocketAddr::V4(_) => sock.set_ttl_v4(u32::from(want)),
+                        SocketAddr::V6(_) => sock.set_unicast_hops_v6(u32::from(want)),
+                    };
+                    match set {
+                        Ok(()) => ttl = want,
+                        Err(e) => tracing::debug!(error = %e, "UDP egress TTL"),
+                    }
+                }
+                match socket.send_to(&payload, remote).await {
+                    Ok(_) => inc(&stats.up),
+                    Err(e) => {
+                        tracing::trace!(error = %e, %remote, "UDP egress send");
+                        inc(&stats.dropped);
+                    }
+                }
+                continue;
+            }
+            got = { buf.clear(); socket.recv_buf_from(&mut buf) } => got,
+        };
+        let (n, from) = match got {
             Ok(r) => r,
             // An ICMP error from an earlier send: the socket still works.
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
@@ -644,15 +994,20 @@ async fn read_flow(
         shared
             .last
             .store(start_ms.saturating_add(elapsed), Ordering::Relaxed);
+        let mode = mode_of(shared.mode.load(Ordering::Relaxed));
+        let payload = buf.get(..n).unwrap_or_default().to_vec();
+        buf.clear();
+        // The TTL it arrived with is not read: taken as the usual 64.
         let d = Datagram {
             flow,
             remote: from,
-            mode: mode_of(shared.mode.load(Ordering::Relaxed)),
-            seq,
-            payload: buf.get(..n).unwrap_or_default().to_vec(),
+            mode,
+            seq: 0,
+            ttl: DEFAULT_TTL,
+            part: Part::Whole,
+            payload,
         };
-        seq = seq.wrapping_add(1);
-        if driver.send_datagram(d) {
+        if send_cut(&driver, d, &mut seq, &stats) {
             inc(&stats.down);
         } else {
             inc(&stats.dropped);

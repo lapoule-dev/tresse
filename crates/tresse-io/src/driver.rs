@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
-use tresse_adapt::udp::{FRAME_OVERHEAD, Frame, Mode, decode_frame, encode_frame};
+use tresse_adapt::udp::{FRAME_OVERHEAD, Frame, Mode, Part, decode_frame, encode_frame};
 use tresse_adapt::{Classifier, Policy};
 use tresse_core::{
     Deliver, Delivery, Event, HOST_STASH, Instant, PathConfig, PathMeta, PathState, Role, Session,
@@ -188,11 +188,21 @@ pub struct Datagram {
     /// How the datagram crosses the paths; the peer learns it with the
     /// datagram.
     pub mode: Mode,
-    /// The flow's datagram number in this direction, for the receiver's
-    /// reorder buffer (striped flows).
+    /// The flow's frame number in this direction, for the receiver's
+    /// reorder buffer (striped flows) and to put a cut datagram together.
     pub seq: u16,
+    /// TTL (hop limit) of the datagram as it reached the relay (ADR 0017).
+    pub ttl: u8,
+    /// Which piece of a datagram larger than [`MAX_PIECE`] this is.
+    pub part: Part,
+    /// At most [`MAX_PIECE`] bytes.
     pub payload: Vec<u8>,
 }
+
+/// Largest payload of one [`Datagram`]: its frame stays within
+/// [`crate::streams::MAX_FRAMES`], so a relayed datagram is no larger on
+/// the paths than a tunnel packet. Larger datagrams go in several pieces.
+pub const MAX_PIECE: usize = crate::streams::MAX_FRAMES - FRAME_OVERHEAD;
 
 impl DriverHandle {
     async fn ask<T>(&self, f: impl FnOnce(oneshot::Sender<T>) -> Command) -> io::Result<T> {
@@ -523,11 +533,17 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             self.stats.datagrams_dropped += 1;
             return;
         };
+        if d.payload.len() > MAX_PIECE {
+            self.stats.datagrams_dropped += 1;
+            return;
+        }
         let f = Frame {
             flow: d.flow,
             remote: d.remote,
             mode: d.mode,
             seq: d.seq,
+            ttl: d.ttl,
+            part: d.part,
             payload: &d.payload,
         };
         let Some(n) = encode_frame(&f, frame) else {
@@ -587,6 +603,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             remote: f.remote,
             mode: f.mode,
             seq: f.seq,
+            ttl: f.ttl,
+            part: f.part,
             payload: f.payload.to_vec(),
         };
         if out.try_send(d).is_ok() {

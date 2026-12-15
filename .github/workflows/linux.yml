@@ -111,11 +111,11 @@ jobs:
       - name: Split TCP proxy, user-space capture (the iOS code path)
         run: sudo -E tests/e2e/proxy.sh target/release wireguard user
       - name: UDP relay under load (release)
-        run: cargo test --release -p tresse-proxy --test load -- --nocapture --include-ignored
-      - name: ping and traceroute with the UDP relay and the TCP proxy on
+        run: cargo test --release -p tresse-proxy --test load -- --nocapture --include-ignored --test-threads 1
+      - name: ICMP, UDP and TCP over IPv4 and IPv6, relay and proxy on
         run: |
-          sudo -E tests/e2e/probes.sh target/release wireguard tproxy
-          sudo -E tests/e2e/probes.sh target/release wireguard user
+          sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard tproxy
+          sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard user
 
   # Test bench and gate B (roadmap PR 9): every scenario in every mode under
   # netem; the report goes to the job summary and as an artifact.

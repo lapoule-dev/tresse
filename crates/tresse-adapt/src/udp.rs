@@ -4,32 +4,101 @@
 //!   from the TUN device: addresses, ports, DSCP and payload.
 //! - [`build_udp`] writes the reverse packet, with the IPv4 header checksum
 //!   and the UDP checksum, to hand back to the TUN device.
-//! - [`encode_frame`] and [`decode_frame`] carry one datagram between the
-//!   client and the PoP:
-//!   `[flow u32][kind u8][seq u16][ip 4 or 16][port u16][payload]`.
+//! - [`encode_frame`] and [`decode_frame`] carry one datagram, or one
+//!   piece of it, between the client and the PoP:
+//!   `[flow u32][kind u8][seq u16][ttl u8][ip 4 or 16][port u16][payload]`.
 //!   The address is the remote end: the destination going up, the source
-//!   coming down. The kind is the address family (4 or 6) in its low bits
-//!   and the [`Mode`] in its high bits: the PoP sends replies in the mode
-//!   the client chose. `seq` numbers the flow's datagrams in each
-//!   direction, for the receiver's reorder buffer (ADR 0016).
+//!   coming down. The kind is the address family (4 or 6) in its low bits,
+//!   the [`Part`] in bits 4 and 5 and the [`Mode`] in bits 6 and 7: the
+//!   PoP sends replies in the mode the client chose. `seq` numbers the
+//!   flow's frames in each direction, for the receiver's reorder buffer
+//!   (ADR 0016). `ttl` is the datagram's TTL (hop limit) as it reached the
+//!   relay: the other end sends it on one lower, so the relay counts as
+//!   one hop, as a router would (ADR 0017).
+//! - [`parse_fragment`] reads an IPv4 or IPv6 fragment, and
+//!   [`fragment_ip`] cuts an IP packet into fragments that fit an MTU: a
+//!   datagram larger than the tunnel's MTU is put back together before it
+//!   is relayed, and cut again on its way out (ADR 0017).
 //!
-//! Fragments and IPv6 extension headers are not parsed: such packets are
-//! left to the regular tunnel.
+//! IPv6 extension headers other than one fragment header are not parsed:
+//! such packets are left to the regular tunnel.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 const PROTO_UDP: u8 = 17;
-const TTL: u8 = 64;
+/// TTL of the packets the relay writes when the TTL they arrived with is
+/// unknown.
+pub const DEFAULT_TTL: u8 = 64;
 const UDP_HEADER: usize = 8;
 const V4_HEADER: usize = 20;
 const V6_HEADER: usize = 40;
 
 /// Largest overhead of a relay frame over its payload (IPv6 remote).
-pub const FRAME_OVERHEAD: usize = 4 + 1 + 2 + 16 + 2;
+pub const FRAME_OVERHEAD: usize = 4 + 1 + 2 + 1 + 16 + 2;
+/// Largest UDP payload (IPv4: 65 535 less 28 bytes of headers).
+pub const MAX_UDP_PAYLOAD: usize = 65_507;
 
 const RT_BIT: u8 = 0x80;
 const STRIPE_BIT: u8 = 0x40;
+const MODE: u8 = 0xc0;
+/// More pieces of the same datagram follow this one.
+const MORE_BIT: u8 = 0x20;
+/// This piece continues the datagram of the previous frame.
+const CONT_BIT: u8 = 0x10;
 const FAMILY: u8 = 0x0f;
+const PROTO_FRAGMENT: u8 = 44;
+const FRAG_HEADER: usize = 8;
+
+/// Which piece of a datagram a frame carries: a datagram larger than one
+/// frame is cut into consecutive frames (consecutive `seq`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Part {
+    #[default]
+    Whole,
+    First,
+    Middle,
+    Last,
+}
+
+impl Part {
+    fn bits(self) -> u8 {
+        match self {
+            Part::Whole => 0,
+            Part::First => MORE_BIT,
+            Part::Middle => MORE_BIT | CONT_BIT,
+            Part::Last => CONT_BIT,
+        }
+    }
+
+    fn of(kind: u8) -> Part {
+        match (kind & MORE_BIT != 0, kind & CONT_BIT != 0) {
+            (false, false) => Part::Whole,
+            (true, false) => Part::First,
+            (true, true) => Part::Middle,
+            (false, true) => Part::Last,
+        }
+    }
+
+    /// Whether a datagram starts with this piece.
+    pub fn starts(self) -> bool {
+        matches!(self, Part::Whole | Part::First)
+    }
+
+    /// Whether a datagram ends with this piece.
+    pub fn ends(self) -> bool {
+        matches!(self, Part::Whole | Part::Last)
+    }
+
+    /// The part of piece `i` of `n`.
+    pub fn nth(i: usize, n: usize) -> Part {
+        match (i == 0, i + 1 >= n) {
+            (true, true) => Part::Whole,
+            (true, false) => Part::First,
+            (false, false) => Part::Middle,
+            (false, true) => Part::Last,
+        }
+    }
+}
 
 /// How a relayed flow crosses the paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,8 +119,11 @@ pub struct Frame<'a> {
     pub flow: u32,
     pub remote: SocketAddr,
     pub mode: Mode,
-    /// The flow's datagram number in this direction.
+    /// The flow's frame number in this direction.
     pub seq: u16,
+    /// TTL (hop limit) of the datagram as it reached the relay.
+    pub ttl: u8,
+    pub part: Part,
     pub payload: &'a [u8],
 }
 
@@ -185,6 +257,7 @@ pub fn build_udp(
     src: SocketAddr,
     dst: SocketAddr,
     dscp: u8,
+    ttl: u8,
     payload: &[u8],
     out: &mut [u8],
 ) -> Option<usize> {
@@ -200,7 +273,7 @@ pub fn build_udp(
             h[2..4].copy_from_slice(&total.to_be_bytes());
             // Identification 0, don't fragment.
             h[6] = 0x40;
-            h[8] = TTL;
+            h[8] = ttl;
             h[9] = PROTO_UDP;
             h[12..16].copy_from_slice(&s.octets());
             h[16..20].copy_from_slice(&d.octets());
@@ -218,7 +291,7 @@ pub fn build_udp(
             h[0..2].copy_from_slice(&vtc.to_be_bytes());
             h[4..6].copy_from_slice(&ulen16.to_be_bytes());
             h[6] = PROTO_UDP;
-            h[7] = TTL;
+            h[7] = ttl;
             h[8..24].copy_from_slice(&s.octets());
             h[24..40].copy_from_slice(&d.octets());
             put(out, 0, &h)?;
@@ -244,25 +317,195 @@ pub fn build_udp(
     Some(ip_len + ulen)
 }
 
+/// The datagram an IP fragment belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FragKey {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub id: u32,
+    /// Protocol of the datagram (17 for UDP).
+    pub proto: u8,
+}
+
+/// One IPv4 or IPv6 fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fragment<'a> {
+    pub key: FragKey,
+    /// Offset of `data` in the datagram, in bytes.
+    pub offset: usize,
+    /// More fragments follow.
+    pub more: bool,
+    /// The fixed IP header (IPv4 with its options; IPv6 without the
+    /// fragment header): the start of the reassembled packet.
+    pub header: &'a [u8],
+    pub data: &'a [u8],
+}
+
+/// Reads `pkt` as a fragment, or `None` when it is a whole packet or not
+/// IP. An IPv6 fragment is read only when its fragment header comes right
+/// after the fixed header.
+pub fn parse_fragment(pkt: &[u8]) -> Option<Fragment<'_>> {
+    let first = *pkt.first()?;
+    match first >> 4 {
+        4 => {
+            let ihl = usize::from(first & 0x0f) * 4;
+            let frag = be16(pkt, 6)?;
+            if ihl < V4_HEADER || frag & 0x3fff == 0 {
+                return None;
+            }
+            let total = usize::from(be16(pkt, 2)?);
+            let pkt = pkt.get(..total)?;
+            Some(Fragment {
+                key: FragKey {
+                    src: IpAddr::V4(v4(pkt.get(12..16)?)?),
+                    dst: IpAddr::V4(v4(pkt.get(16..20)?)?),
+                    id: u32::from(be16(pkt, 4)?),
+                    proto: *pkt.get(9)?,
+                },
+                offset: usize::from(frag & 0x1fff) * 8,
+                more: frag & 0x2000 != 0,
+                header: pkt.get(..ihl)?,
+                data: pkt.get(ihl..)?,
+            })
+        }
+        6 => {
+            if *pkt.get(6)? != PROTO_FRAGMENT {
+                return None;
+            }
+            let len = usize::from(be16(pkt, 4)?);
+            let pkt = pkt.get(..V6_HEADER.checked_add(len)?)?;
+            let f = pkt.get(V6_HEADER..V6_HEADER + FRAG_HEADER)?;
+            let off = be16(f, 2)?;
+            Some(Fragment {
+                key: FragKey {
+                    src: IpAddr::V6(v6(pkt.get(8..24)?)?),
+                    dst: IpAddr::V6(v6(pkt.get(24..40)?)?),
+                    id: u32::from_be_bytes(f.get(4..8)?.try_into().ok()?),
+                    proto: *f.first()?,
+                },
+                offset: usize::from(off & 0xfff8),
+                more: off & 1 != 0,
+                header: pkt.get(..V6_HEADER)?,
+                data: pkt.get(V6_HEADER + FRAG_HEADER..)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Writes into `out` the whole packet of a reassembled datagram: `header`
+/// (of its first fragment, [`Fragment::header`]) and its `data`. Returns
+/// its length; `None` when it would exceed an IP packet or `out`.
+pub fn join_fragments(header: &[u8], proto: u8, data: &[u8], out: &mut [u8]) -> Option<usize> {
+    let hl = header.len();
+    let total = hl.checked_add(data.len())?;
+    put(out, 0, header)?;
+    put(out, hl, data)?;
+    match header.first()? >> 4 {
+        4 => {
+            let t = u16::try_from(total).ok()?;
+            put(out, 2, &t.to_be_bytes())?;
+            put(out, 6, &[0, 0])?;
+            put(out, 10, &[0, 0])?;
+            let c = fold(sum(0, out.get(..hl)?));
+            put(out, 10, &c.to_be_bytes())?;
+        }
+        6 => {
+            let l = u16::try_from(data.len()).ok()?;
+            put(out, 4, &l.to_be_bytes())?;
+            put(out, 6, &[proto])?;
+        }
+        _ => return None,
+    }
+    Some(total)
+}
+
+/// Writes into `out` fragment `index` of the whole IP packet `pkt` cut to
+/// fit `mtu`, with identification `id`. Returns its length and whether
+/// more fragments follow; `None` past the last one. A packet that fits is
+/// its own only fragment.
+pub fn fragment_ip(
+    pkt: &[u8],
+    mtu: usize,
+    id: u32,
+    index: usize,
+    out: &mut [u8],
+) -> Option<(usize, bool)> {
+    if pkt.len() <= mtu {
+        if index > 0 {
+            return None;
+        }
+        put(out, 0, pkt)?;
+        return Some((pkt.len(), false));
+    }
+    let first = *pkt.first()?;
+    let (hl, per) = match first >> 4 {
+        4 => {
+            let ihl = usize::from(first & 0x0f) * 4;
+            (ihl, mtu.checked_sub(ihl)? & !7)
+        }
+        6 => (V6_HEADER, mtu.checked_sub(V6_HEADER + FRAG_HEADER)? & !7),
+        _ => return None,
+    };
+    if per == 0 {
+        return None;
+    }
+    let data = pkt.get(hl..)?;
+    let offset = index.checked_mul(per)?;
+    if offset >= data.len() {
+        return None;
+    }
+    let end = offset.saturating_add(per).min(data.len());
+    let chunk = data.get(offset..end)?;
+    let more = end < data.len();
+    if first >> 4 == 4 {
+        put(out, 0, pkt.get(..hl)?)?;
+        let total = u16::try_from(hl + chunk.len()).ok()?;
+        put(out, 2, &total.to_be_bytes())?;
+        put(out, 4, &(id as u16).to_be_bytes())?;
+        let frag = u16::try_from(offset / 8).ok()? | if more { 0x2000 } else { 0 };
+        put(out, 6, &frag.to_be_bytes())?;
+        put(out, 10, &[0, 0])?;
+        let c = fold(sum(0, out.get(..hl)?));
+        put(out, 10, &c.to_be_bytes())?;
+        put(out, hl, chunk)?;
+        Some((hl + chunk.len(), more))
+    } else {
+        put(out, 0, pkt.get(..V6_HEADER)?)?;
+        let len = u16::try_from(FRAG_HEADER + chunk.len()).ok()?;
+        put(out, 4, &len.to_be_bytes())?;
+        put(out, 6, &[PROTO_FRAGMENT])?;
+        let off = u16::try_from(offset).ok()? | u16::from(more);
+        let mut f = [0u8; FRAG_HEADER];
+        f[0] = *pkt.get(6)?;
+        f[2..4].copy_from_slice(&off.to_be_bytes());
+        f[4..8].copy_from_slice(&id.to_be_bytes());
+        put(out, V6_HEADER, &f)?;
+        put(out, V6_HEADER + FRAG_HEADER, chunk)?;
+        Some((V6_HEADER + FRAG_HEADER + chunk.len(), more))
+    }
+}
+
 /// Writes a relay frame into `out` and returns its length.
 pub fn encode_frame(f: &Frame<'_>, out: &mut [u8]) -> Option<usize> {
     let mode = match f.mode {
         Mode::Bulk => 0,
         Mode::Stripe => STRIPE_BIT,
         Mode::Rt => RT_BIT,
-    };
+    } | f.part.bits();
     put(out, 0, &f.flow.to_be_bytes())?;
     put(out, 5, &f.seq.to_be_bytes())?;
+    put(out, 7, &[f.ttl])?;
     let at = match f.remote.ip() {
         IpAddr::V4(a) => {
             put(out, 4, &[4 | mode])?;
-            put(out, 7, &a.octets())?;
-            11
+            put(out, 8, &a.octets())?;
+            12
         }
         IpAddr::V6(a) => {
             put(out, 4, &[6 | mode])?;
-            put(out, 7, &a.octets())?;
-            23
+            put(out, 8, &a.octets())?;
+            24
         }
     };
     put(out, at, &f.remote.port().to_be_bytes())?;
@@ -274,16 +517,17 @@ pub fn encode_frame(f: &Frame<'_>, out: &mut [u8]) -> Option<usize> {
 pub fn decode_frame(frame: &[u8]) -> Option<Frame<'_>> {
     let flow = u32::from_be_bytes(frame.get(..4)?.try_into().ok()?);
     let kind = *frame.get(4)?;
-    let mode = match kind & !FAMILY {
+    let mode = match kind & MODE {
         0 => Mode::Bulk,
         STRIPE_BIT => Mode::Stripe,
         RT_BIT => Mode::Rt,
         _ => return None,
     };
     let seq = be16(frame, 5)?;
+    let ttl = *frame.get(7)?;
     let (ip, at) = match kind & FAMILY {
-        4 => (IpAddr::V4(v4(frame.get(7..11)?)?), 11),
-        6 => (IpAddr::V6(v6(frame.get(7..23)?)?), 23),
+        4 => (IpAddr::V4(v4(frame.get(8..12)?)?), 12),
+        6 => (IpAddr::V6(v6(frame.get(8..24)?)?), 24),
         _ => return None,
     };
     let port = be16(frame, at)?;
@@ -292,6 +536,8 @@ pub fn decode_frame(frame: &[u8]) -> Option<Frame<'_>> {
         remote: SocketAddr::new(ip, port),
         mode,
         seq,
+        ttl,
+        part: Part::of(kind),
         payload: frame.get(at + 2..)?,
     })
 }
@@ -299,8 +545,11 @@ pub fn decode_frame(frame: &[u8]) -> Option<Frame<'_>> {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
+    extern crate std;
     use super::*;
     use proptest::prelude::*;
+    use std::vec;
+    use std::vec::Vec;
 
     fn a4(s: [u8; 4], p: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::from(s)), p)
@@ -319,7 +568,7 @@ mod tests {
         let src = a4([10, 0, 0, 2], 40000);
         let dst = a4([142, 250, 1, 1], 3478);
         let mut out = [0u8; 128];
-        let n = build_udp(src, dst, 46, b"odd payload", &mut out).unwrap();
+        let n = build_udp(src, dst, 46, DEFAULT_TTL, b"odd payload", &mut out).unwrap();
         let pkt = &out[..n];
         assert_eq!(fold(sum(0, &pkt[..20])), 0, "IPv4 header checksum");
         let mut pseudo = sum(0, &pkt[12..20]);
@@ -330,7 +579,7 @@ mod tests {
             (p.src, p.dst, p.dscp, p.payload),
             (src, dst, 46, &b"odd payload"[..])
         );
-        assert_eq!(p.ttl, TTL);
+        assert_eq!(p.ttl, DEFAULT_TTL);
         assert!(!p.is_probe());
         let mut probe = pkt.to_vec();
         probe[8] = 3;
@@ -348,7 +597,7 @@ mod tests {
             443,
         );
         let mut out = [0u8; 128];
-        let n = build_udp(src, dst, 0, b"quic", &mut out).unwrap();
+        let n = build_udp(src, dst, 0, DEFAULT_TTL, b"quic", &mut out).unwrap();
         let pkt = &out[..n];
         let mut pseudo = sum(0, &pkt[8..40]);
         pseudo += 17 + (n as u32 - 40);
@@ -359,15 +608,24 @@ mod tests {
     #[test]
     fn fragments_and_mixed_families_are_refused() {
         let mut out = [0u8; 64];
-        let n = build_udp(a4([1, 2, 3, 4], 1), a4([5, 6, 7, 8], 2), 0, b"x", &mut out).unwrap();
+        let n = build_udp(
+            a4([1, 2, 3, 4], 1),
+            a4([5, 6, 7, 8], 2),
+            0,
+            64,
+            b"x",
+            &mut out,
+        )
+        .unwrap();
         out[6] |= 0x20; // more fragments
         assert!(parse_udp(&out[..n]).is_none());
-        assert!(build_udp(a4([1, 2, 3, 4], 1), a6([0; 16], 2), 0, b"x", &mut out).is_none());
+        assert!(build_udp(a4([1, 2, 3, 4], 1), a6([0; 16], 2), 0, 64, b"x", &mut out).is_none());
         assert!(
             build_udp(
                 a4([1, 2, 3, 4], 1),
                 a4([5, 6, 7, 8], 2),
                 0,
+                64,
                 &[0; 64],
                 &mut out
             )
@@ -378,26 +636,36 @@ mod tests {
     #[test]
     fn tcp_is_not_udp() {
         let mut out = [0u8; 64];
-        let n = build_udp(a4([1, 2, 3, 4], 1), a4([5, 6, 7, 8], 2), 0, b"x", &mut out).unwrap();
+        let n = build_udp(
+            a4([1, 2, 3, 4], 1),
+            a4([5, 6, 7, 8], 2),
+            0,
+            64,
+            b"x",
+            &mut out,
+        )
+        .unwrap();
         out[9] = 6;
         assert!(parse_udp(&out[..n]).is_none());
     }
 
     proptest! {
         #[test]
-        fn frames_round_trip(flow: u32, v6addr: bool, m in 0u8..3, seq: u16, ip: [u8; 16], port: u16,
+        fn frames_round_trip(flow: u32, v6addr: bool, m in 0u8..3, seq: u16, ttl: u8, pt in 0usize..4,
+                             ip: [u8; 16], port: u16,
                              payload in proptest::collection::vec(any::<u8>(), 0..300)) {
             let remote = if v6addr { a6(ip, port) } else { a4([ip[0], ip[1], ip[2], ip[3]], port) };
             let mut out = [0u8; 400];
             let mode = [Mode::Bulk, Mode::Stripe, Mode::Rt][usize::from(m)];
-            let f = Frame { flow, remote, mode, seq, payload: &payload };
+            let part = [Part::Whole, Part::First, Part::Middle, Part::Last][pt];
+            let f = Frame { flow, remote, mode, seq, ttl, part, payload: &payload };
             let n = encode_frame(&f, &mut out).unwrap();
             prop_assert!(n <= payload.len() + FRAME_OVERHEAD);
             prop_assert_eq!(decode_frame(&out[..n]).unwrap(), f);
         }
 
         #[test]
-        fn packets_round_trip(v6addr: bool, s: [u8; 16], d: [u8; 16], sp: u16, dp: u16, dscp in 0u8..64,
+        fn packets_round_trip(v6addr: bool, s: [u8; 16], d: [u8; 16], sp: u16, dp: u16, dscp in 0u8..64, ttl: u8,
                               payload in proptest::collection::vec(any::<u8>(), 0..300)) {
             let (src, dst) = if v6addr {
                 (a6(s, sp), a6(d, dp))
@@ -405,15 +673,74 @@ mod tests {
                 (a4([s[0], s[1], s[2], s[3]], sp), a4([d[0], d[1], d[2], d[3]], dp))
             };
             let mut out = [0u8; 400];
-            let n = build_udp(src, dst, dscp, &payload, &mut out).unwrap();
+            let n = build_udp(src, dst, dscp, ttl, &payload, &mut out).unwrap();
             let p = parse_udp(&out[..n]).unwrap();
-            prop_assert_eq!((p.src, p.dst, p.dscp, p.payload), (src, dst, dscp, &payload[..]));
+            prop_assert_eq!((p.src, p.dst, p.dscp, p.ttl, p.payload), (src, dst, dscp, ttl, &payload[..]));
+        }
+
+        /// Cut a datagram into fragments, read them back in any order, put
+        /// it together: the same packet, with valid checksums.
+        #[test]
+        fn fragments_round_trip(v6addr: bool, mtu in 100usize..1500, id: u32, rot: usize,
+                                payload in proptest::collection::vec(any::<u8>(), 0..5000)) {
+            let (src, dst) = if v6addr {
+                (a6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 5000),
+                 a6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9], 443))
+            } else {
+                (a4([10, 0, 0, 2], 5000), a4([192, 0, 2, 9], 443))
+            };
+            let mut whole = vec![0u8; 6000];
+            let n = build_udp(src, dst, 0, 64, &payload, &mut whole).unwrap();
+            let whole = &whole[..n];
+            let mut frags = Vec::new();
+            let mut out = [0u8; 1600];
+            let mut i = 0;
+            while let Some((len, more)) = fragment_ip(whole, mtu, id, i, &mut out) {
+                prop_assert!(len <= mtu);
+                frags.push(out[..len].to_vec());
+                i += 1;
+                if !more { break; }
+            }
+            if whole.len() <= mtu {
+                prop_assert_eq!(frags.len(), 1);
+                prop_assert_eq!(&frags[0][..], whole);
+                return Ok(());
+            }
+            if !v6addr {
+                for f in &frags {
+                    prop_assert_eq!(fold(sum(0, &f[..20])), 0, "fragment header checksum");
+                }
+            }
+            let k = frags.len();
+            frags.rotate_left(rot % k);
+            let mut data = vec![0u8; whole.len()];
+            let mut header = Vec::new();
+            let mut end = 0;
+            for f in &frags {
+                let p = parse_fragment(f).unwrap();
+                prop_assert_eq!(p.key.id, if v6addr { id } else { u32::from(id as u16) });
+                prop_assert_eq!(p.key.proto, 17);
+                prop_assert!(parse_udp(f).is_none());
+                data[p.offset..p.offset + p.data.len()].copy_from_slice(p.data);
+                if p.offset == 0 { header = p.header.to_vec(); }
+                if !p.more { end = p.offset + p.data.len(); }
+            }
+            let mut back = vec![0u8; 6000];
+            let m = join_fragments(&header, 17, &data[..end], &mut back).unwrap();
+            let p = parse_udp(&back[..m]).unwrap();
+            prop_assert_eq!((p.src, p.dst, p.payload), (src, dst, &payload[..]));
+            if !v6addr {
+                prop_assert_eq!(fold(sum(0, &back[..20])), 0, "joined header checksum");
+            }
         }
 
         #[test]
         fn garbage_never_panics(b in proptest::collection::vec(any::<u8>(), 0..200)) {
             let _ = parse_udp(&b);
             let _ = decode_frame(&b);
+            let _ = parse_fragment(&b);
+            let mut out = [0u8; 300];
+            let _ = fragment_ip(&b, 68, 1, 1, &mut out);
         }
     }
 }

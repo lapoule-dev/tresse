@@ -1,6 +1,7 @@
 //! Load on the UDP relay (ADR 0014): many flows at once, one flow at full
 //! rate, the flow table's bound and expiry. Two drivers on loopback, one
-//! path. Measured in release only (CI runs it so): an unoptimised build
+//! path. Measured in release only, one test at a time (CI runs it so: the
+//! overload test would starve the others): an unoptimised build
 //! measures the compiler, not the relay.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -146,6 +147,9 @@ async fn echo(
     seen: Arc<std::sync::Mutex<BTreeSet<SocketAddr>>>,
 ) -> SocketAddr {
     let s = UdpSocket::bind(LOCAL).await.unwrap();
+    // Room for bursts: what this test measures is the relay, not how fast
+    // the test's own server is scheduled.
+    let _ = socket2::SockRef::from(&s).set_recv_buffer_size(8 << 20);
     let addr = s.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
@@ -165,7 +169,7 @@ fn app(port: u16) -> SocketAddr {
 
 fn packet(from: SocketAddr, to: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let mut buf = [0u8; 2048];
-    let n = build_udp(from, to, 0, payload, &mut buf).unwrap();
+    let n = build_udp(from, to, 0, 64, payload, &mut buf).unwrap();
     buf[..n].to_vec()
 }
 
@@ -232,10 +236,28 @@ async fn many_flows_at_once_each_reply_finds_its_socket() {
         s.client.dropped.load(Ordering::Relaxed),
         s.pop.dropped.load(Ordering::Relaxed),
     );
+    for (who, h) in [("client", &s.handles.0), ("PoP", &s.handles.1)] {
+        let d = h.stats().await.unwrap();
+        println!(
+            "{who} driver: datagrams tx {} rx {} dropped {}, udp tx {} rx {} dropped {}, congested {}, send dropped {}",
+            d.datagrams_tx,
+            d.datagrams_rx,
+            d.datagrams_dropped,
+            d.udp_tx,
+            d.udp_rx,
+            d.udp_dropped,
+            d.congested,
+            d.send_dropped
+        );
+    }
     assert_eq!(misrouted, 0);
     assert_eq!(got.len(), usize::from(FLOWS), "every flow heard back");
     assert_eq!(public, usize::from(FLOWS), "one public address per flow");
     assert_eq!(s.pop.flows.load(Ordering::Relaxed), u64::from(FLOWS));
+    // A burst of 256 new flows may overflow a queue for a few datagrams,
+    // as it would a NIC's.
+    let left = s.pop.up.load(Ordering::Relaxed);
+    assert!(left * 100 >= total * 99, "{left} of {total} left the PoP");
     assert!(
         replies as u64 * 100 >= total * 99,
         "{replies} replies of {total}"

@@ -251,7 +251,7 @@ async fn run(stripe: bool) -> (Run, Setup) {
             _ = tick.tick() => {
                 let mut payload = vec![0u8; LEN];
                 payload[..4].copy_from_slice(&sent.to_be_bytes());
-                let n = build_udp(app, server_addr, 0, &payload, &mut buf).unwrap();
+                let n = build_udp(app, server_addr, 0, 64, &payload, &mut buf).unwrap();
                 if s.apps.tx.try_send(buf[..n].to_vec()).is_ok() {
                     sent += 1;
                 }

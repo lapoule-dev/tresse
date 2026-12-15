@@ -101,6 +101,15 @@ impl<T, const N: usize> Reorder<T, N> {
         }
     }
 
+    /// A buffer whose first item is number `first`: what arrives before it
+    /// waits for it. Without this the first arrival sets the order, and an
+    /// earlier item overtaken on another path counts as late.
+    pub fn starting_at(bounds: WaitBounds, first: u16) -> Self {
+        let mut r = Self::new(bounds);
+        r.next = Some(first);
+        r
+    }
+
     pub fn stats(&self) -> ReorderStats {
         self.stats
     }
@@ -293,6 +302,15 @@ mod tests {
     }
 
     extern crate std;
+
+    #[test]
+    fn a_known_start_holds_what_overtook_it() {
+        let mut r: Reorder<u16, 8> = Reorder::starting_at(WaitBounds::default(), 0);
+        assert_eq!(r.push(0, 1, 1), None, "1 waits for 0");
+        assert_eq!(r.push(100, 0, 0), Some(0));
+        assert_eq!(r.pop(100), Some(1));
+        assert_eq!(r.stats().late, 0);
+    }
 
     #[test]
     fn early_items_wait_for_the_gap() {
