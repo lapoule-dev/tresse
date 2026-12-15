@@ -42,10 +42,35 @@ packet with WireGuard alone costs 18 372 instructions. The copy is the
 design (the core cannot keep the caller's buffer), so the baseline is
 updated to these figures rather than the copy removed.
 
+## End to end (netem bench, CI)
+
+The `bench` job of PR 17 (without the stash) and of PR 18 (with it), mode
+`tresse-wg` (IP tunnel with WireGuard, where reinjection applies). Bulk
+min / mean, Mbit/s:
+
+| Scenario | Without | With |
+|---|---|---|
+| cap-cut-a | 3 / 12 | 4 / 12 |
+| cut-a | 20 / 20 | 20 / 20 |
+| flap | 20 / 20 | 20 / 20 |
+| loss-both | 1 / 2 | 2 / 3 |
+
+No measurable difference. The same two runs differ as much on scenarios
+reinjection does not touch: `cap`, `tresse-null` went from 13 / 14 to
+24 / 28.
+
+These scenarios do not isolate what reinjection fixes:
+- `cut-a` is not capped, and the bulk flow stays at the bench's 20 Mbit/s;
+- `cap-cut-a` is limited by the tunnel's TCP over a single remaining
+  capped link;
+- `loss-both` loses packets on paths that stay in service, where only
+  NACK-driven retransmission would help.
+
+A scenario that does isolate it needs a cut under a flow that fills both
+links, with the receiver's TCP retransmissions counted. That is left for
+the bench work on aggregated QUIC and RTP flows.
+
 ## Not measured yet
 
-- End to end: a TCP download in the IP tunnel across a cut in the netem
-  bench (gate B), with and without the stash. CI runs the bench on this
-  branch; the comparison needs a run with the stash off.
 - A 3-path mobile run with unreliable bulk (only streams are simulated
   there today).
