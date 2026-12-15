@@ -250,6 +250,18 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         Ok(())
     }
 
+    /// Close a path at once: its interface went away. Its flows move at
+    /// their next packet; its slot can be reused by [`Session::add_path`].
+    pub fn close_path(&mut self, now: Instant, path_id: u8) -> Result<(), SessionError> {
+        let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
+        let t = match self.paths.get_mut(i) {
+            Some(Some(s)) => s.path.close(now),
+            _ => None,
+        };
+        self.note(t);
+        Ok(())
+    }
+
     /// Update what the caller knows about a path.
     pub fn set_path_meta(&mut self, path_id: u8, meta: PathMeta) -> Result<(), SessionError> {
         let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
