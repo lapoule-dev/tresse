@@ -40,9 +40,8 @@ jobs:
       - run: scripts/ffi-smoke.sh
       # Quality in simulated time (ADR 0020): the load scenario and the
       # seed sweeps, too slow in debug. The same numbers on every runner.
-      # `known_` tests assert targets not met yet (docs/reports/simulator.md).
       - name: Simulator (release, sweeps)
-        run: cargo test --release -p tresse-sim -- --include-ignored --skip known_ --nocapture
+        run: cargo test --release -p tresse-sim -- --include-ignored --nocapture
 
   # Debian packages of the PoP and of the client, and the PoP's image.
   package:
@@ -127,7 +126,8 @@ jobs:
           # `apt-get update` when one of them fails (seen with Microsoft's).
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update -q || true
-          sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go traceroute
+          sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go traceroute ffmpeg python3-venv
+          python3 -m venv "$RUNNER_TEMP/quic" && "$RUNNER_TEMP/quic/bin/pip" install -q aioquic
           sudo modprobe sch_netem 2>/dev/null \
             || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) \
             || echo "netem unavailable"
@@ -153,6 +153,15 @@ jobs:
         run: |
           sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard tproxy
           sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard user
+      - name: Applications (DNS, HTTP, HTTPS, RTP video and audio, QUIC, sizes)
+        env:
+          REQUIRE_IPV6: 1
+          REQUIRE_QUIC: 1
+        run: |
+          export PYTHON_QUIC="$RUNNER_TEMP/quic/bin/python"
+          sudo -E tests/e2e/apps.sh target/release wireguard tproxy
+          sudo -E tests/e2e/apps.sh target/release wireguard user
+          sudo -E UNDERLAY_MTU=1280 tests/e2e/apps.sh target/release wireguard tproxy
 
   # Test bench and gate B (roadmap PR 9): every scenario in every mode under
   # netem; the report goes to the job summary and as an artifact.
