@@ -317,10 +317,11 @@ async fn a_striped_flow_beats_one_path_and_stays_in_order() {
     for (end, h) in [("client", &s.handles.0), ("pop", &s.handles.1)] {
         let st = h.stats().await.unwrap();
         println!(
-            "{end}: datagrams tx {} rx {} dropped {}, paths {:?}",
+            "{end}: datagrams tx {} rx {} dropped {}, {:?}, paths {:?}",
             st.datagrams_tx,
             st.datagrams_rx,
             st.datagrams_dropped,
+            st.fec,
             st.paths
                 .iter()
                 .map(|p| (p.acked, p.lost, p.srtt.as_millis(), p.state))
@@ -328,7 +329,9 @@ async fn a_striped_flow_beats_one_path_and_stays_in_order() {
         );
     }
     // 6 Mbit/s offered, 4 Mbit/s per path: one path carries at most two
-    // thirds; both carry it all once warmed up.
+    // thirds; both carry it all once warmed up. The echo is two-way and
+    // balanced, so it is protected (ADR 0018): its repairs find no spare
+    // room on the loaded paths and do not take theirs.
     assert!(pct(one.up.got.len(), one.sent) < 75);
     assert!(pct(both.up.got.len(), both.sent) > 95);
     assert!(pct(both.down.got.len(), both.sent) > 95);
