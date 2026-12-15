@@ -27,7 +27,8 @@ struct Link {
     cut: Arc<AtomicBool>,
 }
 
-async fn link(pop: SocketAddr) -> Link {
+/// A link whose relay holds each datagram for `delay`, each way.
+async fn link_with_delay(pop: SocketAddr, delay: Duration) -> Link {
     let front = Arc::new(UdpSocket::bind(LOCAL).await.unwrap());
     let back = Arc::new(UdpSocket::bind(LOCAL).await.unwrap());
     let addr = front.local_addr().unwrap();
@@ -41,7 +42,11 @@ async fn link(pop: SocketAddr) -> Link {
                 let (n, from) = front.recv_from(&mut buf).await.unwrap();
                 *client.lock().unwrap() = Some(from);
                 if !cut.load(Ordering::Relaxed) {
-                    let _ = back.send_to(&buf[..n], pop).await;
+                    let (back, data) = (back.clone(), buf[..n].to_vec());
+                    tokio::spawn(async move {
+                        sleep(delay).await;
+                        let _ = back.send_to(&data, pop).await;
+                    });
                 }
             }
         });
@@ -54,7 +59,11 @@ async fn link(pop: SocketAddr) -> Link {
                 let (n, _) = back.recv_from(&mut buf).await.unwrap();
                 let to = *client.lock().unwrap();
                 if let (false, Some(to)) = (cut.load(Ordering::Relaxed), to) {
-                    let _ = front.send_to(&buf[..n], to).await;
+                    let (front, data) = (front.clone(), buf[..n].to_vec());
+                    tokio::spawn(async move {
+                        sleep(delay).await;
+                        let _ = front.send_to(&data, to).await;
+                    });
                 }
             }
         });
@@ -119,6 +128,14 @@ struct Setup {
 }
 
 async fn setup<C: CryptoModule + Send + 'static>(client_crypto: C, pop_crypto: C) -> Setup {
+    setup_with_delays(client_crypto, pop_crypto, [Duration::ZERO; 2]).await
+}
+
+async fn setup_with_delays<C: CryptoModule + Send + 'static>(
+    client_crypto: C,
+    pop_crypto: C,
+    delays: [Duration; 2],
+) -> Setup {
     let pop_sock = Arc::new(bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap());
     let pop_addr = pop_sock.local_addr().unwrap();
 
@@ -134,7 +151,7 @@ async fn setup<C: CryptoModule + Send + 'static>(client_crypto: C, pop_crypto: C
 
     let mut links = Vec::new();
     for path_id in 0..2u8 {
-        let l = link(pop_addr).await;
+        let l = link_with_delay(pop_addr, delays[usize::from(path_id)]).await;
         let sock = Arc::new(bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap());
         let socket = client.add_socket(sock).await.unwrap();
         let binding = PathBinding {
@@ -289,4 +306,72 @@ async fn cut_link_keeps_the_session() {
     assert!(lost < 40, "too much bulk lost across the cut: {lost}");
     s.client.shutdown().await;
     s.pop.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wireguard_two_paths_with_delay() {
+    let a = StaticKeypair::generate().unwrap();
+    let b = StaticKeypair::generate().unwrap();
+    let mut s = setup_with_delays(
+        WgEmbedded::new(a.private, b.public, None, None, 1),
+        WgEmbedded::new(b.private, a.public, None, None, 2),
+        [Duration::from_millis(15), Duration::from_millis(25)],
+    )
+    .await;
+    exchange(&mut s).await;
+    s.client.shutdown().await;
+    s.pop.shutdown().await;
+}
+
+/// A packet that arrives before any path exists waits for one instead of
+/// being lost: with WireGuard, a lost handshake message stalls for seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_packet_waits_for_a_path() {
+    let a = StaticKeypair::generate().unwrap();
+    let b = StaticKeypair::generate().unwrap();
+    let pop_sock = Arc::new(bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap());
+    let pop_addr = pop_sock.local_addr().unwrap();
+    let (pop_dev, mut pop_peer) = MemDevice::pair(64);
+    let (pop_driver, pop) = Driver::new(
+        config(Role::Responder),
+        Arc::new(pop_dev),
+        WgEmbedded::new(b.private, a.public, None, None, 2),
+    );
+    tokio::spawn(pop_driver.run());
+    pop.add_socket(pop_sock).await.unwrap();
+
+    let (client_dev, client_peer) = MemDevice::pair(64);
+    let (client_driver, client) = Driver::new(
+        config(Role::Initiator),
+        Arc::new(client_dev),
+        WgEmbedded::new(a.private, b.public, None, None, 1),
+    );
+    tokio::spawn(client_driver.run());
+    // The packet comes first, the path later.
+    client_peer.tx.send(packet(9000, 7)).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    let l = link_with_delay(pop_addr, Duration::from_millis(20)).await;
+    let socket = client
+        .add_socket(Arc::new(
+            bind_udp(&BindSpec::any(LOCAL.parse().unwrap())).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let binding = PathBinding {
+        socket,
+        remote: Some(l.addr),
+        learn: false,
+    };
+    client
+        .add_path(0, binding, PathMeta::default())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let got = timeout(Duration::from_secs(2), pop_peer.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq_of(&got), 7);
+    assert_eq!(client.stats().await.unwrap().send_dropped, 0);
 }

@@ -1,0 +1,68 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
+
+use tresse_client::ClientConfig;
+use tresse_client::config::parse_prefix;
+use tresse_client::control::format_status;
+use tresse_core::PathState;
+use tresse_io::{PathInfo, Stats};
+
+const BASE: &str = r#"
+private_key = "00"
+pop_public_key = "00"
+routes = ["0.0.0.0/1", "128.0.0.0/1"]
+[tun]
+address = "10.77.0.2"
+prefix = 24
+"#;
+
+#[test]
+fn parses_paths_and_defaults() {
+    let c = ClientConfig::from_toml(&format!(
+        "{BASE}[[path]]\nid = 0\ninterface = \"wlan0\"\npop = \"203.0.113.10:51820\"\n\
+         [[path]]\nid = 1\npop = \"203.0.113.10:51820\"\ncarrier = 208001\n"
+    ))
+    .unwrap();
+    assert_eq!(c.paths.len(), 2);
+    assert_eq!(c.paths[1].carrier, 208_001);
+    assert_eq!(c.paths[1].interface, None);
+    assert_eq!(c.tun.mtu, 1380);
+    assert_eq!(c.control.to_str(), Some("/run/tresse/client.sock"));
+}
+
+#[test]
+fn rejects_bad_configs() {
+    assert!(ClientConfig::from_toml(BASE).is_err(), "no path");
+    let dup = format!(
+        "{BASE}[[path]]\nid = 0\npop = \"1.2.3.4:1\"\n[[path]]\nid = 0\npop = \"1.2.3.4:1\"\n"
+    );
+    assert!(ClientConfig::from_toml(&dup).is_err(), "duplicate ids");
+    let route = BASE.replace("0.0.0.0/1", "0.0.0.0/33") + "[[path]]\nid = 0\npop = \"1.2.3.4:1\"\n";
+    assert!(ClientConfig::from_toml(&route).is_err(), "bad route");
+    assert_eq!(
+        parse_prefix("10.0.0.0/8"),
+        Some(("10.0.0.0".parse().unwrap(), 8))
+    );
+}
+
+#[test]
+fn status_lists_paths() {
+    let s = Stats {
+        paths: vec![PathInfo {
+            path_id: 1,
+            state: PathState::Active,
+            srtt: Duration::from_micros(12_300),
+            loss_q16: 655,
+            acked: 10,
+            lost: 0,
+            remote: Some("203.0.113.10:51820".parse().unwrap()),
+        }],
+        ..Stats::default()
+    };
+    let out = format_status(0xab, &s);
+    assert!(out.contains("session 000000ab"));
+    assert!(out.contains("Active"));
+    assert!(out.contains("12.3"));
+    assert!(out.contains("203.0.113.10:51820"));
+}
