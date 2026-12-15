@@ -172,7 +172,7 @@ inventing them. What each source gave, and where it lives
 
 | Source | Idea taken | Where |
 |---|---|---|
-| BBRv3, draft-ietf-ccwg-bbr-07 (Cardwell et al.) | Model the path by delivery rate and minimum RTT; startup gain; pacing first, window second; **app-limited samples never lower the bandwidth estimate**; restart from idle at the known rate | `tresse-core::path` |
+| BBRv3, draft-ietf-ccwg-bbr-07 (Cardwell et al.) | Model the path by delivery rate and minimum RTT; startup gain; pacing first, window second; **app-limited samples never lower the bandwidth estimate**; restart from idle at the known rate. Per path: only the paths that refused a payload are link-limited (ADR 0024) | `tresse-core::path`, `session` |
 | SCReAMv2, draft-ietf-ccwg-rfc8298bis-screamv2 (Johansson, Ericsson) | Queue delay as the congestion signal; loss counted as congestion only when the queue is also high. Its window law is not used: it drives an elastic encoder, a relay can only queue or drop | `tresse-core::path` (delay judgement) |
 | RFC 3550 (RTP) | Interarrival jitter estimator, behind the adaptive delay threshold | `tresse-core::path` |
 | CoDel, RFC 8289 (Nichols, Jacobson) | Judge a queue by its minimum sojourn time over an interval, not its length; drop spacing by `interval/sqrt(count)` | `tresse-relay::fq_codel` |
