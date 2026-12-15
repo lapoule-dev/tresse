@@ -60,7 +60,7 @@ protocol.
   after its last frame (at most 4). Repairs go as striped payloads: a
   repair on one path gives back a frame lost on another.
 - **Repairs take only spare room.** A repair is sent only when no path in
-  service builds a queue (one-way delay within 10 ms of its minimum) and
+  service builds a queue (one-way delay, smoothed over 8 packets, within 10 ms of its minimum) and
   the paths together stay under half their windows
   (`Session::has_spare`); otherwise no repair goes for 250 ms. A flow
   whose own frames the paths refused sends no repair for a second. Losses
