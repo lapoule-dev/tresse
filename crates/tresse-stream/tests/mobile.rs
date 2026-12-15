@@ -41,7 +41,7 @@ fn transmit(w: &mut World, s: &mut S, to_pop: bool) {
     let mut buf = vec![0u8; MAX_PAYLOAD];
     loop {
         let now = w.now;
-        let session = if to_pop { &w.client } else { &w.pop };
+        let session = if to_pop { &mut w.client } else { &mut w.pop };
         if !session.can_send_tagged(now, MAX_PAYLOAD) || !s.wants_to_send() {
             return;
         }

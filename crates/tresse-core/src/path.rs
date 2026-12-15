@@ -773,16 +773,18 @@ impl<const H: usize, const R: usize> Path<H, R> {
         let step = rel.abs_diff(self.owd_rel_us);
         self.owd_var_us = self.owd_var_us.saturating_mul(7).saturating_add(step) / 8;
         self.owd_rel_us = rel;
-        if !self.delay_shifted() {
+        if self.delay_settled() {
             self.owd_shift_since = None;
         } else if let Some(since) = self.owd_shift_since {
+            // Counted until the delay settles, not merely until it dips
+            // under the threshold: a delay hovering there is a lasting shift.
             if now.saturating_since(since) > self.cfg.delay_rebase {
                 // A lasting shift is the new normal: measure from here.
                 self.owd_min = Some(offset);
                 self.owd_rel_us = 0;
                 self.owd_shift_since = None;
             }
-        } else {
+        } else if self.delay_shifted() {
             self.owd_shift_since = Some(now);
         }
     }
@@ -938,9 +940,21 @@ impl<const H: usize, const R: usize> Path<H, R> {
         now.saturating_since(since)
     }
 
-    fn delay_shifted(&self) -> bool {
+    fn delay_threshold_us(&self) -> i64 {
         let threshold = micros(self.cfg.delay_shift).max(self.owd_var_us.saturating_mul(4));
-        self.owd_rel_us > i64::try_from(threshold).unwrap_or(i64::MAX)
+        i64::try_from(threshold).unwrap_or(i64::MAX)
+    }
+
+    /// The one-way delay rose well above its floor: a queue is building.
+    fn delay_shifted(&self) -> bool {
+        self.owd_rel_us > self.delay_threshold_us()
+    }
+
+    /// The delay is back near its floor: half the threshold, so a delay
+    /// hovering at the threshold does not take the path in and out of
+    /// service at every report (each exit gives back what is in flight).
+    fn delay_settled(&self) -> bool {
+        self.owd_rel_us <= self.delay_threshold_us() / 2
     }
 
     /// Recompute the state; return the transition if it changed.
@@ -960,7 +974,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 Probing => Probing,
                 Active if silent || self.delay_shifted() => Suspect,
                 Active => Active,
-                Suspect if heard_since_suspect && !silent && !self.delay_shifted() => Active,
+                Suspect if heard_since_suspect && !silent && self.delay_settled() => Active,
                 Suspect if now.saturating_since(self.suspect_since) > self.cfg.standby_after => {
                     Standby
                 }
@@ -978,10 +992,13 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
         if self.state == Active || matches!(next, Standby | Closed) {
             // Leaving service: what this path still carries is given back
-            // at once, to be sent on the others (reinjection). A suspect
-            // path may carry probes too: they are given back when it is
-            // given up.
-            self.abandon_tagged();
+            // at once, to be sent on the others (reinjection), and nothing
+            // of it is counted in flight any more, copies included. Left
+            // counted, untagged copies would never resolve, and would fill
+            // the probe budget that lets the path be judged again. A
+            // suspect path may carry probes too: they are given back when
+            // it is given up.
+            self.forget_in_flight();
         }
         match (self.state, next) {
             (_, Suspect) => self.suspect_since = now,

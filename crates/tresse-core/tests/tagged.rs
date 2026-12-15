@@ -255,3 +255,78 @@ fn a_cut_onto_a_brief_delay_peak_does_not_stall() {
         s.acked.len()
     );
 }
+
+/// The last payloads a sender has are lost, and nothing is sent after
+/// them: they must still be declared lost (a tail loss). Otherwise they
+/// stay in flight for good, the stream's window stays full, and nothing new
+/// is ever sent (the proxy stalled this way).
+#[test]
+fn a_lost_tail_is_declared_lost() {
+    let mut w = World::new(
+        vec![capped(15, 30_000, 1), capped(25, 15_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, Some(2_000)));
+    let sent = s.next;
+    // The tail: a few payloads into links that drop them, then silence.
+    w.links[0].loss_permille = 1000;
+    w.links[1].loss_permille = 1000;
+    let tail = sent + 8;
+    w.run(ms(5), |w, _| s.pump(w, Some(tail)));
+    w.links[0].loss_permille = 0;
+    w.links[1].loss_permille = 0;
+    // No new payload: only feedback and outcomes may resolve the tail. The
+    // peer keeps sending (interactive traffic), so the paths stay in
+    // service: their silence does not give the tail back.
+    w.run(Duration::from_secs(3), |w, i| {
+        if i % 20 == 0 {
+            w.pop_send(Class::Rt, 7, 200);
+        }
+        s.collect(w);
+    });
+    let lost_tail = s.resend.iter().filter(|&&t| t >= sent).count();
+    assert!(s.next > sent, "the tail was not sent");
+    let states: Vec<_> = w.client.paths().map(|p| p.state()).collect();
+    assert!(
+        states.iter().all(|s| *s == tresse_core::PathState::Active),
+        "the paths left service: {states:?}"
+    );
+    assert_eq!(
+        lost_tail,
+        (s.next - sent) as usize,
+        "tail of {} payloads, {lost_tail} declared lost",
+        s.next - sent
+    );
+}
+
+/// A queue that keeps the delay of a path hovering at the threshold of a
+/// delay shift (60 ms above its floor) must not take the path in and out of
+/// service at every report: each exit gives back what is in flight, the
+/// sender resends it at once, the queue stays full, and the path flaps for
+/// good (the proxy stalled this way, about 250 exits a second).
+#[test]
+fn a_delay_hovering_at_the_threshold_does_not_flap() {
+    let mut w = World::new(
+        vec![capped(15, 30_000, 1), capped(25, 15_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, None));
+    let base = w.links[1].delay;
+    let given_back = |s: &Sender| s.abandoned_on.iter().filter(|&&p| p == 1).count();
+    let before = given_back(&s);
+    let acked_before = s.acked.len();
+    w.run(Duration::from_secs(5), |w, i| {
+        // 55 ms then 66 ms above the floor, switching every 30 ms.
+        w.links[1].delay = base + if (i / 30) % 2 == 0 { ms(55) } else { ms(66) };
+        s.pump(w, None);
+    });
+    let flaps = given_back(&s) - before;
+    let progress = s.acked.len() - acked_before;
+    assert!(
+        flaps < 2_000,
+        "path B gave back {flaps} payloads in 5 s ({progress} acknowledged)"
+    );
+    assert!(progress > 10_000, "only {progress} acknowledged in 5 s");
+}

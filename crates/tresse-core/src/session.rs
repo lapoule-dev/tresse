@@ -704,10 +704,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 // Demand beyond what every path allows: the paths' rounds
                 // now measure the links, and the caller wants to be woken
                 // when a pace releases.
-                for s in self.paths.iter_mut().flatten() {
-                    s.path.note_limited();
-                }
-                self.tagged_waiting = true;
+                self.note_congested();
                 return Err(SessionError::Congested);
             }
             Err(e) => return Err(e),
@@ -759,8 +756,26 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
     }
 
     /// Whether a tagged payload of `len` bytes would be sent now.
-    pub fn can_send_tagged(&self, now: Instant, len: usize) -> bool {
-        self.pick_tagged(now, HEADER_LEN + len).is_ok()
+    pub fn can_send_tagged(&mut self, now: Instant, len: usize) -> bool {
+        match self.pick_tagged(now, HEADER_LEN + len) {
+            Ok(_) => true,
+            Err(SessionError::Congested) => {
+                // As a refused send: the paths' rounds measure the links
+                // (not an application-limited sender), and a pacing release
+                // must wake the caller. Without this, a caller that asks
+                // before sending waits for an event that never comes.
+                self.note_congested();
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn note_congested(&mut self) {
+        for s in self.paths.iter_mut().flatten() {
+            s.path.note_limited();
+        }
+        self.tagged_waiting = true;
     }
 
     /// Next fate of a tagged payload. Collect them after every call into the

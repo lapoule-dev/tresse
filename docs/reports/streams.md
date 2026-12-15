@@ -143,6 +143,43 @@ path delivered 3148 of 20000 payloads in 20 s; now all of them. The
 re-evaluation matrix is unchanged within its noise: efficiency 76 %, stalls
 over 200 ms 6330 ms per run (6176 before).
 
+## Flapping at the delay threshold (found with the proxy, PR 10c)
+
+The stall came back on real sockets, in 2 to 5 runs out of 10 of a
+24 MiB transfer each way with one link cut under load
+(`tresse-io/tests/streams.rs`). The remaining path flapped between active
+and suspect about 250 times a second. Its one-way delay hovered at the
+shift threshold (60 ms above its floor), and the same threshold took it
+out of service and back. Each exit gave back everything in flight; the
+sender resent it at once, which kept the queue full and the delay at the
+threshold. The PoP built 16,000 payloads a second and none was
+acknowledged.
+
+Fixes:
+- **Hysteresis.** A suspect path returns to service only once its delay
+  is under half the threshold.
+- **The rebase clock runs until the delay settles.** Before, it restarted
+  at every dip under the threshold, so a delay hovering there was never
+  taken as the new floor.
+- **Leaving service forgets every record in flight**, untagged copies
+  included. Left counted, they filled the probe budget, and the path could
+  not be judged again.
+- **Asking whether a payload may be sent arms the wake-up**, as a refused
+  send does. Without this, a caller that asked first waited for a pacing
+  release that never came.
+
+Results:
+- Simulated (`tests/tagged.rs`): a delay switching between 55 and 66 ms
+  above its floor every 30 ms gave back 16,784 payloads in 5 s; now fewer
+  than 2,000. A tail of lost payloads followed by silence is declared lost.
+- Real sockets: 0 stalls in 20 runs.
+- Re-evaluation matrix, all on:
+  - efficiency 76 % (unchanged);
+  - longest stall 717 ms, from 1094 ms;
+  - stalls over 200 ms: 25.1 per run totalling 6913 ms, from 22.8 and
+    6330 ms. A suspect path now waits longer before it returns; this costs
+    about 9 % more stall time in the matrix.
+
 ## Not met, or not yet measured
 
 - **Efficiency is 70–77 %, not 90 %.** Two causes:
