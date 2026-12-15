@@ -1,0 +1,18 @@
+[package]
+name = "tresse-core"
+description = "tresse I/O-free core: paths, sessions, scheduling, rerouting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresse-proto = { path = "../tresse-proto" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
