@@ -26,6 +26,9 @@ use tresse_proto::mac::MacKey;
 use tresse_proxy::{Cidr, EgressPolicy, ProxyRules, UdpConfig, UdpEgress, UdpSplit, UdpStats};
 use tresse_stream::Side;
 
+/// The tests measure losses in real time: one at a time, so that none
+/// takes the others' CPU (a starved driver loses what a link would not).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const LOCAL: &str = "127.0.0.1:0";
 
 fn config(role: Role) -> DriverConfig {
@@ -311,6 +314,7 @@ const MOBILE: Loss = Loss {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unmarked_video_flow_gets_back_what_the_paths_lose() {
+    let _serial = SERIAL.lock().await;
     // 1000-byte datagrams at 300 a second each way: a video call.
     let mut bare = setup(false, MOBILE).await;
     let without = run(&mut bare, 1000, 300, 0, false).await;
@@ -340,6 +344,7 @@ async fn an_unmarked_video_flow_gets_back_what_the_paths_lose() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_marked_call_gets_back_what_both_copies_lose() {
+    let _serial = SERIAL.lock().await;
     // 160-byte datagrams at 50 a second, marked expedited forwarding:
     // duplicated on both paths, a datagram is lost when both copies are.
     let (mut bare, mut prot) = tokio::join!(setup(false, MOBILE), setup(true, MOBILE));
@@ -370,6 +375,7 @@ const CLEAN: Loss = Loss {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_cut_costs_a_protected_flow_nothing() {
+    let _serial = SERIAL.lock().await;
     // Striped frames lost on the cut path are reinjected on the other
     // (ADR 0013) whether the flow is protected or not; protection must
     // not get in the way.
