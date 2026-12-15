@@ -239,6 +239,9 @@ struct Pump {
     /// End to deliver once the channel has room.
     end: Option<FromStream>,
     end_sent: bool,
+    /// The stream is gone from the table; the pump stays only to deliver
+    /// its end, then goes.
+    closed: bool,
 }
 
 /// The driver's side.
@@ -299,6 +302,7 @@ impl StreamHost {
                 finished: false,
                 end: None,
                 end_sent: false,
+                closed: false,
             },
         );
         (
@@ -365,6 +369,17 @@ impl StreamHost {
     }
 
     fn service_read(&mut self, id: u32) {
+        self.deliver(id);
+        if self
+            .pumps
+            .get(&id)
+            .is_some_and(|p| p.closed && (p.end_sent || p.end.is_none()))
+        {
+            self.pumps.remove(&id);
+        }
+    }
+
+    fn deliver(&mut self, id: u32) {
         let Some(p) = self.pumps.get_mut(&id) else {
             return;
         };
@@ -451,10 +466,14 @@ impl StreamHost {
                     self.service_read(stream);
                 }
                 Event::Closed(id) => {
-                    // Deliver a pending end if there is room; the channel
-                    // closes with the pump either way.
+                    // The end may wait for room in the channel: the pump
+                    // stays until it is delivered (`service_read`), or the
+                    // application would read a closed channel, which means
+                    // a reset.
+                    if let Some(p) = self.pumps.get_mut(&id) {
+                        p.closed = true;
+                    }
                     self.service_read(id);
-                    self.pumps.remove(&id);
                 }
             }
         }

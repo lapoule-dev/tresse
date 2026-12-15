@@ -393,3 +393,44 @@ async fn a_cut_under_full_load_does_not_stall() {
         assert!(got == data, "{dir}: {} of {} bytes", got.len(), data.len());
     }
 }
+
+/// The application reads late: the stream closes (both ends finished,
+/// everything acknowledged) while the channel to the application is full.
+/// Its end must still be delivered once the application reads, or the
+/// proxy takes the closed channel for a reset and aborts a connection whose
+/// last bytes are still in its socket (the user-space TCP test lost them
+/// this way under CPU load).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_reaches_a_late_reader() {
+    let mut s = setup(false).await;
+    let (mut tx, mut rx) = s.client.open_stream(dst()).await.unwrap();
+    let a = async {
+        tx.send(vec![0]).await.unwrap();
+        timeout(Duration::from_secs(5), s.accepted.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = a.await;
+    let (ptx, mut prx) = (a.tx, a.rx);
+    ptx.finish();
+    // One payload per chunk: with the first byte, they fill the channel to
+    // the application (16 messages, `CHUNKS` in tresse-io), which reads
+    // nothing yet; the end finds no room.
+    for i in 1..=15u8 {
+        tx.send(vec![i; 1000]).await.unwrap();
+        sleep(Duration::from_millis(20)).await;
+    }
+    tx.finish();
+    let (_, end_down) = timeout(Duration::from_secs(5), read_all(&mut rx))
+        .await
+        .unwrap();
+    assert_eq!(end_down, Some(FromStream::Fin));
+    // Both ends are done; give the close time to happen, then read.
+    sleep(Duration::from_millis(500)).await;
+    let (got, end) = timeout(Duration::from_secs(5), read_all(&mut prx))
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1 + 1000 * 15);
+    assert_eq!(end, Some(FromStream::Fin), "the end was not delivered");
+}
