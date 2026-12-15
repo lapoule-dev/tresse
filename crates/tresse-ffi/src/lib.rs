@@ -31,6 +31,11 @@ const MAX_PACKET: usize = 65_535;
 /// Pause between two attempts to reach the PoP.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// How long a path's id is waited for after its removal, before the path
+/// is opened again under it.
+const RETIRE_POLL: Duration = Duration::from_millis(50);
+const RETIRE_POLLS: usize = 100;
+
 /// `tresse_write_fn` of the header.
 pub type TresseWrite = unsafe extern "C" fn(ctx: *mut c_void, packet: *const u8, len: usize);
 
@@ -68,6 +73,9 @@ struct Shared {
     state: Mutex<State>,
     /// The configuration, with the paths as the shell last described them.
     cfg: Mutex<ClientConfig>,
+    /// The paths of the configuration as given, by which
+    /// `tresse_interface_changed` finds those of an interface.
+    configured: Vec<PathConfig>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -111,6 +119,16 @@ impl TresseTunnel {
 /// Bind `p` and hand it to the session, replacing a path of the same id.
 async fn apply_path(handle: &DriverHandle, p: &PathConfig) {
     let _ = handle.remove_path(p.id).await;
+    // An abandoned id is free again once the peer was told and it retired
+    // (ADR 0015): a few round trips.
+    for _ in 0..RETIRE_POLLS {
+        match handle.stats().await {
+            Ok(s) if s.paths.iter().any(|q| q.path_id == p.id) => {
+                tokio::time::sleep(RETIRE_POLL).await;
+            }
+            _ => break,
+        }
+    }
     let socket = match tunnel::bind_path(p) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -216,6 +234,7 @@ fn start(config: &str, sink: Sink) -> Result<Box<TresseTunnel>, String> {
     let (dev, mut peer) = MemDevice::pair(QUEUE);
     let shared = Arc::new(Shared {
         state: Mutex::new(State::Connecting { error: None }),
+        configured: cfg.paths.clone(),
         cfg: Mutex::new(cfg),
     });
     rt.spawn(async move {
@@ -298,14 +317,7 @@ pub unsafe extern "C" fn tresse_path_up(t: *mut TresseTunnel, path_toml: *const 
     let Ok(p) = PathConfig::from_toml(s) else {
         return false;
     };
-    {
-        let mut cfg = lock(&t.shared.cfg);
-        cfg.paths.retain(|q| q.id != p.id);
-        cfg.paths.push(p.clone());
-    }
-    if let Some(handle) = t.shared.handle() {
-        t.rt.spawn(async move { apply_path(&handle, &p).await });
-    }
+    t.path_up(p);
     true
 }
 
@@ -319,12 +331,94 @@ pub unsafe extern "C" fn tresse_path_down(t: *mut TresseTunnel, path_id: u8) {
     let Some(t) = (unsafe { tunnel_of(t) }) else {
         return;
     };
-    lock(&t.shared.cfg).paths.retain(|q| q.id != path_id);
-    if let Some(handle) = t.shared.handle() {
-        t.rt.spawn(async move {
-            let _ = handle.remove_path(path_id).await;
-        });
+    t.path_down(path_id);
+}
+
+impl TresseTunnel {
+    fn path_up(&self, p: PathConfig) {
+        {
+            let mut cfg = lock(&self.shared.cfg);
+            cfg.paths.retain(|q| q.id != p.id);
+            cfg.paths.push(p.clone());
+        }
+        if let Some(handle) = self.shared.handle() {
+            self.rt.spawn(async move { apply_path(&handle, &p).await });
+        }
     }
+
+    fn path_down(&self, path_id: u8) {
+        lock(&self.shared.cfg).paths.retain(|q| q.id != path_id);
+        if let Some(handle) = self.shared.handle() {
+            self.rt.spawn(async move {
+                let _ = handle.remove_path(path_id).await;
+            });
+        }
+    }
+}
+
+/// See `tresse_interface_changed` in the header.
+///
+/// # Safety
+/// `t` is a live handle; `name` is a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tresse_interface_changed(
+    t: *mut TresseTunnel,
+    name: *const c_char,
+    up: bool,
+) {
+    // SAFETY: both as this function's contract says.
+    let (Some(t), Some(name)) = (unsafe { tunnel_of(t) }, unsafe { str_of(name) }) else {
+        return;
+    };
+    let paths = t.shared.configured.iter();
+    for p in paths.filter(|p| p.interface.as_deref() == Some(name)) {
+        match up {
+            true => t.path_up(p.clone()),
+            false => t.path_down(p.id),
+        }
+    }
+}
+
+/// See `tresse_config_json` in the header.
+///
+/// # Safety
+/// `config_toml` is a NUL-terminated string; `buf` is null or valid for
+/// writes of `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tresse_config_json(
+    config_toml: *const c_char,
+    buf: *mut c_char,
+    cap: usize,
+) -> usize {
+    // SAFETY: `config_toml` as this function's contract says.
+    let Some(Ok(cfg)) = (unsafe { str_of(config_toml) }).map(ClientConfig::from_toml) else {
+        return 0;
+    };
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{{\"address\":\"{}\",\"prefix\":{}",
+        cfg.tun.address, cfg.tun.prefix
+    );
+    if let Some(a) = cfg.tun.address6 {
+        let _ = write!(out, ",\"address6\":\"{a}\",\"prefix6\":{}", cfg.tun.prefix6);
+    }
+    let _ = write!(out, ",\"mtu\":{},\"dns\":[", cfg.tun.mtu);
+    for (i, d) in cfg.tun.dns.iter().enumerate() {
+        let _ = write!(out, "{}\"{d}\"", if i > 0 { "," } else { "" });
+    }
+    out.push_str("],\"interfaces\":[");
+    let names = cfg.paths.iter().filter_map(|p| p.interface.as_deref());
+    for (i, n) in names.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_string(&mut out, n);
+    }
+    let pop = cfg.paths.first().map(|p| p.pop.ip().to_string());
+    let _ = write!(out, "],\"pop\":\"{}\"}}", pop.unwrap_or_default());
+    // SAFETY: `buf` as this function's contract says.
+    unsafe { write_c(buf, cap, &out) }
 }
 
 fn json_string(out: &mut String, s: &str) {

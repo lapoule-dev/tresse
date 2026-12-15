@@ -42,6 +42,10 @@ int main(void) {
         return 4;
     }
     tresse_path_down(t, 1);
+    tresse_interface_changed(t, "nothing0", true);
+    if (tresse_config_json("[tun]", status, sizeof status) != 0) {
+        return 6;
+    }
     size_t n = tresse_status(t, status, sizeof status);
     if (n == 0 || strstr(status, "\"state\":\"connecting\"") == NULL) {
         fprintf(stderr, "status: %s\n", status);

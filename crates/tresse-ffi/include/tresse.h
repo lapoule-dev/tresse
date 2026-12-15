@@ -31,7 +31,7 @@ typedef void (*tresse_write_fn)(void *ctx, const uint8_t *packet, size_t len);
 
 /*
  * Start a tunnel from a client configuration (TOML, as tresse-client
- * reads it; on Apple systems each [[path]] carries `interface_index`).
+ * reads it).
  * Returns at once: the handshake runs in the background and is retried
  * until tresse_stop. NULL if the configuration is invalid; the reason is
  * then written to `err` (truncated to `err_cap`, NUL-terminated).
@@ -47,14 +47,32 @@ bool tresse_packet_in(tresse_tunnel *t, const uint8_t *packet, size_t len);
 
 /*
  * Add or replace one path, described as the body of a [[path]] table
- * ("id = 1\npop = \"203.0.113.10:51820\"\ninterface_index = 12"). Call it
- * when an interface comes up or changes. False if the description is
+ * ("id = 1\npop = \"203.0.113.10:51820\"\ninterface = \"en0\""), for a path
+ * the configuration does not hold. False if the description is
  * invalid.
  */
 bool tresse_path_up(tresse_tunnel *t, const char *path_toml);
 
 /* Remove a path at once: its interface is gone. */
 void tresse_path_down(tresse_tunnel *t, uint8_t path_id);
+
+/*
+ * An interface came up or went away ("en0", "pdp_ip0", "wlan0"): the
+ * configured paths bound to it are brought up (again: a new socket) or
+ * removed. What a shell calls from its network monitor.
+ */
+void tresse_interface_changed(tresse_tunnel *t, const char *name, bool up);
+
+/*
+ * What the shell needs from a configuration to set the platform tunnel
+ * up, as JSON, without reading TOML itself. Same buffer convention as
+ * tresse_status; 0 if the configuration is invalid.
+ *
+ * {"address":"10.77.0.2","prefix":24,"address6":"fd77::2","prefix6":64,
+ *  "mtu":1380,"dns":["1.1.1.1"],"interfaces":["en0","pdp_ip0"],
+ *  "pop":"203.0.113.10"}
+ */
+size_t tresse_config_json(const char *config_toml, char *buf, size_t cap);
 
 /*
  * Write the tunnel's state as JSON to `buf` (truncated to `cap`,

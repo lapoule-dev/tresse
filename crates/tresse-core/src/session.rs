@@ -542,6 +542,13 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         code: u16,
     ) -> Result<(), SessionError> {
         let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
+        // Already abandoned: asking again must not postpone its retirement.
+        if let Some(Some(s)) = self.paths.get(i)
+            && s.path.state() == PathState::Closed
+            && s.retire_at.is_some()
+        {
+            return Ok(());
+        }
         let t = match self.paths.get_mut(i) {
             Some(Some(s)) => {
                 let t = s.path.close(now);

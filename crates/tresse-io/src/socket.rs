@@ -34,6 +34,18 @@ pub enum Interface {
     Index(NonZeroU32),
 }
 
+/// The index of the interface called `name` (Apple systems bind by index).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
+pub fn interface_index(name: &str) -> io::Result<NonZeroU32> {
+    let index = nix::net::if_::if_nametoindex(name).map_err(io::Error::from)?;
+    NonZeroU32::new(index).ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
 /// How to open the socket of one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindSpec {
