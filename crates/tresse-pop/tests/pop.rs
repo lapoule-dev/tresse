@@ -15,7 +15,7 @@ use tresse_crypto::{
 };
 use tresse_io::{
     BindSpec, ConnectOptions, Driver, DriverConfig, DriverHandle, MemDevice, MemPeer, PathBinding,
-    bind_udp, connect,
+    bind_udp, bind_udp_shards, connect,
 };
 use tresse_pop::{CryptoChoice, Pop, PopConfig, PopHandle};
 
@@ -34,6 +34,11 @@ struct Env {
 }
 
 async fn start_pop(crypto: CryptoChoice) -> Env {
+    start_pop_sharded(crypto, 1).await
+}
+
+/// A PoP with `shards` threads (ADR 0019) sharing one in-memory TUN.
+async fn start_pop_sharded(crypto: CryptoChoice, shards: usize) -> Env {
     let pop_key = StaticKeypair::generate().unwrap();
     let device_key = StaticKeypair::generate().unwrap();
     let cfg = PopConfig::from_toml(&format!(
@@ -61,7 +66,22 @@ address6 = "{DEVICE_ADDR6}"
     ))
     .unwrap();
     let (tun, pop_tun) = MemDevice::pair(1024);
-    let (pop, handle) = Pop::new(&cfg, sock(), Arc::new(tun)).unwrap();
+    // Shared: every shard reads and writes the same in-memory TUN.
+    let tun = Arc::new(tun);
+    let (pop, handle) = if shards == 1 {
+        Pop::new(&cfg, sock(), Arc::new(tun)).unwrap()
+    } else {
+        let sockets =
+            bind_udp_shards(&BindSpec::any("127.0.0.1:0".parse().unwrap()), shards).unwrap();
+        let parts = sockets
+            .into_iter()
+            .map(|s| {
+                let tun = Arc::clone(&tun);
+                (s, move || Ok(tun))
+            })
+            .collect();
+        Pop::sharded(&cfg, parts).unwrap()
+    };
     tokio::spawn(pop.run());
     Env {
         pop: handle,
@@ -191,7 +211,10 @@ async fn active_paths_at_pop(pop: &PopHandle, n: usize) {
 }
 
 async fn two_path_session(crypto: CryptoChoice) {
-    let mut env = start_pop(crypto).await;
+    two_path_session_on(start_pop(crypto).await, crypto).await;
+}
+
+async fn two_path_session_on(mut env: Env, crypto: CryptoChoice) {
     let (h, mut dev, est) = client(&env, crypto).await;
     assert_ne!(est.session_id, 0);
 
@@ -256,9 +279,29 @@ async fn two_path_session_wireguard() {
     two_path_session(CryptoChoice::Wireguard).await;
 }
 
+/// Sharded per core: the session's datagrams are steered to its shard, and
+/// none crosses to another (Linux: the steering program needs it).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_path_session_sharded() {
+    let env = start_pop_sharded(CryptoChoice::Wireguard, 3).await;
+    let pop = env.pop.clone();
+    two_path_session_on(env, CryptoChoice::Wireguard).await;
+    assert_eq!(pop.cross_shard().datagrams, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_keeps_the_session_id_sharded() {
+    reconnect_keeps_the_session_id_on(start_pop_sharded(CryptoChoice::Null, 3).await).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_keeps_the_session_id() {
-    let env = start_pop(CryptoChoice::Null).await;
+    reconnect_keeps_the_session_id_on(start_pop(CryptoChoice::Null).await).await;
+}
+
+async fn reconnect_keeps_the_session_id_on(env: Env) {
     let (h1, _d1, a) = client(&env, CryptoChoice::Null).await;
     h1.shutdown().await;
     let (_h2, _d2, b) = client(&env, CryptoChoice::Null).await;

@@ -515,6 +515,10 @@ impl<T: PacketDevice> PacketDevice for UdpSplit<T> {
         self.inner.send(packet).await
     }
 
+    async fn send_many(&self, packets: &mut Vec<Vec<u8>>) -> io::Result<usize> {
+        self.inner.send_many(packets).await
+    }
+
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if let Some(n) = self.next_released(buf) {
