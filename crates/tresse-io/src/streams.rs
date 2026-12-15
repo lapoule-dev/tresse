@@ -65,19 +65,16 @@ pub struct StreamSetup {
 }
 
 impl StreamSetup {
-    /// Defaults for a proxy: 2 MiB per stream each way, payloads sized to
-    /// the tunnel's datagrams. The window must cover the bandwidth-delay
-    /// product of all paths together, with their queues: 512 KiB held one
-    /// stream under the best single link on 30 + 15 Mbit/s links with
-    /// ~100 ms of queue (`docs/reports/tcp-proxy.md`). Buffers are zeroed
-    /// allocations: the system commits their pages as they are used, so an
-    /// idle stream costs little.
+    /// Defaults for a proxy: 512 KiB per stream each way, payloads sized to
+    /// the tunnel's datagrams. 2 MiB was tried to cover the bandwidth-delay
+    /// product of both capped links with their queues: it measured lower on
+    /// the bench and made CI runs stall (`docs/reports/tcp-proxy.md`).
     pub fn new(cipher: StreamCipher, side: Side) -> Self {
         Self {
             cipher,
             side,
             config: Config {
-                window: 2 * 1024 * 1024,
+                window: 512 * 1024,
                 max_payload: MAX_FRAMES,
             },
         }
