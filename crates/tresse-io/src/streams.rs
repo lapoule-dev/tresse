@@ -223,6 +223,13 @@ pub struct StreamStats {
     pub payloads_sent: u64,
     /// Payloads that failed to open (bad tag, wrong type): dropped.
     pub open_rejected: u64,
+    /// Open streams, at the time of the snapshot: id, where it stands, and
+    /// application chunks waiting to enter it.
+    pub live: Vec<(u32, tresse_stream::StreamState, usize)>,
+    /// Whether the stream layer had something to send.
+    pub wants_to_send: bool,
+    /// Payloads the session refused after the stream layer built them.
+    pub send_refused: u64,
 }
 
 #[derive(Debug)]
@@ -458,6 +465,19 @@ impl StreamHost {
 
     pub(crate) fn wants_to_send(&self) -> bool {
         self.table.wants_to_send()
+    }
+
+    /// Counters, with the state of every open stream.
+    pub(crate) fn snapshot(&self) -> StreamStats {
+        let mut s = self.stats.clone();
+        s.live = self
+            .pumps
+            .iter()
+            .filter_map(|(id, p)| Some((*id, self.table.state(*id)?, p.pending.len())))
+            .collect();
+        s.live.sort_by_key(|l| l.0);
+        s.wants_to_send = self.table.wants_to_send();
+        s
     }
 
     /// Build the next payload's frames into `out`.

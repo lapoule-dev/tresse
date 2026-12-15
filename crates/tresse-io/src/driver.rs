@@ -88,6 +88,10 @@ pub struct PathInfo {
     /// Packets acknowledged and declared lost since the path opened.
     pub acked: u64,
     pub lost: u64,
+    /// One-way delay above the path's minimum, µs, and bytes in flight:
+    /// what keeps a path suspect or full.
+    pub relative_delay_us: i64,
+    pub in_flight: u64,
     pub remote: Option<SocketAddr>,
 }
 
@@ -485,7 +489,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     .send_tagged(now, 0, ptype, payload, t.tag, &mut self.outbox)
             };
             self.flush_outbox();
-            if r.is_err() {
+            if let Err(e) = r {
+                tracing::debug!(error = ?e, tag = t.tag, "tagged send refused");
+                host.stats.send_refused += 1;
                 host.on_outcome(t.tag, false);
                 break;
             }
@@ -740,6 +746,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 loss_q16: p.loss_q16(),
                 acked: p.counters().0,
                 lost: p.counters().1,
+                relative_delay_us: p.relative_delay_us(),
+                in_flight: p.bytes_in_flight(),
                 remote: self
                     .bindings
                     .get(usize::from(p.id()))
@@ -748,7 +756,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     .and_then(|b| b.remote),
             })
             .collect();
-        s.streams = self.streams.as_ref().map(|h| h.stats.clone());
+        s.streams = self.streams.as_ref().map(|h| h.snapshot());
         s
     }
 
@@ -817,6 +825,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
 
         let result = loop {
             let now = self.now();
+            // Due timers run first: the select below is biased towards
+            // packets and commands, and under a steady flow of them its
+            // timer branch would never be polled (no path evaluation, no
+            // loss detection: a stalled session).
+            if self.session.poll_timeout(now).is_some_and(|t| t <= now) {
+                self.on_timer();
+            }
             let wake = self
                 .session
                 .poll_timeout(now)
