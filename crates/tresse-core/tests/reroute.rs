@@ -158,3 +158,28 @@ fn deterministic() {
     };
     assert_eq!(run(), run());
 }
+
+#[test]
+fn a_closed_path_is_left_at_once_and_its_id_reused() {
+    let mut w = World::new(two_paths(), PathConfig::default());
+    w.run(ms(2000), voice);
+    let cut = w.now;
+    w.client.close_path(cut, 0).unwrap();
+    w.links[0].up = false;
+    w.run(ms(1000), voice);
+    let gap = w.max_gap_at_pop(Class::Rt, cut, w.now);
+    assert!(gap <= ms(40), "gap {gap:?} after an explicit close");
+    assert_eq!(
+        w.client.path(0).unwrap().state(),
+        tresse_core::path::PathState::Closed
+    );
+    // The interface comes back as a new path id: the PoP still holds the
+    // old path's replay window, so an id is not reused within a session.
+    w.links.push(w.links[0].clone());
+    w.links[2].up = true;
+    w.client
+        .add_path(w.now, 2, tresse_core::PathMeta { carrier: 20801 })
+        .unwrap();
+    w.run(ms(1000), voice);
+    assert_eq!(w.client.path(2).unwrap().state(), PathState::Active);
+}

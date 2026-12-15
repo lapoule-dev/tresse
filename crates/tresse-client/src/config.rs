@@ -18,7 +18,16 @@
 //! interface = "wlan0"
 //! pop = "203.0.113.10:51820"
 //! carrier = 0                          # MCC*1000+MNC of a cellular path
+//!
+//! [usb]                                # optional: pool tethered phones
+//! pop = "203.0.113.10:51820"           # default: the first path's PoP
+//! drivers = ["rndis_host", "cdc_ncm", "cdc_ether", "ipheth"]
+//! names = []                           # extra interface name prefixes
+//! scan_ms = 1000
+//! max_paths = 4
 //! ```
+//!
+//! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -62,6 +71,47 @@ pub struct PathConfig {
     pub carrier: u32,
 }
 
+/// Pooling of phones tethered over USB.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsbConfig {
+    /// PoP address used on pooled interfaces; default: the first path's.
+    pub pop: Option<SocketAddr>,
+    #[serde(default = "default_drivers")]
+    pub drivers: Vec<String>,
+    /// Interface name prefixes pooled whatever their driver.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Interval between scans, milliseconds.
+    #[serde(default = "default_scan_ms")]
+    pub scan_ms: u64,
+    /// Pooled paths at most at once.
+    #[serde(default = "default_max_paths")]
+    pub max_paths: usize,
+}
+
+fn default_drivers() -> Vec<String> {
+    crate::usb::TETHER_DRIVERS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn default_scan_ms() -> u64 {
+    1000
+}
+
+fn default_max_paths() -> usize {
+    4
+}
+
+impl UsbConfig {
+    /// The PoP address for pooled paths.
+    pub fn pop(&self, paths: &[PathConfig]) -> Option<SocketAddr> {
+        self.pop.or_else(|| paths.first().map(|p| p.pop))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ClientConfig {
     pub private_key: String,
@@ -74,15 +124,25 @@ pub struct ClientConfig {
     #[serde(default)]
     pub routes: Vec<String>,
     pub tun: TunConfig,
-    #[serde(rename = "path")]
+    #[serde(rename = "path", default)]
     pub paths: Vec<PathConfig>,
+    pub usb: Option<UsbConfig>,
 }
 
 impl ClientConfig {
     pub fn from_toml(s: &str) -> Result<Self, String> {
         let c: Self = toml::from_str(s).map_err(|e| e.to_string())?;
-        if c.paths.is_empty() {
-            return Err("at least one [[path]] is needed".into());
+        match &c.usb {
+            None if c.paths.is_empty() => {
+                return Err("at least one [[path]] or a [usb] section is needed".into());
+            }
+            Some(u) if u.pop(&c.paths).is_none() => {
+                return Err("[usb] needs pop when there is no [[path]]".into());
+            }
+            Some(u) if u.max_paths == 0 || u.scan_ms == 0 => {
+                return Err("[usb]: max_paths and scan_ms must be positive".into());
+            }
+            _ => {}
         }
         let mut ids: Vec<u8> = c.paths.iter().map(|p| p.id).collect();
         ids.sort_unstable();
