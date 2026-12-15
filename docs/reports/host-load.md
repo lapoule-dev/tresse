@@ -168,3 +168,23 @@ causes are not analysed here; that is the next item, the path state machine.
   simulator covers the state machine; the loopback test covers the driver's
   sleep.
 - The netem proxy bench was not re-run here; CI runs it on this branch.
+
+## Cost per packet
+
+`bench/profile.sh --check bench/profile-baseline.json` (instructions per packet, valgrind).
+
+| Case | Baseline | First version | Final |
+|---|---|---|---|
+| core/bulk-1400-1path | 2 615 | 3 292 (1.26×) | 2 774 (1.06×) |
+| core/bulk-1400-2paths | 2 686 | 3 627 (1.35×) | 2 848 (1.06×) |
+| core/rt-160-dup | 4 898 | 6 955 (1.42×) | 5 244 (1.07×) |
+
+The first version computed the session's deadline at every call to detect a
+late host. It now computes it only when more than `host_late` has passed
+since the previous call: under traffic, never. The give-back check returns at
+once when no path is suspect.
+
+The remaining 6–7 % comes from the work added on reception (separating
+packets that waited in our queue, the silence measured from a resumption)
+and from telling the paths that the session carries data. It is under the
+CI's 15 % threshold. The baseline is not updated.
