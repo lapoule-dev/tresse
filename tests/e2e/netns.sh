@@ -134,8 +134,22 @@ PING=$!
 # CPU time (user + system) of a process, in clock ticks.
 ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 C0=$(ticks "$CLIENT_PID"); P0=$(ticks "$POP_PID")
+# With STRACE=1, count the system calls of both ends during the transfer
+# (it slows them down: the CPU figures of such a run are not comparable).
+if [ -n "${STRACE:-}" ]; then
+  strace -c -f -p "$CLIENT_PID" -o "$WORK/strace-client.txt" & ST1=$!
+  strace -c -f -p "$POP_PID" -o "$WORK/strace-pop.txt" & ST2=$!
+  sleep 0.5
+fi
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -J > "$WORK/iperf1.json" || fail "iperf3"
 C1=$(ticks "$CLIENT_PID"); P1=$(ticks "$POP_PID")
+if [ -n "${STRACE:-}" ]; then
+  kill -INT "$ST1" "$ST2"; wait "$ST1" "$ST2" 2>/dev/null || true
+  for e in client pop; do
+    echo "- system calls, $e (strace -c, top 8):"
+    sed -n '3,10p' "$WORK/strace-$e.txt" | sed 's/^/    /'
+  done >> "$REPORT"
+fi
 wait $PING || true
 mbps() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(round(d['end']['sum_received']['bits_per_second']/1e6,1))" "$1"; }
 echo "- iperf3, both links: $(mbps "$WORK/iperf1.json") Mbit/s" >> "$REPORT"

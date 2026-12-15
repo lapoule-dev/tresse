@@ -55,17 +55,47 @@ impl<T: PacketDevice> PacketDevice for SessionDevice<T> {
         Ok(p.len())
     }
 
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let p = self
+            .rx
+            .try_lock()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?
+            .try_recv()
+            .map_err(|e| match e {
+                mpsc::error::TryRecvError::Empty => io::ErrorKind::WouldBlock,
+                mpsc::error::TryRecvError::Disconnected => io::ErrorKind::BrokenPipe,
+            })?;
+        let dst = buf
+            .get_mut(..p.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        dst.copy_from_slice(&p);
+        Ok(p.len())
+    }
+
     async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-        let own = match ip_src(packet) {
-            Some(IpAddr::V4(a)) => a == self.address,
-            Some(IpAddr::V6(a)) => Some(a) == self.address6,
-            None => false,
-        };
-        if !own {
+        if !self.own(packet) {
             // Spoofed, or IPv6 from a device that has no IPv6 address:
             // dropped silently.
             return Ok(packet.len());
         }
         self.tun.send(packet).await
+    }
+
+    async fn send_many(&self, packets: &mut Vec<Vec<u8>>) -> io::Result<usize> {
+        let before = packets.len();
+        packets.retain(|p| self.own(p));
+        let spoofed = before - packets.len();
+        Ok(self.tun.send_many(packets).await? + spoofed)
+    }
+}
+
+impl<T: PacketDevice> SessionDevice<T> {
+    /// Whether `packet` comes from this session's address.
+    fn own(&self, packet: &[u8]) -> bool {
+        match ip_src(packet) {
+            Some(IpAddr::V4(a)) => a == self.address,
+            Some(IpAddr::V6(a)) => Some(a) == self.address6,
+            None => false,
+        }
     }
 }

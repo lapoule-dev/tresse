@@ -1178,20 +1178,21 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         if let Some(data) = rx_buf.get(..n) {
                             self.on_inbound(i, from, data, &mut opened, &mut frames);
                         }
-                        write_frames(&*device, &mut frames, &mut self.stats).await;
                         count += 1;
                         next = if count < BATCH { try_recv_any(&self.sockets, &mut rx_buf) } else { None };
                     }
+                    // One write for the batch: the device can coalesce it.
+                    write_frames(&*device, &mut frames, &mut self.stats).await;
                 }
                 Some(inbound) = self.inbound_rx.recv() => {
                     let mut next = Some(inbound);
                     let mut count = 0;
                     while let Some(inbound) = next {
                         self.on_inbound(inbound.socket, inbound.from, &inbound.data, &mut opened, &mut frames);
-                        write_frames(&*device, &mut frames, &mut self.stats).await;
                         count += 1;
                         next = if count < BATCH { self.inbound_rx.try_recv().ok() } else { None };
                     }
+                    write_frames(&*device, &mut frames, &mut self.stats).await;
                 }
                 Some((id, msg)) = self.app_rx.recv(), if streams_on => {
                     if let Some(host) = self.streams.as_mut() {
@@ -1263,14 +1264,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     }
 }
 
-/// Write the inner packets the last datagram carried.
+/// Write the inner packets the last datagrams carried.
 async fn write_frames<D: PacketDevice>(device: &D, frames: &mut Vec<Vec<u8>>, stats: &mut Stats) {
-    for f in frames.drain(..) {
-        match device.send(&f).await {
-            Ok(_) => stats.device_tx += 1,
-            Err(e) => log_device_error(&e),
-        }
+    if frames.is_empty() {
+        return;
     }
+    match device.send_many(frames).await {
+        Ok(n) => stats.device_tx += n as u64,
+        Err(e) => log_device_error(&e),
+    }
+    frames.clear();
 }
 
 fn log_device_error(e: &io::Error) {

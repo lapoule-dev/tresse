@@ -29,4 +29,4 @@ pub use socket::{BindSpec, Interface, bind_udp};
 pub use streams::{Accepted, FromStream, StreamRx, StreamSetup, StreamStats, StreamTx};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use device::{TunSpec, open_tun};
+pub use device::{Tun, TunSpec, open_tun};
