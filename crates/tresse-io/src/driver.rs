@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
 use tresse_adapt::{Classifier, Policy};
 use tresse_core::{
@@ -35,6 +35,7 @@ use tresse_crypto::{CryptoError, CryptoModule, Opened, Sealed};
 use tresse_proto::{Class, PayloadType};
 
 use crate::device::PacketDevice;
+use crate::streams::{Accepted, AppMsg, StreamHost, StreamRx, StreamSetup, StreamStats, StreamTx};
 
 /// Largest inner packet or datagram handled.
 const BUF: usize = 2048;
@@ -87,6 +88,10 @@ pub struct PathInfo {
     /// Packets acknowledged and declared lost since the path opened.
     pub acked: u64,
     pub lost: u64,
+    /// One-way delay above the path's minimum, µs, and bytes in flight:
+    /// what keeps a path suspect or full.
+    pub relative_delay_us: i64,
+    pub in_flight: u64,
     pub remote: Option<SocketAddr>,
 }
 
@@ -109,6 +114,8 @@ pub struct Stats {
     /// Payloads the crypto module refused.
     pub open_rejected: u64,
     pub paths: Vec<PathInfo>,
+    /// Stream layer, if the driver carries streams.
+    pub streams: Option<StreamStats>,
 }
 
 /// Requests to a running driver.
@@ -137,6 +144,11 @@ pub enum Command {
     /// reused in this session: the peer keeps the old replay window.
     RemovePath(u8),
     Stats(oneshot::Sender<Stats>),
+    /// Open a stream towards `dst` (needs [`Driver::with_streams`]).
+    OpenStream {
+        dst: tresse_stream::Addr,
+        reply: oneshot::Sender<io::Result<(StreamTx, StreamRx)>>,
+    },
     Shutdown,
 }
 
@@ -224,6 +236,12 @@ impl DriverHandle {
         self.ask(Command::Stats).await
     }
 
+    /// Open a stream towards `dst`. Its first bytes leave with the open:
+    /// no round trip (ADR 0009).
+    pub async fn open_stream(&self, dst: tresse_stream::Addr) -> io::Result<(StreamTx, StreamRx)> {
+        self.ask(|reply| Command::OpenStream { dst, reply }).await?
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown).await;
     }
@@ -300,6 +318,11 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     outbox: Outbox,
     inbox: Inbox,
     stats: Stats,
+    /// Streams, if enabled; their applications' messages, and their wake-up.
+    streams: Option<Box<StreamHost>>,
+    app_tx: mpsc::UnboundedSender<AppMsg>,
+    app_rx: mpsc::UnboundedReceiver<AppMsg>,
+    wake: Arc<Notify>,
 }
 
 #[derive(Debug)]
@@ -378,6 +401,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         ));
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
         let (cmd_tx, commands) = mpsc::channel(16);
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
         let driver = Self {
             session,
             crypto,
@@ -396,6 +420,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 items: Vec::new(),
             },
             stats: Stats::default(),
+            streams: None,
+            app_tx,
+            app_rx,
+            wake: Arc::new(Notify::new()),
         };
         let inbound = driver.inbound_tx.clone();
         (
@@ -405,6 +433,72 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 inbound,
             },
         )
+    }
+
+    /// Carry streams (ADR 0009, 0010). Returns the queue of streams the peer
+    /// opens; with nobody taking them, they are refused.
+    pub fn with_streams(
+        mut self,
+        setup: StreamSetup,
+    ) -> io::Result<(Self, mpsc::Receiver<Accepted>)> {
+        let (host, accepted) = StreamHost::new(setup, self.app_tx.clone(), Arc::clone(&self.wake))?;
+        self.streams = Some(Box::new(host));
+        Ok((self, accepted))
+    }
+
+    /// Move stream data: outcomes, events, then as many payloads as the
+    /// paths take now.
+    fn pump_streams(&mut self) {
+        let Some(mut host) = self.streams.take() else {
+            return;
+        };
+        while let Some(o) = self.session.poll_outcome() {
+            host.on_outcome(o.tag, o.acked);
+        }
+        host.on_events();
+        let now = self.now();
+        let mut frames = [0u8; crate::streams::MAX_FRAMES];
+        let mut sealed = [0u8; BUF];
+        let overhead = host.cipher.overhead();
+        let ptype = host.cipher.payload_type();
+        while host.wants_to_send()
+            && self
+                .session
+                .can_send_tagged(now, crate::streams::MAX_FRAMES + overhead)
+        {
+            let Some(t) = host.poll_transmit(&mut frames) else {
+                break;
+            };
+            let Some(f) = frames.get(..t.len) else {
+                host.on_outcome(t.tag, false);
+                break;
+            };
+            let n = match host.cipher.seal(f, &mut sealed) {
+                Ok(n) => n,
+                Err(_) => {
+                    host.on_outcome(t.tag, false);
+                    break;
+                }
+            };
+            let payload = sealed.get(..n).unwrap_or_default();
+            let r = if t.urgent {
+                self.session
+                    .send_tagged_urgent(now, 0, ptype, payload, t.tag, &mut self.outbox)
+            } else {
+                self.session
+                    .send_tagged(now, 0, ptype, payload, t.tag, &mut self.outbox)
+            };
+            self.flush_outbox();
+            if let Err(e) = r {
+                tracing::debug!(error = ?e, tag = t.tag, "tagged send refused");
+                host.stats.send_refused += 1;
+                host.on_outcome(t.tag, false);
+                break;
+            }
+        }
+        // Refusals above are outcomes too.
+        host.on_events();
+        self.streams = Some(host);
     }
 
     fn now(&self) -> Instant {
@@ -571,10 +665,18 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
 
         let items = std::mem::take(&mut self.inbox.items);
         let buf = std::mem::take(&mut self.inbox.buf);
-        for &(_ptype, start, len) in &items {
+        for &(ptype, start, len) in &items {
             let Some(payload) = buf.get(start..start + len) else {
                 continue;
             };
+            if ptype == PayloadType::STREAM || ptype == PayloadType::STREAM_CLEAR {
+                // Stream payloads have their own AEAD (ADR 0010); never the
+                // IP crypto module.
+                if let Some(host) = self.streams.as_mut() {
+                    host.on_payload(ptype, payload);
+                }
+                continue;
+            }
             match self.crypto.open(payload, opened) {
                 Ok(Opened::Frame(n)) => {
                     if let Some(f) = opened.get(..n) {
@@ -602,6 +704,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         buf.clear();
         self.inbox.items = items;
         self.inbox.buf = buf;
+        // Feedback carries outcomes; payloads carry credit and data.
+        self.pump_streams();
     }
 
     fn drain_crypto(&mut self, scratch: &mut [u8]) {
@@ -626,6 +730,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 Event::Path(t) => tracing::info!(?t, "path transition"),
             }
         }
+        // Paths changed, a pace released, losses declared: streams move.
+        self.pump_streams();
     }
 
     fn snapshot(&self) -> Stats {
@@ -640,6 +746,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 loss_q16: p.loss_q16(),
                 acked: p.counters().0,
                 lost: p.counters().1,
+                relative_delay_us: p.relative_delay_us(),
+                in_flight: p.bytes_in_flight(),
                 remote: self
                     .bindings
                     .get(usize::from(p.id()))
@@ -648,6 +756,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     .and_then(|b| b.remote),
             })
             .collect();
+        s.streams = self.streams.as_ref().map(|h| h.snapshot());
         s
     }
 
@@ -687,6 +796,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             Command::Stats(reply) => {
                 let _ = reply.send(self.snapshot());
             }
+            Command::OpenStream { dst, reply } => {
+                let r = match self.streams.as_mut() {
+                    Some(host) => host.open(dst),
+                    None => Err(io::Error::new(io::ErrorKind::Unsupported, "streams off")),
+                };
+                let _ = reply.send(r);
+            }
             Command::Shutdown => return false,
         }
         true
@@ -721,6 +837,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             // then wait in the device's queue instead of being sealed into
             // nothing (a crypto handshake lost that way stalls for seconds).
             let can_send = self.session.paths().any(|p| p.usable_for(Class::Ctrl));
+            let streams_on = self.streams.is_some();
+            let wake = Arc::clone(&self.wake);
 
             tokio::select! {
                 biased;
@@ -754,6 +872,22 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         next = if count < BATCH { self.inbound_rx.try_recv().ok() } else { None };
                     }
                 }
+                Some((id, msg)) = self.app_rx.recv(), if streams_on => {
+                    if let Some(host) = self.streams.as_mut() {
+                        host.on_app(id, msg);
+                        for _ in 1..BATCH {
+                            let Ok((id, msg)) = self.app_rx.try_recv() else { break };
+                            host.on_app(id, msg);
+                        }
+                    }
+                    self.pump_streams();
+                }
+                () = wake.notified(), if streams_on => {
+                    if let Some(host) = self.streams.as_mut() {
+                        host.on_wake();
+                    }
+                    self.pump_streams();
+                }
                 r = device.recv(&mut dev_buf), if can_send => {
                     match r {
                         Ok(n) => {
@@ -778,6 +912,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     }
                     self.on_timer();
                 }
+            }
+            // Due timers run after the branch, not before it: the select is
+            // biased towards packets and commands, and under a steady flow
+            // its timer branch would never be polled (no path evaluation, no
+            // loss detection). Evaluating before reading would instead judge
+            // paths on a silence whose feedback already waits in the socket:
+            // each such spurious exit gives back everything in flight.
+            let now = self.now();
+            if self.session.poll_timeout(now).is_some_and(|t| t <= now) {
+                self.on_timer();
             }
         };
         self.sockets.clear();

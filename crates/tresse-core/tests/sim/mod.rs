@@ -312,9 +312,9 @@ impl World {
             &mut self.pop
         };
         let r = if urgent {
-            s.send_tagged_urgent(now, 0, PayloadType::TRESSE, payload, tag, &mut out)
+            s.send_tagged_urgent(now, 0, PayloadType::STREAM_CLEAR, payload, tag, &mut out)
         } else {
-            s.send_tagged(now, 0, PayloadType::TRESSE, payload, tag, &mut out)
+            s.send_tagged(now, 0, PayloadType::STREAM_CLEAR, payload, tag, &mut out)
         };
         self.enqueue(to_pop, out);
         r

@@ -29,15 +29,9 @@ jobs:
           for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
             cargo build --release --target "$target" --workspace
           done
-
-  # The Xcode project arrives with PR 12; until then the build step is a no-op.
-  app:
-    runs-on: macos-15
-    needs: rust
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      # The Xcode project arrives with PR 12; until then this step is a
+      # no-op. On the same runner: macOS arm64 runners are scarce, and a
+      # second job waits for one, at times until it is cancelled.
       - name: Build the app and the tunnel extension for the simulator
         run: |
           if [ ! -d apps/ios/Tresse.xcodeproj ]; then echo "no Xcode project yet"; exit 0; fi

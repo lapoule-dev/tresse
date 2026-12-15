@@ -1995,6 +1995,8 @@ dependencies = [
  "tresse-crypto",
  "tresse-io",
  "tresse-proto",
+ "tresse-proxy",
+ "tresse-stream",
 ]
 
 [[package]]
@@ -2012,6 +2014,7 @@ version = "0.0.0"
 dependencies = [
  "blake2 0.10.6",
  "boringtun",
+ "chacha20poly1305 0.10.1",
  "proptest",
  "snow",
  "tresse-core",
@@ -2029,6 +2032,7 @@ dependencies = [
  "tresse-core",
  "tresse-crypto",
  "tresse-proto",
+ "tresse-stream",
  "tun-rs",
 ]
 
@@ -2047,6 +2051,8 @@ dependencies = [
  "tresse-crypto",
  "tresse-io",
  "tresse-proto",
+ "tresse-proxy",
+ "tresse-stream",
 ]
 
 [[package]]
@@ -2055,6 +2061,21 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "siphasher",
+]
+
+[[package]]
+name = "tresse-proxy"
+version = "0.0.0"
+dependencies = [
+ "socket2",
+ "tokio",
+ "tracing",
+ "tresse-adapt",
+ "tresse-core",
+ "tresse-crypto",
+ "tresse-io",
+ "tresse-proto",
+ "tresse-stream",
 ]
 
 [[package]]

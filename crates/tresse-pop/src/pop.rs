@@ -11,14 +11,17 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tresse_adapt::Policy;
 use tresse_core::{PathConfig, Role, SessionConfig};
+use tresse_crypto::StreamCipher;
 use tresse_crypto::{
     AnyModule, Established, HANDSHAKE_MAX, HandshakePacket, NullModule, Responder, STAGE_INIT,
     STAGE_RESPONSE, StaticKeypair, WgEmbedded, decode_handshake, encode_handshake, from_hex,
     handshake_mac_key, random,
 };
-use tresse_io::{Driver, DriverConfig, DriverHandle, PacketDevice, Stats};
+use tresse_io::{Driver, DriverConfig, DriverHandle, PacketDevice, Stats, StreamSetup};
 use tresse_proto::mac::MacKey;
 use tresse_proto::peek_session_id;
+use tresse_proxy::{Egress, EgressPolicy};
+use tresse_stream::Side;
 
 use crate::config::{CryptoChoice, PopConfig};
 use crate::device::{SESSION_QUEUE, SessionDevice, ipv4_dst};
@@ -99,6 +102,8 @@ pub struct Pop<T: PacketDevice> {
     keypair: StaticKeypair,
     hs_key: MacKey,
     crypto: CryptoChoice,
+    /// `None`: streams are refused.
+    egress: Option<Arc<EgressPolicy>>,
     socket: Arc<UdpSocket>,
     tun: Arc<T>,
     devices: Vec<DeviceState>,
@@ -159,6 +164,10 @@ impl<T: PacketDevice> Pop<T> {
             hs_key: handshake_mac_key(&keypair.public),
             keypair,
             crypto: cfg.crypto,
+            egress: match cfg.egress.enabled {
+                true => Some(Arc::new(cfg.egress.policy().map_err(bad)?)),
+                false => None,
+            },
             socket: Arc::new(socket),
             tun,
             devices,
@@ -312,6 +321,15 @@ impl<T: PacketDevice> Pop<T> {
             crypto_tick: Duration::from_millis(100),
         };
         let (driver, handle) = Driver::new(cfg, device, crypto);
+        let streams = StreamSetup::new(StreamCipher::new(&est.stream_keys), Side::Responder);
+        let (driver, accepted) = driver.with_streams(streams)?;
+        if let Some(policy) = &self.egress {
+            let egress = Egress {
+                policy: Arc::clone(policy),
+                ..Egress::new(EgressPolicy::default())
+            };
+            tokio::spawn(egress.run(accepted));
+        }
         tokio::spawn(driver.run());
         let index = handle.add_shared_socket(Arc::clone(&self.socket)).await?;
         debug_assert_eq!(index, 0);
