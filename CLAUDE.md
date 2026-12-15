@@ -13,6 +13,7 @@ Read `BRIEF.md` (the specification) and `ROADMAP.md` (the pull-request sequence)
 ## Architecture rules
 
 - `tresse-proto`, `tresse-core` and `tresse-node` are I/O-free: no socket, no clock, no async runtime. They are driven by events (`on_datagram`, `on_timer`) and return actions (send on a path, deliver, set a timer). Time is passed in.
+- `tresse-proto` and `tresse-core` are `no_std` without `alloc`, use no floating point and have no panicking path: fixed capacities through const generics, the caller owns the memory (ADR 0003).
 - `unsafe` is forbidden outside platform adapters and FFI; where it appears it is justified in a comment.
 - Verify the header MAC before any state update. Stay silent towards invalid packets.
 - Never send more than 3× the bytes received to an unvalidated address.
