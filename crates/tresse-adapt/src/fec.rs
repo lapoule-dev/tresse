@@ -518,10 +518,16 @@ impl<const W: usize, const S: usize, const R: usize> Decoder<W, S, R> {
         }
         let i = Self::slot(seq);
         if self.have.get(i).copied().unwrap_or(false) {
-            self.stats.duplicates += 1;
             if let Some(n) = self.natural.get_mut(i) {
                 *n = true;
             }
+            // Held as the empty frame that stood for one too large to
+            // code: solving gave nothing back, so this one is new.
+            let empty = self.lens.get(i).is_some_and(|&l| l <= 2);
+            if empty && !frame.is_empty() {
+                return true;
+            }
+            self.stats.duplicates += 1;
             return false;
         }
         if let Some(n) = self.natural.get_mut(i) {
@@ -981,6 +987,39 @@ mod tests {
         back.sort_unstable();
         let want: Vec<u16> = (0..100).filter(|s| s % 10 == 4).collect();
         assert_eq!(back, want, "{:?}", dec.stats());
+    }
+
+    #[test]
+    fn a_frame_too_large_to_code_is_new_after_solving_found_it_empty() {
+        let mut enc = Enc::new();
+        enc.adapt(Report {
+            loss_permille: 500,
+            burst: 2,
+        });
+        let mut dec = Dec::new();
+        let mut buf = [0u8; 256];
+        let big = frame(1, 200);
+        // Frame 1 is late (another path): repairs solve it, as the empty
+        // frame the encoder coded, before it arrives.
+        for seq in 0..4u16 {
+            let f = if seq == 1 {
+                big.clone()
+            } else {
+                frame(seq, 40)
+            };
+            let due = enc.push(seq, &f);
+            if seq != 1 {
+                assert!(dec.on_frame(seq, &f));
+            }
+            for _ in 0..due {
+                let l = enc.repair(&mut buf).unwrap();
+                dec.on_repair(&buf[..l]);
+            }
+        }
+        assert!(dec.poll(&mut buf).is_none(), "nothing to give back");
+        assert!(dec.have[Dec::slot(1)], "solved as empty");
+        assert!(dec.on_frame(1, &big), "{:?}", dec.stats());
+        assert!(!dec.on_frame(2, &frame(2, 40)));
     }
 
     #[test]
