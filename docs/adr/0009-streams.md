@@ -133,3 +133,30 @@ time. The evaluation and its measurements are in
   recursion, bounded stack use. A kernel module is not planned. Batched
   system calls, UDP segmentation offload and a PoP sharded per core come
   first.
+
+## Note: correspondence with MPTCP
+
+Not a decision to support MPTCP. The table records that stream semantics
+can host a terminated MPTCP connection later (an MPTCP ingress at the PoP,
+or between PoPs, BRIEF section 7) without changing the frame format.
+
+Translation happens only by terminating MPTCP: its data-level byte stream
+becomes one tresse stream. Packets are never rewritten one by one, and
+MPTCP subflows are not carried inside tresse paths, which would stack two
+congestion controls and two reorderings.
+
+| MPTCP | tresse |
+|---|---|
+| Connection (data-level byte stream) | Stream |
+| Data sequence number (`DSS` mapping) | Stream offset |
+| Destination of the connection | `OPEN` destination (from an explicit proxy request, such as SOCKS) |
+| Subflow | No one-to-one counterpart: the scheduler chooses paths per payload |
+| `MP_PRIO` backup subflow | Path preference (standby); not a per-stream property today |
+| `ADD_ADDR` / `REMOVE_ADDR` | Path opened or closed at session level |
+| `DATA_FIN`, one per direction | `DATA` with `FIN`, one per direction (half-close) |
+| `MP_FASTCLOSE`, TCP reset | `RESET` with a code |
+| Receive window at data level | `CREDIT` |
+
+Gaps, if an MPTCP ingress is built: a per-stream hint for backup-only
+paths would be needed to honour `MP_PRIO`, and an MPTCP client reaches
+arbitrary destinations only through an authenticated explicit proxy.
