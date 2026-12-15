@@ -1,0 +1,37 @@
+[package]
+name = "tresse-ffi"
+description = "tresse C interface: the client tunnel for the iOS and Android shells."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tresse-client = { path = "../tresse-client" }
+tresse-core = { path = "../tresse-core" }
+tresse-io = { path = "../tresse-io" }
+tokio = { version = "1", features = ["net", "time", "sync", "rt", "rt-multi-thread"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tresse-crypto = { path = "../tresse-crypto" }
+tresse-pop = { path = "../tresse-pop" }
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt", "rt-multi-thread"] }
+
+# The workspace lints, except `unsafe_code = "forbid"`: a C interface
+# dereferences the pointers it is given. Each `unsafe` block says what it
+# relies on.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

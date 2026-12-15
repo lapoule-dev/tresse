@@ -17,7 +17,8 @@
 //!
 //! [[path]]
 //! id = 0
-//! interface = "wlan0"
+//! interface = "wlan0"                 # Linux, Android
+//! interface_index = 12                 # Apple systems, instead
 //! pop = "203.0.113.10:51820"
 //! carrier = 0                          # MCC*1000+MNC of a cellular path
 //! metered = false                      # true: backup only (ADR 0015)
@@ -96,7 +97,12 @@ fn default_control() -> PathBuf {
 pub struct PathConfig {
     pub id: u8,
     /// Interface to bind to; absent follows the routing table.
+    #[serde(default)]
     pub interface: Option<String>,
+    /// The same by index, for Apple systems, where sockets bind by index
+    /// (`IP_BOUND_IF`); the shell resolves it (`if_nametoindex`).
+    #[serde(default)]
+    pub interface_index: Option<u32>,
     pub pop: SocketAddr,
     /// Mobile network (MCC × 1000 + MNC), 0 if not cellular or unknown.
     #[serde(default)]
@@ -105,6 +111,13 @@ pub struct PathConfig {
     /// is in service, and the PoP is told to do the same (ADR 0015).
     #[serde(default)]
     pub metered: bool,
+}
+
+impl PathConfig {
+    /// One path from the body of a `[[path]]` table.
+    pub fn from_toml(s: &str) -> Result<Self, String> {
+        toml::from_str(s).map_err(|e| e.to_string())
+    }
 }
 
 /// Pooling of phones tethered over USB.

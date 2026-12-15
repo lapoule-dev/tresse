@@ -29,6 +29,16 @@ jobs:
           for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
             cargo build --release --target "$target" --workspace
           done
+      # The C interface (ADR 0022): linked from C on the host, then
+      # packaged for the app.
+      - name: C interface on the host
+        run: scripts/ffi-smoke.sh
+      - name: XCFramework
+        run: scripts/build-xcframework.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tresse.xcframework
+          path: target/xcframework/Tresse.xcframework
       # The Xcode project arrives with PR 12; until then this step is a
       # no-op. On the same runner: macOS arm64 runners are scarce, and a
       # second job waits for one, at times until it is cancelled.

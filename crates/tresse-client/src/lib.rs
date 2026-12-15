@@ -1,4 +1,5 @@
-//! tresse client for Linux: one session to the PoP over every configured
+//! tresse client: the Linux daemon, and in [`tunnel`] the portable part
+//! the iOS and Android shells run through `tresse-ffi`. On Linux: one session to the PoP over every configured
 //! interface at once.
 //!
 //! - Each path is a UDP socket bound to one interface (`SO_BINDTODEVICE`), so
@@ -16,6 +17,7 @@ pub mod config;
 pub mod control;
 #[cfg(target_os = "linux")]
 mod daemon;
+pub mod tunnel;
 pub mod usb;
 
 pub use config::{ClientConfig, PathConfig};

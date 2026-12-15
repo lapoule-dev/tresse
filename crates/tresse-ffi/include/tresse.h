@@ -1,0 +1,81 @@
+/*
+ * tresse C interface: the client tunnel, for the iOS and Android shells.
+ *
+ * The shell owns the platform tunnel (NEPacketTunnelProvider, VpnService)
+ * and its packets; Rust owns everything else: sockets bound per interface,
+ * handshake, session, scheduling, repair. Every function may be called from
+ * any thread. Strings are NUL-terminated UTF-8.
+ *
+ * Kept by hand in step with crates/tresse-ffi/src/lib.rs; the CI compiles
+ * and runs a C program against it.
+ */
+#ifndef TRESSE_H
+#define TRESSE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct tresse_tunnel tresse_tunnel;
+
+/*
+ * Receives one IP packet leaving the tunnel towards the device. Called
+ * from a tresse thread, one call at a time; `packet` is valid for the
+ * duration of the call only.
+ */
+typedef void (*tresse_write_fn)(void *ctx, const uint8_t *packet, size_t len);
+
+/*
+ * Start a tunnel from a client configuration (TOML, as tresse-client
+ * reads it; on Apple systems each [[path]] carries `interface_index`).
+ * Returns at once: the handshake runs in the background and is retried
+ * until tresse_stop. NULL if the configuration is invalid; the reason is
+ * then written to `err` (truncated to `err_cap`, NUL-terminated).
+ */
+tresse_tunnel *tresse_start(const char *config_toml, tresse_write_fn write,
+                            void *ctx, char *err, size_t err_cap);
+
+/*
+ * Hand one IP packet from the device to the tunnel. False if it was
+ * dropped (queue full, or too large).
+ */
+bool tresse_packet_in(tresse_tunnel *t, const uint8_t *packet, size_t len);
+
+/*
+ * Add or replace one path, described as the body of a [[path]] table
+ * ("id = 1\npop = \"203.0.113.10:51820\"\ninterface_index = 12"). Call it
+ * when an interface comes up or changes. False if the description is
+ * invalid.
+ */
+bool tresse_path_up(tresse_tunnel *t, const char *path_toml);
+
+/* Remove a path at once: its interface is gone. */
+void tresse_path_down(tresse_tunnel *t, uint8_t path_id);
+
+/*
+ * Write the tunnel's state as JSON to `buf` (truncated to `cap`,
+ * NUL-terminated). Returns the length of the whole document, without the
+ * NUL: call again with a larger buffer if it is >= cap.
+ *
+ * {"state":"connecting|up|failed","session":"0000abcd","error":"...",
+ *  "paths":[{"id":0,"state":"Active","srtt_us":21000,"loss_pct":0,
+ *            "acked":10,"lost":0,"bandwidth_kbps":4000}],
+ *  "device_rx":0,"device_tx":0,"udp_rx":0,"udp_tx":0,"dropped":0}
+ */
+size_t tresse_status(tresse_tunnel *t, char *buf, size_t cap);
+
+/* Stop the tunnel and free it. `t` must not be used afterwards. */
+void tresse_stop(tresse_tunnel *t);
+
+/* The library's version, a static string. */
+const char *tresse_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRESSE_H */
