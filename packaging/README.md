@@ -11,7 +11,8 @@ as artifacts of each run. There is no apt repository yet: `apt install`
 takes the downloaded file.
 
 Each package installs a systemd unit, disabled, and an example
-configuration under `/usr/share/doc/<package>/`: copy it to
+configuration, `/usr/share/tresse/pop.toml.example` or
+`client.toml.example`: copy it to
 `/etc/tresse/`, set the keys (`tresse-pop keygen`, `tresse-client
 keygen`), then `systemctl enable --now <package>`.
 

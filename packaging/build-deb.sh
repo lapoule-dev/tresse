@@ -25,7 +25,8 @@ for b in $bins; do
   install -m 0755 "target/release/$b" "$root/usr/bin/$b"
 done
 install -m 0644 "packaging/$name/$pkg.service" "$root/lib/systemd/system/"
-install -m 0644 "packaging/$name/$name.toml.example" "$root/usr/share/doc/$pkg/"
+# Not under /usr/share/doc: minimal images drop that directory.
+install -m 0644 "packaging/$name/$name.toml.example" "$root/usr/share/tresse/"
 install -m 0644 README.md "$root/usr/share/doc/$pkg/"
 case "$name" in
   pop)
@@ -59,7 +60,7 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 if [ ! -e /etc/tresse/$name.toml ]; then
-    echo "$pkg: copy /usr/share/doc/$pkg/$name.toml.example to /etc/tresse/$name.toml, edit it, then: systemctl enable --now $pkg"
+    echo "$pkg: copy /usr/share/tresse/$name.toml.example to /etc/tresse/$name.toml, edit it, then: systemctl enable --now $pkg"
 fi
 POSTINST
 cat > "$root/DEBIAN/prerm" <<PRERM
