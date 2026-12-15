@@ -94,3 +94,94 @@ fn bind_interface(socket: &Socket, iface: &Interface, v6: bool) -> io::Result<()
         socket.bind_device_by_index_v4(Some(*index))
     }
 }
+
+/// Datagrams read from a UDP socket in one system call (`recvmmsg` on
+/// Linux, through quinn-udp; one at a time elsewhere). The buffers are
+/// allocated once.
+pub struct RecvBatch {
+    state: quinn_udp::UdpSocketState,
+    buf: Vec<u8>,
+    meta: [quinn_udp::RecvMeta; RECV_BATCH],
+    count: usize,
+}
+
+/// Datagrams one read can give.
+pub const RECV_BATCH: usize = 32;
+/// Room for one datagram: more than a tunnel datagram ever needs.
+const RECV_SLOT: usize = 2048;
+
+impl std::fmt::Debug for RecvBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecvBatch")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RecvBatch {
+    /// The state quinn-udp wants is made on a throwaway socket: making it on
+    /// the path socket would change that socket's path MTU behaviour
+    /// (ADR 0019). Reading does not use it.
+    pub fn new() -> io::Result<Self> {
+        let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        Ok(Self {
+            state: quinn_udp::UdpSocketState::new((&probe).into())?,
+            buf: vec![0; RECV_BATCH * RECV_SLOT],
+            meta: [quinn_udp::RecvMeta::default(); RECV_BATCH],
+            count: 0,
+        })
+    }
+
+    /// Read what `socket` has queued, waiting for at least one datagram.
+    /// Returns how many were read.
+    pub fn poll_recv(
+        &mut self,
+        socket: &tokio::net::UdpSocket,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<usize>> {
+        loop {
+            match socket.poll_recv_ready(cx) {
+                std::task::Poll::Ready(Ok(())) => {}
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+            match self.try_recv(socket) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                r => return std::task::Poll::Ready(r),
+            }
+        }
+    }
+
+    /// Read what `socket` has queued, without waiting (`WouldBlock` if
+    /// nothing is).
+    pub fn try_recv(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+        self.count = 0;
+        let Self {
+            state, buf, meta, ..
+        } = self;
+        let mut slots = buf.chunks_mut(RECV_SLOT);
+        let mut iovs: [std::io::IoSliceMut<'_>; RECV_BATCH] =
+            std::array::from_fn(|_| std::io::IoSliceMut::new(slots.next().unwrap_or_default()));
+        let n = socket.try_io(tokio::io::Interest::READABLE, || {
+            state.recv(socket.into(), &mut iovs, meta)
+        })?;
+        self.count = n.min(RECV_BATCH);
+        Ok(self.count)
+    }
+
+    /// The datagrams of the last read: sender and bytes. A slot holding
+    /// several datagrams of one sender (receive offload) gives each.
+    pub fn datagrams(&self) -> impl Iterator<Item = (SocketAddr, &[u8])> + '_ {
+        self.meta
+            .iter()
+            .take(self.count)
+            .enumerate()
+            .flat_map(move |(i, m)| {
+                let slot = self
+                    .buf
+                    .get(i * RECV_SLOT..i * RECV_SLOT + m.len.min(RECV_SLOT))
+                    .unwrap_or_default();
+                slot.chunks(m.stride.max(1)).map(move |d| (m.addr, d))
+            })
+    }
+}

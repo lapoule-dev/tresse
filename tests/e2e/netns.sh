@@ -133,7 +133,10 @@ ip netns exec tc ping -i 0.02 -c 150 -W 1 192.0.2.2 > "$WORK/ping-load.log" &
 PING=$!
 # CPU time (user + system) of a process, in clock ticks.
 ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+# Read- and write-like system calls of a process (cheap, unlike strace).
+sysc() { awk '/^sysc/{printf "%s ", $2}' "/proc/$1/io"; }
 C0=$(ticks "$CLIENT_PID"); P0=$(ticks "$POP_PID")
+CS0=$(sysc "$CLIENT_PID"); PS0=$(sysc "$POP_PID")
 # With STRACE=1, count the system calls of both ends during the transfer
 # (it slows them down: the CPU figures of such a run are not comparable).
 if [ -n "${STRACE:-}" ]; then
@@ -143,6 +146,7 @@ if [ -n "${STRACE:-}" ]; then
 fi
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -J > "$WORK/iperf1.json" || fail "iperf3"
 C1=$(ticks "$CLIENT_PID"); P1=$(ticks "$POP_PID")
+CS1=$(sysc "$CLIENT_PID"); PS1=$(sysc "$POP_PID")
 if [ -n "${STRACE:-}" ]; then
   kill -INT "$ST1" "$ST2"; wait "$ST1" "$ST2" 2>/dev/null || true
   for e in client pop; do
@@ -153,13 +157,20 @@ fi
 wait $PING || true
 mbps() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(round(d['end']['sum_received']['bits_per_second']/1e6,1))" "$1"; }
 echo "- iperf3, both links: $(mbps "$WORK/iperf1.json") Mbit/s" >> "$REPORT"
-python3 - "$WORK/iperf1.json" $((C1 - C0)) $((P1 - P0)) "$(getconf CLK_TCK)" >> "$REPORT" <<'PY'
+python3 - "$WORK/iperf1.json" $((C1 - C0)) $((P1 - P0)) "$(getconf CLK_TCK)" \
+  "$CS0" "$CS1" "$PS0" "$PS1" >> "$REPORT" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 gbit = d["end"]["sum_received"]["bytes"] * 8 / 1e9
 hz = int(sys.argv[4])
 c, p = int(sys.argv[2]) / hz, int(sys.argv[3]) / hz
 print(f"- CPU per Gbit carried: client {c / gbit:.2f} s, PoP {p / gbit:.2f} s ({gbit:.2f} Gbit in the run)")
+# Inner packets of a full-size TCP segment: about 1 per 1448 bytes.
+pkts = d["end"]["sum_received"]["bytes"] / 1448
+def per(a, b):
+    r = [int(y) - int(x) for x, y in zip(a.split(), b.split())]
+    return f"{r[0] / pkts:.2f} reads, {r[1] / pkts:.2f} writes"
+print(f"- system calls per carried packet: client {per(sys.argv[5], sys.argv[6])}; PoP {per(sys.argv[7], sys.argv[8])}")
 PY
 echo "- 50 Hz ping under that load, no cut: $(loss_of "$WORK/ping-load.log") % loss, longest gap $(max_gap "$WORK/ping-load.log" 150) packet(s)" >> "$REPORT"
 

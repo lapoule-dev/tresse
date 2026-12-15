@@ -25,7 +25,7 @@ pub use driver::{
     PathInfo, Stats,
 };
 pub use handshake::{ConnectOptions, connect};
-pub use socket::{BindSpec, Interface, bind_udp};
+pub use socket::{BindSpec, Interface, RECV_BATCH, RecvBatch, bind_udp};
 pub use streams::{Accepted, FromStream, StreamRx, StreamSetup, StreamStats, StreamTx};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

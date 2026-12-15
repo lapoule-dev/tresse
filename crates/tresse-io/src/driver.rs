@@ -44,6 +44,7 @@ use tresse_proto::{Class, PayloadType};
 
 use crate::device::PacketDevice;
 use crate::fec::{FecFlows, FecStats};
+use crate::socket::RecvBatch;
 use crate::streams::{Accepted, AppMsg, StreamHost, StreamRx, StreamSetup, StreamStats, StreamTx};
 
 /// Largest inner packet or datagram handled.
@@ -56,6 +57,9 @@ const OUTBOX_ITEMS: usize = 128;
 const OUTBOX_HEADROOM: usize = 16;
 /// Most datagrams in one offloaded send (the kernel takes up to 64).
 const GSO_SEGMENTS: usize = 32;
+/// Socket reads handled per wake-up, each of up to [`crate::RECV_BATCH`]
+/// datagrams.
+const RECV_ROUNDS: usize = 2;
 /// Deliveries one datagram may produce (one, in practice).
 const INBOX_ITEMS: usize = 8;
 /// Relayed datagrams queued each way: past this they are dropped, as a
@@ -448,15 +452,15 @@ fn gso_state(local: SocketAddr) -> Option<quinn_udp::UdpSocketState> {
     (state.max_gso_segments() > 1).then_some(state)
 }
 
-/// Wait until one of the sockets the loop reads has a datagram, read it
-/// into `buf`: `(socket index, sender, length)`. Starts after the socket
-/// served last, so a busy socket cannot hide the others.
+/// Wait until one of the sockets the loop reads has datagrams, read a
+/// batch of them into `rx`: returns the socket's index. Starts after the
+/// socket served last, so a busy socket cannot hide the others.
 fn poll_sockets(
     sockets: &[Option<SocketSlot>],
     next: &mut usize,
     cx: &mut Context<'_>,
-    buf: &mut [u8],
-) -> Poll<(usize, SocketAddr, usize)> {
+    rx: &mut RecvBatch,
+) -> Poll<usize> {
     let count = sockets.len();
     for k in 0..count {
         let i = (*next + k) % count;
@@ -469,11 +473,10 @@ fn poll_sockets(
         // A socket error (an ICMP report, say) is not a datagram: poll the
         // same socket again, a bounded number of times.
         for _ in 0..4 {
-            let mut rb = tokio::io::ReadBuf::new(buf);
-            match slot.socket.poll_recv_from(cx, &mut rb) {
-                Poll::Ready(Ok(from)) => {
+            match rx.poll_recv(&slot.socket, cx) {
+                Poll::Ready(Ok(_)) => {
                     *next = (i + 1) % count;
-                    return Poll::Ready((i, from, rb.filled().len()));
+                    return Poll::Ready(i);
                 }
                 Poll::Ready(Err(_)) => continue,
                 Poll::Pending => break,
@@ -483,15 +486,12 @@ fn poll_sockets(
     Poll::Pending
 }
 
-/// A datagram already queued on one of the read sockets, if any.
-fn try_recv_any(
-    sockets: &[Option<SocketSlot>],
-    buf: &mut [u8],
-) -> Option<(usize, SocketAddr, usize)> {
+/// A batch already queued on one of the read sockets, if any.
+fn try_recv_any(sockets: &[Option<SocketSlot>], rx: &mut RecvBatch) -> Option<usize> {
     sockets.iter().enumerate().find_map(|(i, s)| {
         let slot = s.as_ref().filter(|s| s.read)?;
-        let (n, from) = slot.socket.try_recv_from(buf).ok()?;
-        Some((i, from, n))
+        rx.try_recv(&slot.socket).ok().filter(|&n| n > 0)?;
+        Some(i)
     })
 }
 
@@ -1262,7 +1262,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let mut sealed = vec![0u8; BUF];
         let mut opened = vec![0u8; BUF];
         let mut frame = vec![0u8; BUF + FRAME_OVERHEAD];
-        let mut rx_buf = vec![0u8; BUF];
+        let mut rx = RecvBatch::new()?;
         let mut next_socket = 0usize;
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(INBOX_ITEMS);
         let mut next_tick = TokioInstant::now() + self.crypto_tick;
@@ -1299,17 +1299,17 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         None => break Ok(()),
                     }
                 }
-                (i, from, n) = std::future::poll_fn(|cx| {
-                    poll_sockets(&self.sockets, &mut next_socket, cx, &mut rx_buf)
+                i = std::future::poll_fn(|cx| {
+                    poll_sockets(&self.sockets, &mut next_socket, cx, &mut rx)
                 }) => {
-                    let mut next = Some((i, from, n));
-                    let mut count = 0;
-                    while let Some((i, from, n)) = next {
-                        if let Some(data) = rx_buf.get(..n) {
+                    let mut next = Some(i);
+                    let mut rounds = 0;
+                    while let Some(i) = next {
+                        for (from, data) in rx.datagrams() {
                             self.on_inbound(i, from, data, &mut opened, &mut frames);
                         }
-                        count += 1;
-                        next = if count < BATCH { try_recv_any(&self.sockets, &mut rx_buf) } else { None };
+                        rounds += 1;
+                        next = if rounds < RECV_ROUNDS { try_recv_any(&self.sockets, &mut rx) } else { None };
                     }
                     // One write for the batch: the device can coalesce it.
                     write_frames(&*device, &mut frames, &mut self.stats).await;
