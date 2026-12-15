@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
-use tresse_adapt::udp::{FRAME_OVERHEAD, Frame, decode_frame, encode_frame};
+use tresse_adapt::udp::{FRAME_OVERHEAD, Frame, Mode, decode_frame, encode_frame};
 use tresse_adapt::{Classifier, Policy};
 use tresse_core::{
     Deliver, Delivery, Event, HOST_STASH, Instant, PathConfig, PathMeta, PathState, Role, Session,
@@ -185,9 +185,12 @@ pub struct Datagram {
     /// Identifies the flow at both ends; chosen by the client.
     pub flow: u32,
     pub remote: SocketAddr,
-    /// Real-time traffic: sent in the interactive class (duplicated on two
-    /// paths); otherwise bulk. The peer learns it with the datagram.
-    pub rt: bool,
+    /// How the datagram crosses the paths; the peer learns it with the
+    /// datagram.
+    pub mode: Mode,
+    /// The flow's datagram number in this direction, for the receiver's
+    /// reorder buffer (striped flows).
+    pub seq: u16,
     pub payload: Vec<u8>,
 }
 
@@ -523,7 +526,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let f = Frame {
             flow: d.flow,
             remote: d.remote,
-            rt: d.rt,
+            mode: d.mode,
+            seq: d.seq,
             payload: &d.payload,
         };
         let Some(n) = encode_frame(&f, frame) else {
@@ -544,7 +548,11 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let now = self.now();
         // One label per flow: the scheduler keeps a flow on its path.
         let label = (d.flow ^ (d.flow >> 16)) as u16;
-        let class = if d.rt { Class::Rt } else { Class::Bulk };
+        let class = match d.mode {
+            Mode::Bulk => Class::Bulk,
+            Mode::Stripe => Class::Stripe,
+            Mode::Rt => Class::Rt,
+        };
         match self
             .session
             .send(now, class, label, ptype, payload, &mut self.outbox)
@@ -577,7 +585,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let d = Datagram {
             flow: f.flow,
             remote: f.remote,
-            rt: f.rt,
+            mode: f.mode,
+            seq: f.seq,
             payload: f.payload.to_vec(),
         };
         if out.try_send(d).is_ok() {

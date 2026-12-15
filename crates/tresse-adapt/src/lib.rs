@@ -5,6 +5,7 @@
 //!   from the IP header of the inner packet.
 //! - [`udp`]: UDP datagrams read from and written to IP packets, and the
 //!   relay frame that carries them between client and PoP (ADR 0014).
+//! - [`reorder`]: the reorder buffer of a striped flow (ADR 0016).
 //!
 //! Opening a TUN device is I/O and lives in `tresse-io` (ADR 0005); this
 //! crate is embeddable like the core (ADR 0003): `no_std`, no `alloc`, no
@@ -19,6 +20,7 @@
 )]
 
 mod classify;
+pub mod reorder;
 pub mod udp;
 
 pub use classify::{Classified, Classifier, Policy};

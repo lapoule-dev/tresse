@@ -423,10 +423,41 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         // The rate the peer reports follows what was sent on the path; the
         // windowed maximum keeps a path that got little traffic from looking
         // slow forever.
-        let rate = match s.path.peer_delivery_kbps().max(s.path.bandwidth_kbps()) {
+        let rate = match Self::measured_kbps(s) {
             0 => self.cfg.default_rate_kbps,
             r => r,
         };
+        self.completion_at(s, bytes, rate)
+    }
+
+    fn measured_kbps(s: &Slot<H, R>) -> u32 {
+        s.path.peer_delivery_kbps().max(s.path.bandwidth_kbps())
+    }
+
+    /// Like [`Session::completion_us`] for a striped payload. A path that
+    /// shows no queue delivered all it was given: its measured rate says
+    /// how much it got, not how much it can carry, and judged on it a path
+    /// that got little would stay unused while another overflows. Such a
+    /// path is credited at least `default_rate_kbps`; once it queues, its
+    /// measured rate holds.
+    fn stripe_cost_us(&self, s: &Slot<H, R>, bytes: usize) -> u64 {
+        let rtt = s.path.rtt();
+        let queueing = match (rtt.latest(), rtt.min()) {
+            (Some(last), Some(min)) => {
+                last.saturating_sub(min) > (min / 4).max(Duration::from_millis(5))
+            }
+            _ => false,
+        };
+        let measured = Self::measured_kbps(s);
+        let rate = if queueing && measured > 0 {
+            measured
+        } else {
+            measured.max(self.cfg.default_rate_kbps)
+        };
+        self.completion_at(s, bytes, rate)
+    }
+
+    fn completion_at(&self, s: &Slot<H, R>, bytes: usize, rate: u32) -> u64 {
         let queued = s.path.bytes_in_flight().saturating_add(bytes as u64);
         // bits / (kbit/s) = ms; × 1000 = µs.
         let drain = queued.saturating_mul(8_000) / u64::from(rate.max(1));
@@ -504,6 +535,39 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
         SendReport {
             first: best,
+            duplicate: None,
+        }
+    }
+
+    /// Path for one striped payload (a relayed flow spread over every path,
+    /// ADR 0016): where it would arrive first among the paths with room in
+    /// their window, each payload on its own. Paths back in service carry
+    /// their probe like tagged payloads do, so they are re-evaluated with
+    /// real data. Nothing waits: without room, the payload is dropped and
+    /// the flow's own transport slows down.
+    fn pick_stripe(&self, bytes: usize) -> SendReport {
+        let any_usable = self
+            .paths
+            .iter()
+            .flatten()
+            .any(|s| s.path.usable_for(Class::Stripe));
+        let best = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| {
+                (s.path.usable_for(Class::Stripe) && s.path.has_room(bytes))
+                    || s.path.can_probe(bytes)
+            })
+            .min_by_key(|s| self.stripe_cost_us(s, bytes))
+            .map(|s| s.path.id());
+        let first = match best {
+            Some(p) => Some(p),
+            None if any_usable => None,
+            None => self.best_with_fallback(Class::Bulk),
+        };
+        SendReport {
+            first,
             duplicate: None,
         }
     }
@@ -676,7 +740,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
         let plan = match class {
             Class::Rt => self.pick_rt(),
-            Class::Bulk | Class::Stripe => self.pick_bulk(now, flow_label, payload.len()),
+            Class::Bulk => self.pick_bulk(now, flow_label, payload.len()),
+            Class::Stripe => self.pick_stripe(payload.len()),
             Class::Ctrl => SendReport {
                 first: self.best_with_fallback(Class::Ctrl),
                 duplicate: None,
@@ -735,7 +800,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .paths
                     .iter()
                     .flatten()
-                    .any(|s| s.path.usable_for(Class::Bulk));
+                    .any(|s| s.path.usable_for(class));
             return Err(if congested {
                 SessionError::Congested
             } else {

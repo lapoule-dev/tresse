@@ -37,6 +37,7 @@
 //! ports = [443, 3478, 19302]           # empty: every port
 //! destinations = []                    # prefixes; empty: everywhere
 //! exclude = []
+//! stripe = true                        # spread each flow over every path (ADR 0016)
 //! ```
 //!
 //! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
@@ -184,6 +185,9 @@ impl ProxyConfig {
 pub struct UdpRelayConfig {
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// Stripe flows that are not real-time over every path.
+    #[serde(default = "yes")]
+    pub stripe: bool,
     #[serde(default)]
     pub destinations: Vec<String>,
     #[serde(default)]
@@ -268,4 +272,8 @@ pub fn parse_prefix(s: &str) -> Option<(Ipv4Addr, u8)> {
     let len: u8 = l.parse().ok()?;
     (len <= 32).then_some(())?;
     Some((a.parse().ok()?, len))
+}
+
+fn yes() -> bool {
+    true
 }

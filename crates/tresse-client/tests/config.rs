@@ -53,7 +53,9 @@ fn parses_the_udp_relay() {
         "{BASE}{path}[udp]\nports = [443, 3478]\nexclude = [\"10.0.0.0/8\"]\n"
     ))
     .unwrap();
-    let rules = c.udp.unwrap().rules().unwrap();
+    let udp = c.udp.unwrap();
+    assert!(udp.stripe, "striped by default");
+    let rules = udp.rules().unwrap();
     assert!(rules.matches("142.250.1.1".parse().unwrap(), 3478));
     assert!(!rules.matches("142.250.1.1".parse().unwrap(), 53));
     assert!(!rules.matches("10.1.1.1".parse().unwrap(), 443));
