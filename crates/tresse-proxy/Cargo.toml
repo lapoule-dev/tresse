@@ -1,6 +1,6 @@
 [package]
 name = "tresse-proxy"
-description = "tresse split TCP proxy: capture on the device, kernel TCP egress at the PoP, bytes carried in tresse streams."
+description = "tresse split TCP proxy and UDP relay: capture on the device, kernel egress at the PoP."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 tresse-io = { path = "../tresse-io" }
+tresse-adapt = { path = "../tresse-adapt" }
+tresse-proto = { path = "../tresse-proto" }
 tresse-stream = { path = "../tresse-stream" }
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "macros", "rt"] }
 socket2 = { version = "0.6", features = ["all"] }
@@ -17,9 +19,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 tresse-core = { path = "../tresse-core" }
-tresse-adapt = { path = "../tresse-adapt" }
 tresse-crypto = { path = "../tresse-crypto" }
-tresse-proto = { path = "../tresse-proto" }
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "macros", "rt", "rt-multi-thread"] }
 
 [lints]
