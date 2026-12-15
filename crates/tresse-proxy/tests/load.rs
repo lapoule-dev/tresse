@@ -25,6 +25,9 @@ use tresse_proto::mac::MacKey;
 use tresse_proxy::{Cidr, EgressPolicy, ProxyRules, UdpConfig, UdpEgress, UdpSplit, UdpStats};
 use tresse_stream::Side;
 
+/// The tests measure losses in real time: one at a time, so that none
+/// takes the others' CPU (a starved driver loses what a link would not).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const LOCAL: &str = "127.0.0.1:0";
 
 fn config(role: Role) -> DriverConfig {
@@ -196,6 +199,7 @@ fn drain(mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Arc<std::sync::Mutex<V
 #[cfg_attr(debug_assertions, ignore = "load: run with --release")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_flows_at_once_each_reply_finds_its_socket() {
+    let _serial = SERIAL.lock().await;
     const FLOWS: u16 = 256;
     const EACH: u32 = 20;
     let s = setup(UdpConfig::default(), UdpConfig::default()).await;
@@ -277,6 +281,7 @@ async fn many_flows_at_once_each_reply_finds_its_socket() {
 #[cfg_attr(debug_assertions, ignore = "load: run with --release")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_flow_at_rising_rates() {
+    let _serial = SERIAL.lock().await;
     const SIZE: usize = 1200;
     let s = setup(UdpConfig::default(), UdpConfig::default()).await;
     let count = Arc::new(AtomicU64::new(0));
@@ -333,6 +338,7 @@ async fn one_flow_at_rising_rates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_flow_table_is_bounded_at_both_ends() {
+    let _serial = SERIAL.lock().await;
     let small = UdpConfig {
         max_flows: 32,
         ..UdpConfig::default()
@@ -384,6 +390,7 @@ async fn the_flow_table_is_bounded_at_both_ends() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_flows_expire_and_free_their_socket() {
+    let _serial = SERIAL.lock().await;
     let short = UdpConfig {
         idle: Duration::from_millis(300),
         ..UdpConfig::default()

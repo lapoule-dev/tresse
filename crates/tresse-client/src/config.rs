@@ -41,6 +41,7 @@
 //! destinations = []                    # prefixes; empty: everywhere
 //! exclude = []
 //! stripe = true                        # spread each flow over every path (ADR 0016)
+//! fec = true                           # protect interactive flows (ADR 0018)
 //! ```
 //!
 //! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
@@ -204,6 +205,10 @@ pub struct UdpRelayConfig {
     /// Stripe flows that are not real-time over every path.
     #[serde(default = "yes")]
     pub stripe: bool,
+    /// Protect interactive flows (calls, video, games) with forward error
+    /// correction.
+    #[serde(default = "yes")]
+    pub fec: bool,
     #[serde(default)]
     pub destinations: Vec<String>,
     #[serde(default)]

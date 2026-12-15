@@ -243,6 +243,9 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     highest_rx_at: Instant,
     owd_min: Option<i64>,
     owd_rel_us: i64,
+    /// `owd_rel_us` smoothed (7/8): the queue that lasts, not one late
+    /// packet (a host that missed a beat).
+    owd_queue_us: i64,
     owd_var_us: u64,
     /// Since when the delay is shifted without a break (see `delay_rebase`).
     owd_shift_since: Option<Instant>,
@@ -312,6 +315,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             highest_rx_at: now,
             owd_min: None,
             owd_rel_us: 0,
+            owd_queue_us: 0,
             owd_var_us: 0,
             owd_shift_since: None,
             resumed_at: None,
@@ -360,6 +364,13 @@ impl<const H: usize, const R: usize> Path<H, R> {
     /// Current one-way delay above the path's minimum, in microseconds.
     pub fn relative_delay_us(&self) -> i64 {
         self.owd_rel_us
+    }
+
+    /// One-way delay above the minimum, smoothed: the standing queue of
+    /// the path, in microseconds. A single late packet moves it by an
+    /// eighth of its lateness.
+    pub fn queue_delay_us(&self) -> i64 {
+        self.owd_queue_us
     }
 
     /// Counters for logs and reports: (acked, lost) packets since the path opened.
@@ -831,6 +842,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         let step = rel.abs_diff(self.owd_rel_us);
         self.owd_var_us = self.owd_var_us.saturating_mul(7).saturating_add(step) / 8;
         self.owd_rel_us = rel;
+        self.owd_queue_us = (self.owd_queue_us.saturating_mul(7).saturating_add(rel)) / 8;
         if self.delay_settled() {
             self.owd_shift_since = None;
         } else if let Some(since) = self.owd_shift_since {
@@ -840,6 +852,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 // A lasting shift is the new normal: measure from here.
                 self.owd_min = Some(offset);
                 self.owd_rel_us = 0;
+                self.owd_queue_us = 0;
                 self.owd_shift_since = None;
             }
         } else if self.delay_shifted() {

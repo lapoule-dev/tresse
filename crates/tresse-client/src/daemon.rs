@@ -217,7 +217,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let udp = cfg
         .udp
         .as_ref()
-        .map(|u| u.rules().map(|r| (r, u.stripe)))
+        .map(|u| u.rules().map(|r| (r, u.stripe, u.fec)))
         .transpose()
         .map_err(bad)?;
     let mtu = cfg.tun.mtu;
@@ -235,7 +235,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             )?;
             (d, h)
         }
-        Some((rules, stripe)) => {
+        Some((rules, stripe, fec)) => {
             let stats = Arc::new(UdpStats::default());
             let (split, captured) = UdpSplit::new(Arc::clone(&tun), rules, Arc::clone(&stats));
             let (d, h, down) = start_capturing(
@@ -252,6 +252,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             tokio::spawn(tresse_proxy::run_client(
                 UdpConfig {
                     stripe,
+                    fec,
                     mtu: usize::from(cfg.tun.mtu),
                     ..UdpConfig::default()
                 },

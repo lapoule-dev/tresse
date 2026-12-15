@@ -31,7 +31,9 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
-use tresse_adapt::udp::{FRAME_OVERHEAD, Frame, Mode, Part, decode_frame, encode_frame};
+use tresse_adapt::udp::{
+    FRAME_OVERHEAD, FecFrame, Frame, Mode, Part, decode_fec, decode_frame, encode_frame,
+};
 use tresse_adapt::{Classifier, Policy};
 use tresse_core::{
     Deliver, Delivery, Event, HOST_STASH, Instant, PathConfig, PathMeta, PathState, Role, Session,
@@ -41,6 +43,7 @@ use tresse_crypto::{CryptoError, CryptoModule, Opened, Sealed};
 use tresse_proto::{Class, PayloadType};
 
 use crate::device::PacketDevice;
+use crate::fec::{FecFlows, FecStats};
 use crate::streams::{Accepted, AppMsg, StreamHost, StreamRx, StreamSetup, StreamStats, StreamTx};
 
 /// Largest inner packet or datagram handled.
@@ -131,6 +134,8 @@ pub struct Stats {
     /// Times the session's timers ran. An idle session wakes a few times a
     /// second; far more means a deadline left in the past (a spinning loop).
     pub timer_runs: u64,
+    /// Forward error correction of relayed flows (ADR 0018).
+    pub fec: FecStats,
     pub paths: Vec<PathInfo>,
     /// Stream layer, if the driver carries streams.
     pub streams: Option<StreamStats>,
@@ -195,9 +200,16 @@ pub struct Datagram {
     pub ttl: u8,
     /// Which piece of a datagram larger than [`MAX_PIECE`] this is.
     pub part: Part,
+    /// Protect with forward error correction (ADR 0018): set by the
+    /// sender for interactive flows, and seen by the receiver.
+    pub fec: bool,
     /// At most [`MAX_PIECE`] bytes.
     pub payload: Vec<u8>,
 }
+
+/// Bytes a repair adds over the frame it follows: FEC headers, and room
+/// for the stream AEAD.
+const FEC_SPARE_OVERHEAD: usize = 64;
 
 /// Largest payload of one [`Datagram`]: its frame stays within
 /// [`crate::streams::MAX_FRAMES`], so a relayed datagram is no larger on
@@ -381,6 +393,7 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     /// Datagrams to relay, and where the peer's go (ADR 0014).
     datagrams_rx: mpsc::Receiver<Datagram>,
     datagrams_out: Option<mpsc::Sender<Datagram>>,
+    fec: FecFlows,
 }
 
 #[derive(Debug)]
@@ -488,6 +501,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             wake: Arc::new(Notify::new()),
             datagrams_rx,
             datagrams_out: None,
+            fec: FecFlows::default(),
         };
         let inbound = driver.inbound_tx.clone();
         (
@@ -527,13 +541,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     }
 
     /// Seal and send one relayed datagram. No retransmission: a loss is the
-    /// application's to handle, as on any UDP path.
+    /// application's to handle, as on any UDP path, or the forward error
+    /// correction's for a protected flow (ADR 0018).
     fn send_datagram(&mut self, d: &Datagram, frame: &mut [u8], sealed: &mut [u8]) {
-        let Some(host) = self.streams.as_mut() else {
-            self.stats.datagrams_dropped += 1;
-            return;
-        };
-        if d.payload.len() > MAX_PIECE {
+        if self.streams.is_none() || d.payload.len() > MAX_PIECE {
             self.stats.datagrams_dropped += 1;
             return;
         }
@@ -544,58 +555,170 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             seq: d.seq,
             ttl: d.ttl,
             part: d.part,
+            fec: d.fec,
             payload: &d.payload,
         };
         let Some(n) = encode_frame(&f, frame) else {
             self.stats.datagrams_dropped += 1;
             return;
         };
-        let ptype = host.cipher.datagram_payload_type();
-        let Some(n) = frame
-            .get(..n)
-            .and_then(|f| host.cipher.seal_datagram(f, sealed).ok())
-        else {
-            self.stats.datagrams_dropped += 1;
-            return;
-        };
-        let Some(payload) = sealed.get(..n) else {
-            return;
-        };
-        let now = self.now();
-        // One label per flow: the scheduler keeps a flow on its path.
-        let label = (d.flow ^ (d.flow >> 16)) as u16;
         let class = match d.mode {
             Mode::Bulk => Class::Bulk,
             Mode::Stripe => Class::Stripe,
             Mode::Rt => Class::Rt,
         };
-        match self
-            .session
-            .send(now, class, label, ptype, payload, &mut self.outbox)
-        {
-            Ok(_) => self.stats.datagrams_tx += 1,
-            Err(e) => {
-                tracing::trace!(error = ?e, flow = d.flow, "datagram dropped");
-                self.stats.datagrams_dropped += 1;
+        let Some(bytes) = frame.get(..n) else {
+            return;
+        };
+        let sent = self.send_frame(d.flow, class, bytes, sealed);
+        if sent {
+            self.stats.datagrams_tx += 1;
+        } else {
+            self.stats.datagrams_dropped += 1;
+        }
+        if d.fec {
+            let now = self.now();
+            if !sent {
+                self.fec.refused(d.flow, now);
+            }
+            let due = self.fec.sent(d.flow, d.seq, bytes, now);
+            for _ in 0..due {
+                // In spare room only: a repair never takes the place of
+                // the frames it protects.
+                if self.fec.held(now) {
+                    self.fec.skipped(d.flow, now, false);
+                    break;
+                }
+                if !self.session.has_spare(n + FEC_SPARE_OVERHEAD) {
+                    self.fec.skipped(d.flow, now, true);
+                    break;
+                }
+                let Some(n) = self.fec.repair(d.flow, now, frame) else {
+                    break;
+                };
+                // Repairs spread over the paths: a repair on one path
+                // gives back a frame lost on another.
+                if let Some(r) = frame.get(..n) {
+                    self.send_frame(d.flow, Class::Stripe, r, sealed);
+                }
             }
         }
         self.flush_outbox();
     }
 
-    /// One relayed datagram from the peer.
+    /// Repairs of the protected flows that stopped sending with frames not
+    /// yet covered (ADR 0018), in spare room only.
+    fn send_tail_repairs(&mut self, now: Instant) {
+        if self.fec.deadline().is_none_or(|t| t > now) {
+            return;
+        }
+        let mut flows = Vec::new();
+        self.fec.tails_due(now, &mut flows);
+        let mut frame = [0u8; crate::streams::MAX_FRAMES];
+        let mut sealed = [0u8; crate::streams::MAX_FRAMES + FEC_SPARE_OVERHEAD];
+        for (flow, count) in flows {
+            for _ in 0..count {
+                if self.fec.held(now) || !self.session.has_spare(frame.len()) {
+                    self.fec.skipped(flow, now, !self.fec.held(now));
+                    break;
+                }
+                match self.fec.repair(flow, now, &mut frame) {
+                    Some(n) => {
+                        if let Some(r) = frame.get(..n) {
+                            self.send_frame(flow, Class::Stripe, r, &mut sealed);
+                        }
+                    }
+                    // Not owed again: the deadline must move on.
+                    None => {
+                        self.fec.skipped(flow, now, false);
+                        break;
+                    }
+                }
+            }
+        }
+        self.flush_outbox();
+    }
+
+    /// Seal one relay or FEC frame of `flow` and hand it to the session;
+    /// the caller flushes. Returns whether the session took it.
+    fn send_frame(&mut self, flow: u32, class: Class, bytes: &[u8], sealed: &mut [u8]) -> bool {
+        let Some(host) = self.streams.as_mut() else {
+            return false;
+        };
+        let ptype = host.cipher.datagram_payload_type();
+        let Some(payload) = host
+            .cipher
+            .seal_datagram(bytes, sealed)
+            .ok()
+            .and_then(|n| sealed.get(..n))
+        else {
+            return false;
+        };
+        let now = self.now();
+        // One label per flow: the scheduler keeps a flow on its path.
+        let label = (flow ^ (flow >> 16)) as u16;
+        match self
+            .session
+            .send(now, class, label, ptype, payload, &mut self.outbox)
+        {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::trace!(error = ?e, flow, "datagram dropped");
+                false
+            }
+        }
+    }
+
+    /// One relayed datagram from the peer, or an FEC frame of a flow.
     fn on_datagram_payload(&mut self, ptype: PayloadType, payload: &[u8], opened: &mut [u8]) {
-        let (Some(host), Some(out)) = (self.streams.as_ref(), self.datagrams_out.as_ref()) else {
+        let (Some(host), Some(_)) = (self.streams.as_ref(), self.datagrams_out.as_ref()) else {
             self.stats.datagrams_dropped += 1;
             return;
         };
-        let d = host
+        let Some(bytes) = host
             .cipher
             .open_datagram(ptype, payload, opened)
             .ok()
             .and_then(|n| opened.get(..n))
-            .and_then(decode_frame);
-        let Some(f) = d else {
+        else {
             self.stats.open_rejected += 1;
+            return;
+        };
+        let now = self.now();
+        if let Some((flow, f)) = decode_fec(bytes) {
+            match f {
+                FecFrame::Repair(body) => {
+                    self.fec.on_repair(flow, body, now);
+                    self.deliver_recovered(flow);
+                }
+                FecFrame::Report(r) => self.fec.on_report(flow, r),
+            }
+            return;
+        }
+        let Some(f) = decode_frame(bytes) else {
+            self.stats.open_rejected += 1;
+            return;
+        };
+        if f.fec && !self.fec.received(f.flow, f.seq, bytes, now) {
+            // Already given back by a repair.
+            return;
+        }
+        self.deliver_datagram(&f);
+        if f.fec {
+            self.deliver_recovered(f.flow);
+            let mut out = [0u8; 16];
+            if let Some(n) = self.fec.report(f.flow, &mut out) {
+                let mut sealed = [0u8; 64];
+                if let Some(r) = out.get(..n) {
+                    self.send_frame(f.flow, Class::Rt, r, &mut sealed);
+                    self.flush_outbox();
+                }
+            }
+        }
+    }
+
+    fn deliver_datagram(&mut self, f: &Frame<'_>) {
+        let Some(out) = self.datagrams_out.as_ref() else {
             return;
         };
         let d = Datagram {
@@ -605,12 +728,23 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             seq: f.seq,
             ttl: f.ttl,
             part: f.part,
+            fec: f.fec,
             payload: f.payload.to_vec(),
         };
         if out.try_send(d).is_ok() {
             self.stats.datagrams_rx += 1;
         } else {
             self.stats.datagrams_dropped += 1;
+        }
+    }
+
+    /// Hand on the frames of `flow` that repairs gave back.
+    fn deliver_recovered(&mut self, flow: u32) {
+        let mut buf = [0u8; crate::fec::SYMBOL];
+        while let Some(n) = self.fec.recovered(flow, &mut buf) {
+            if let Some(f) = buf.get(..n).and_then(decode_frame) {
+                self.deliver_datagram(&f);
+            }
         }
     }
 
@@ -909,6 +1043,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         }
         // Paths changed, a pace released, losses declared: streams move.
         self.pump_streams();
+        self.send_tail_repairs(now);
     }
 
     fn snapshot(&self) -> Stats {
@@ -934,6 +1069,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             })
             .collect();
         s.streams = self.streams.as_ref().map(|h| h.snapshot());
+        s.fec = self.fec.stats();
         s
     }
 
@@ -1010,6 +1146,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             let wake = self
                 .session
                 .poll_timeout(now)
+                .into_iter()
+                .chain(self.fec.deadline())
+                .min()
                 .map(|t| self.to_tokio(t))
                 .map_or(next_tick, |t| t.min(next_tick));
             if sleep.deadline() != wake {
