@@ -55,6 +55,9 @@ fn cipher(initiator: bool) -> StreamCipher {
     StreamCipher::new(&keys)
 }
 
+/// Idle time a shaped link may carry over (10 kB at 4 Mbit/s).
+const CREDIT: Duration = Duration::from_millis(20);
+
 /// A link to `pop`: `rate_kbps` each way with 60 ms of buffer, then
 /// `delay`. Returns the address clients send to.
 async fn shaped(pop: SocketAddr, rate_kbps: u64, delay: Duration) -> SocketAddr {
@@ -74,7 +77,11 @@ async fn shaped(pop: SocketAddr, rate_kbps: u64, delay: Duration) -> SocketAddr 
                 (0, pop)
             };
             let now = Instant::now();
-            let start = free[dir].max(now);
+            // A link idle for at most CREDIT before this packet is taken as
+            // busy until now: a stall of this task (a loaded host), with the
+            // packets waiting in its socket, then costs the link no
+            // capacity. A token bucket of CREDIT at the link's rate.
+            let start = free[dir].max(now - CREDIT);
             let done = start + Duration::from_micros(n as u64 * 8_000 / rate_kbps);
             if done - now > Duration::from_millis(60) {
                 continue; // Tail drop.
