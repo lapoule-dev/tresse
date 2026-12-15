@@ -88,6 +88,20 @@ pub struct PopConfig {
     pub devices: Vec<DeviceConfig>,
     #[serde(default)]
     pub egress: EgressConfig,
+    /// Threads serving sessions, each with its socket and TUN queue
+    /// (ADR 0019); 0: one per core. Linux only; elsewhere one.
+    #[serde(default)]
+    pub shards: usize,
+}
+
+impl PopConfig {
+    /// The number of shards to run.
+    pub fn shard_count(&self) -> usize {
+        match self.shards {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            n => n,
+        }
+    }
 }
 
 /// Egress for the split TCP proxy and the UDP relay.
