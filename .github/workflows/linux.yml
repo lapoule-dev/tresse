@@ -61,6 +61,9 @@ jobs:
           tresse-pop keygen > /dev/null
           tresse-client keygen > /dev/null
           systemctl cat tresse-pop tresse-client > /dev/null
+      # The example configurations and the NAT script, as installed.
+      - name: Installed packages, end to end
+        run: sudo tests/e2e/packaged.sh
       - uses: actions/upload-artifact@v4
         with:
           name: deb-${{ matrix.os }}
