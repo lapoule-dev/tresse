@@ -112,9 +112,17 @@ pub struct LinkSpec {
     /// everything: `[from, to)`. The half second before the start, when
     /// paths validate, counts as time 0.
     pub cuts: Vec<(Duration, Duration)>,
+    /// From the given time: (rate kbit/s, one-way delay).
+    pub steps: Vec<(Duration, Option<u64>, Duration)>,
 }
 
 impl LinkSpec {
+    pub fn step(mut self, at: Duration, rate_kbps: Option<u64>, delay_ms: u64) -> Self {
+        self.steps
+            .push((at, rate_kbps, Duration::from_millis(delay_ms)));
+        self
+    }
+
     /// A link with `delay` one way and nothing else.
     pub fn new(delay_ms: u64) -> Self {
         Self {
@@ -124,6 +132,7 @@ impl LinkSpec {
             buffer: Duration::from_millis(60),
             loss: Loss::NONE,
             cuts: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -210,7 +219,12 @@ impl Link {
             d.stats.lost += 1;
             return None;
         }
-        let depart = match spec.rate_kbps {
+        let (rate_now, delay_now) = spec
+            .steps
+            .iter()
+            .rfind(|s| since_start >= s.0)
+            .map_or((spec.rate_kbps, spec.delay), |s| (s.1, s.2));
+        let depart = match rate_now {
             Some(kbps) => {
                 let start = d.free_at.max(now);
                 let done = start + Duration::from_micros(len as u64 * 8_000 / kbps.max(1));
@@ -224,7 +238,7 @@ impl Link {
             None => now,
         };
         let jitter = d.rng.below(spec.jitter.as_micros() as u64 + 1);
-        let at = (depart + spec.delay + Duration::from_micros(jitter)).max(d.last_arrival);
+        let at = (depart + delay_now + Duration::from_micros(jitter)).max(d.last_arrival);
         d.last_arrival = at;
         d.stats.delivered += 1;
         Some(at)
@@ -326,6 +340,8 @@ pub struct WorldConfig {
     pub reorder: WaitBounds,
     pub session: SessionConfig,
     pub path: PathConfig,
+    /// The PoP's clock runs this many ppm faster than the client's.
+    pub skew_ppm: i64,
 }
 
 impl WorldConfig {
@@ -337,6 +353,7 @@ impl WorldConfig {
             reorder: WaitBounds::default(),
             session: SessionConfig::default(),
             path: PathConfig::default(),
+            skew_ppm: 0,
         }
     }
 }
@@ -354,6 +371,7 @@ pub struct World {
     receivers: [Receiver; 2],
     echo: bool,
     bounds: WaitBounds,
+    skew_ppm: i64,
 }
 
 fn engine(role: Role, cfg: &WorldConfig) -> Engine<NullModule> {
@@ -420,6 +438,7 @@ impl World {
             receivers: [Receiver::default(), Receiver::default()],
             echo: cfg.echo,
             bounds: cfg.reorder,
+            skew_ppm: cfg.skew_ppm,
         };
         for id in 0..cfg.links.len() {
             let id = u8::try_from(id).map_err(|_| SessionError::Full)?;
@@ -437,6 +456,28 @@ impl World {
 
     pub fn now(&self) -> Instant {
         self.now
+    }
+
+    /// World time as host `h`'s clock shows it.
+    pub fn hnow(&self, h: usize) -> Instant {
+        self.to_host(h, self.now)
+    }
+
+    fn to_host(&self, h: usize, t: Instant) -> Instant {
+        if h != POP || self.skew_ppm == 0 {
+            return t;
+        }
+        let us = t.as_micros() as i128;
+        Instant::from_micros((us + us * self.skew_ppm as i128 / 1_000_000) as u64)
+    }
+
+    fn to_world(&self, h: usize, t: Instant) -> Instant {
+        if h != POP || self.skew_ppm == 0 {
+            return t;
+        }
+        let us = t.as_micros() as i128;
+        let w = us * 1_000_000 / (1_000_000 + self.skew_ppm as i128) + 2;
+        Instant::from_micros(w as u64)
     }
 
     /// Time since the scenario started.
@@ -477,7 +518,7 @@ impl World {
         let seq = self.receivers[host].next_seq.entry(d.flow).or_insert(0);
         d.seq = *seq;
         *seq = seq.wrapping_add(1);
-        let now = self.now;
+        let now = self.hnow(host);
         self.hosts[host].send_datagram(now, &d);
         self.carry(host);
     }
@@ -534,7 +575,12 @@ impl World {
             let arrival = self.queue.peek().map(|Reverse((t, ..))| *t);
             let timer = [CLIENT, POP]
                 .into_iter()
-                .filter_map(|h| self.hosts[h].poll_timeout(self.now).map(|t| (t, h)))
+                .filter_map(|h| {
+                    let hn = self.hnow(h);
+                    self.hosts[h]
+                        .poll_timeout(hn)
+                        .map(|t| (self.to_world(h, t).max(self.now), h))
+                })
                 .min();
             let expiry = [CLIENT, POP]
                 .into_iter()
@@ -551,12 +597,12 @@ impl World {
             self.now = self.now.max(t);
             if arrival == Some(t) {
                 if let Some(Reverse((_, _, host, bytes))) = self.queue.pop() {
-                    let now = self.now;
+                    let now = self.hnow(host);
                     let _ = self.hosts[host].on_datagram(now, &bytes);
                     self.carry(host);
                 }
             } else if let Some((_, h)) = timer.filter(|x| x.0 == t) {
-                let now = self.now;
+                let now = self.hnow(h);
                 self.hosts[h].on_timer(now);
                 self.carry(h);
             } else if let Some((_, h)) = expiry {

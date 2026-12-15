@@ -854,7 +854,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .flatten()
             .filter(|s| {
                 (self.in_service(s, Class::Stripe)
-                    && s.path.has_stripe_room(bytes)
+                    && s.path.has_stripe_room(now, bytes)
                     && s.path.pacing_ready(now))
                     || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
             })

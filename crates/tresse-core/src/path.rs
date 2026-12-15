@@ -203,6 +203,8 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     /// One-way delay above its floor that the peer measured on this path,
     /// µs: our own queue towards it, as it sees it.
     peer_rel_delay_us: i64,
+    /// Since when the peer's queue reading keeps striped traffic off.
+    queue_held_since: Option<Instant>,
     /// Windowed maximum of the delivery rates the peer reported, and when it
     /// was set.
     bandwidth_kbps: u32,
@@ -248,7 +250,13 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     last_rx: Option<Instant>,
     highest_ts_tx: u32,
     highest_rx_at: Instant,
+    /// The delay floor: the lowest clock offset seen over the last
+    /// `delay_base_window`, kept as two half-window buckets so that it
+    /// follows clock drift and route changes (ADR 0023).
     owd_min: Option<i64>,
+    owd_min_prev: Option<i64>,
+    owd_min_cur: Option<i64>,
+    owd_bucket_at: Option<Instant>,
     owd_rel_us: i64,
     /// `owd_rel_us` smoothed (7/8): the queue that lasts, not one late
     /// packet (a host that missed a beat).
@@ -299,6 +307,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             loss_q16: 0,
             peer_delivery_kbps: 0,
             peer_rel_delay_us: 0,
+            queue_held_since: None,
             bandwidth_kbps: 0,
             bandwidth_at: now,
             min_rtt_us: 0,
@@ -323,6 +332,9 @@ impl<const H: usize, const R: usize> Path<H, R> {
             highest_ts_tx: 0,
             highest_rx_at: now,
             owd_min: None,
+            owd_min_prev: None,
+            owd_min_cur: None,
+            owd_bucket_at: None,
             owd_rel_us: 0,
             owd_queue_us: 0,
             owd_var_us: 0,
@@ -465,9 +477,19 @@ impl<const H: usize, const R: usize> Path<H, R> {
     /// towards it stays within the budget. The window rests on the minimum
     /// RTT, which the reverse direction's queue can inflate for its whole
     /// span; the peer's measure is the queue itself.
-    pub fn has_stripe_room(&self, bytes: usize) -> bool {
+    pub fn has_stripe_room(&self, now: Instant, bytes: usize) -> bool {
         self.bytes_in_flight().saturating_add(bytes as u64) <= self.stripe_window()
-            && self.peer_rel_delay_us <= self.delay_threshold_us() / 2
+            && self.stripe_queue_clear(now)
+    }
+
+    /// The queue half of [`Path::has_stripe_room`]. A queue of ours drains
+    /// within its own length once the path is passed over. A reading that
+    /// stays high for an eighth of `delay_rebase` while it is, is not a
+    /// queue this sender fills: a longer route, or a floor not yet moved
+    /// (ADR 0023). The path is then used again.
+    pub fn stripe_queue_clear(&self, now: Instant) -> bool {
+        self.queue_held_since
+            .is_none_or(|since| now.saturating_since(since) > self.cfg.delay_rebase / 8)
     }
 
     /// Account a striped payload in the pace (tagged ones are on their own).
@@ -898,7 +920,18 @@ impl<const H: usize, const R: usize> Path<H, R> {
     fn update_owd(&mut self, now: Instant, ts_tx: u32) {
         // Clocks are not synchronised: only variations of the offset matter.
         let offset = i64::from(now.wire_us().wrapping_sub(ts_tx) as i32);
-        let min = self.owd_min.map_or(offset, |m| m.min(offset));
+        let half = self.cfg.delay_base_window / 2;
+        match self.owd_bucket_at {
+            Some(at) if now.saturating_since(at) <= half => {}
+            Some(_) => {
+                self.owd_min_prev = self.owd_min_cur.take();
+                self.owd_bucket_at = Some(now);
+            }
+            None => self.owd_bucket_at = Some(now),
+        }
+        let cur = self.owd_min_cur.map_or(offset, |m| m.min(offset));
+        self.owd_min_cur = Some(cur);
+        let min = self.owd_min_prev.map_or(cur, |p| p.min(cur));
         self.owd_min = Some(min);
         let rel = offset.saturating_sub(min);
         let step = rel.abs_diff(self.owd_rel_us);
@@ -913,6 +946,9 @@ impl<const H: usize, const R: usize> Path<H, R> {
             if now.saturating_since(since) > self.cfg.delay_rebase {
                 // A lasting shift is the new normal: measure from here.
                 self.owd_min = Some(offset);
+                self.owd_min_prev = None;
+                self.owd_min_cur = Some(offset);
+                self.owd_bucket_at = Some(now);
                 self.owd_rel_us = 0;
                 self.owd_queue_us = 0;
                 self.owd_shift_since = None;
@@ -976,6 +1012,11 @@ impl<const H: usize, const R: usize> Path<H, R> {
             }
             self.peer_delivery_kbps = s.delivery_rate_kbps;
             self.peer_rel_delay_us = i64::from(s.relative_delay_us);
+            if self.peer_rel_delay_us <= self.delay_threshold_us() / 2 {
+                self.queue_held_since = None;
+            } else if self.queue_held_since.is_none() {
+                self.queue_held_since = Some(now);
+            }
             self.bandwidth_sample(now, s.delivery_rate_kbps);
         }
 
