@@ -25,6 +25,11 @@ fn both_sides_derive_matching_keys_and_session_id() {
     assert_eq!(dev_side.keys.tx, pop_side.keys.rx);
     assert_eq!(dev_side.keys.rx, pop_side.keys.tx);
     assert_ne!(dev_side.keys.tx, dev_side.keys.rx);
+    assert_eq!(dev_side.stream_keys.seal, pop_side.stream_keys.open);
+    assert_eq!(dev_side.stream_keys.open, pop_side.stream_keys.seal);
+    assert_ne!(dev_side.stream_keys.seal, dev_side.stream_keys.open);
+    // Keys never show in logs.
+    assert!(!format!("{dev_side:?}").contains(&format!("{:?}", dev_side.stream_keys.seal)));
     assert_eq!(pop_side.peer_static, device.public);
     assert_eq!(dev_side.peer_static, pop.public);
 }

@@ -56,6 +56,8 @@ fn status_lists_paths() {
             loss_q16: 655,
             acked: 10,
             lost: 0,
+            relative_delay_us: 0,
+            in_flight: 0,
             remote: Some("203.0.113.10:51820".parse().unwrap()),
         }],
         ..Stats::default()

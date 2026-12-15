@@ -7,7 +7,7 @@
 
 use tresse_core::SessionKeys;
 
-use crate::keys::{StaticKeypair, session_mac_keys};
+use crate::keys::{StaticKeypair, StreamKeys, session_keys};
 
 pub(crate) const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
@@ -36,6 +36,8 @@ pub struct Established {
     pub session_id: u32,
     /// Header MAC keys, oriented for this side.
     pub keys: SessionKeys,
+    /// Stream AEAD keys, oriented for this side.
+    pub stream_keys: StreamKeys,
     /// Static public key of the other side (the device's, on the PoP).
     pub peer_static: [u8; 32],
     /// The device's handshake timestamp (microseconds of its wall clock).
@@ -87,14 +89,21 @@ impl Initiator {
             .filter(|_| n == 4)
             .and_then(|b| b.try_into().ok())
             .ok_or(HandshakeError::Rejected)?;
-        let (i2r, r2i) = session_mac_keys(self.state.get_handshake_hash());
+        let (i2r, r2i) = session_keys(&self.state.dangerously_get_raw_split());
         let mut peer_static = [0u8; 32];
         if let Some(rs) = self.state.get_remote_static() {
             peer_static.copy_from_slice(rs);
         }
         Ok(Established {
             session_id: u32::from_be_bytes(id),
-            keys: SessionKeys { tx: i2r, rx: r2i },
+            keys: SessionKeys {
+                tx: i2r.mac,
+                rx: r2i.mac,
+            },
+            stream_keys: StreamKeys {
+                seal: i2r.stream,
+                open: r2i.stream,
+            },
             peer_static,
             timestamp: self.timestamp,
         })
@@ -134,11 +143,18 @@ impl Responder {
         peer_static.copy_from_slice(state.get_remote_static().ok_or(HandshakeError::Rejected)?);
         let session_id = assign(&peer_static, timestamp).ok_or(HandshakeError::Rejected)?;
         let n = state.write_message(&session_id.to_be_bytes(), out)?;
-        let (i2r, r2i) = session_mac_keys(state.get_handshake_hash());
+        let (i2r, r2i) = session_keys(&state.dangerously_get_raw_split());
         Ok((
             Established {
                 session_id,
-                keys: SessionKeys { tx: r2i, rx: i2r },
+                keys: SessionKeys {
+                    tx: r2i.mac,
+                    rx: i2r.mac,
+                },
+                stream_keys: StreamKeys {
+                    seal: r2i.stream,
+                    open: i2r.stream,
+                },
                 peer_static,
                 timestamp,
             },
