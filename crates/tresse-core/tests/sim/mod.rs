@@ -22,6 +22,13 @@ pub struct Link {
     pub up: bool,
     /// Loss in parts per thousand, applied deterministically.
     pub loss_permille: u32,
+    /// Extra delay drawn per packet in `[0, jitter]`: packets reorder, as
+    /// under netem with jitter.
+    pub jitter: Duration,
+    /// Bottleneck rate, kbit/s (0: unlimited), with a FIFO buffer of
+    /// `buffer` worth of queueing; packets beyond it are dropped.
+    pub rate_kbps: u64,
+    pub buffer: Duration,
     pub carrier: u32,
 }
 
@@ -31,6 +38,9 @@ impl Link {
             delay: ms(delay_ms),
             up: true,
             loss_permille: 0,
+            jitter: Duration::ZERO,
+            rate_kbps: 0,
+            buffer: Duration::from_millis(100),
             carrier,
         }
     }
@@ -86,6 +96,9 @@ pub struct World {
     client_in: In,
     pop_in: In,
     loss_counter: u64,
+    /// Per link and direction (to the PoP, to the client): when the
+    /// bottleneck is free again.
+    busy_until: Vec<[Instant; 2]>,
     pub sent_by_client: Vec<(Instant, u32)>, // (time, sequence number in payload)
     next_payload: u32,
 }
@@ -128,6 +141,7 @@ impl World {
             client_in: In::default(),
             pop_in: In::default(),
             loss_counter: 0,
+            busy_until: Vec::new(),
             sent_by_client: Vec::new(),
             next_payload: 0,
         }
@@ -147,23 +161,59 @@ impl World {
             if (h % 1000) < u64::from(link.loss_permille) {
                 continue;
             }
-            self.queue
-                .push((self.now + link.delay, path, to_pop, bytes));
+            let mut queued = Duration::ZERO;
+            if let Some(tx_us) = (bytes.len() as u64 * 8_000).checked_div(link.rate_kbps) {
+                let i = usize::from(path);
+                if self.busy_until.len() <= i {
+                    self.busy_until.resize(i + 1, [self.now; 2]);
+                }
+                let dir = usize::from(!to_pop);
+                let start = self.busy_until[i][dir].max(self.now);
+                queued = start - self.now;
+                if queued > link.buffer {
+                    continue; // tail drop
+                }
+                self.busy_until[i][dir] = start + Duration::from_micros(tx_us);
+                queued += Duration::from_micros(tx_us);
+            }
+            let jitter_us = link.jitter.as_micros() as u64;
+            let extra = if jitter_us == 0 {
+                0
+            } else {
+                (self.loss_counter.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 32) % (jitter_us + 1)
+            };
+            self.queue.push((
+                self.now + queued + link.delay + Duration::from_micros(extra),
+                path,
+                to_pop,
+                bytes,
+            ));
         }
     }
 
     /// Send a client payload of `class`; the payload carries a sequence number.
     pub fn client_send(&mut self, class: Class, flow: u16, len: usize) {
+        let _ = self.try_client_send(class, flow, len);
+    }
+
+    /// Like [`World::client_send`], returning the session's verdict.
+    pub fn try_client_send(
+        &mut self,
+        class: Class,
+        flow: u16,
+        len: usize,
+    ) -> Result<(), tresse_core::SessionError> {
         let mut payload = vec![0u8; len.max(4)];
         payload[..4].copy_from_slice(&self.next_payload.to_be_bytes());
         self.sent_by_client.push((self.now, self.next_payload));
         self.next_payload += 1;
         let mut out = Out::default();
         let now = self.now;
-        let _ = self
+        let r = self
             .client
             .send(now, class, flow, PayloadType::IP, &payload, &mut out);
         self.enqueue(true, out);
+        r.map(|_| ())
     }
 
     pub fn pop_send(&mut self, class: Class, flow: u16, len: usize) {
@@ -182,8 +232,10 @@ impl World {
         let now = self.now;
         self.client_in.now = Some(now);
         self.pop_in.now = Some(now);
-        let (due, rest): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|(at, ..)| *at <= now);
+        let (mut due, rest): (Vec<_>, Vec<_>) =
+            self.queue.drain(..).partition(|(at, ..)| *at <= now);
         self.queue = rest;
+        due.sort_by_key(|(at, ..)| *at);
         for (_, _, to_pop, bytes) in due {
             let mut out = Out::default();
             if to_pop {

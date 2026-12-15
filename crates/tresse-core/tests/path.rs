@@ -198,6 +198,14 @@ fn losses_are_exact_at_high_packet_rates() {
     for p in &control {
         client.receive(now + ms(20), p);
     }
+    // The holes are not 9/8 RTT old yet: they could still be reordering.
+    assert_eq!(client.path.counters(), (490, 0));
+    // The next report, later, declares them lost.
+    let control = pop.flush_control(now + ms(41));
+    assert!(!control.is_empty());
+    for p in &control {
+        client.receive(now + ms(60), p);
+    }
     let (acked, lost) = client.path.counters();
     assert_eq!((acked, lost), (490, 10));
     assert_eq!(client.path.bytes_in_flight(), 0);
