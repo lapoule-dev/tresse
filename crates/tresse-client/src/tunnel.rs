@@ -40,7 +40,8 @@ pub fn keys(cfg: &ClientConfig) -> io::Result<(StaticKeypair, [u8; 32])> {
 }
 
 /// The interface a path binds to: by name on Linux and Android
-/// (`interface`), by index on Apple systems (`interface_index`).
+/// (`interface`), by index on Apple systems (`interface_index`, or else
+/// the index of `interface`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn interface_of(p: &PathConfig) -> io::Result<Option<Interface>> {
     Ok(p.interface.clone().map(Interface::Name))
@@ -53,12 +54,14 @@ fn interface_of(p: &PathConfig) -> io::Result<Option<Interface>> {
     target_os = "watchos"
 ))]
 fn interface_of(p: &PathConfig) -> io::Result<Option<Interface>> {
-    match p.interface_index {
-        None => Ok(None),
-        Some(i) => std::num::NonZeroU32::new(i)
-            .map(|i| Some(Interface::Index(i)))
-            .ok_or_else(|| bad("interface_index: not 0")),
-    }
+    let index = match (p.interface_index, &p.interface) {
+        (Some(i), _) => {
+            Some(std::num::NonZeroU32::new(i).ok_or_else(|| bad("interface_index: not 0"))?)
+        }
+        (None, Some(name)) => Some(tresse_io::interface_index(name)?),
+        (None, None) => None,
+    };
+    Ok(index.map(Interface::Index))
 }
 
 #[cfg(not(any(

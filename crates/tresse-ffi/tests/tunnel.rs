@@ -11,8 +11,8 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use tresse_crypto::{StaticKeypair, to_hex};
 use tresse_ffi::{
-    TresseTunnel, tresse_packet_in, tresse_path_down, tresse_path_up, tresse_start, tresse_status,
-    tresse_stop, tresse_version,
+    TresseTunnel, tresse_config_json, tresse_interface_changed, tresse_packet_in, tresse_path_down,
+    tresse_path_up, tresse_start, tresse_status, tresse_stop, tresse_version,
 };
 use tresse_io::{BindSpec, MemDevice, MemPeer, bind_udp};
 use tresse_pop::{Pop, PopConfig};
@@ -130,8 +130,13 @@ pop_public_key = "{}"
 [tun]
 address = "{DEVICE}"
 prefix = 24
+dns = ["1.1.1.1"]
 [[path]]
 id = 0
+pop = "{addr}"
+[[path]]
+id = 2
+interface = "lo"
 pop = "{addr}"
 "#,
         to_hex(&device_key.private),
@@ -192,6 +197,25 @@ pop = "{addr}"
         .unwrap()
         .unwrap();
     assert_eq!(seq_of(&p), 99);
+    // The shell's network monitor: an interface goes away and comes back.
+    let lo = CString::new("lo").unwrap();
+    // SAFETY: a live handle and a valid string.
+    unsafe { tresse_interface_changed(shell.0, lo.as_ptr(), false) };
+    shell.wait_for("{\"id\":2,\"state\":\"Closed\"").await;
+    // SAFETY: as above.
+    unsafe { tresse_interface_changed(shell.0, lo.as_ptr(), true) };
+    shell.wait_for("{\"id\":2,\"state\":\"Active\"").await;
+
+    // What the shell reads to set the platform tunnel up.
+    let mut buf = vec![0u8; 512];
+    // SAFETY: a valid string and a buffer of the stated size.
+    let n = unsafe { tresse_config_json(config.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(
+        std::str::from_utf8(&buf[..n]).unwrap(),
+        "{\"address\":\"10.77.0.2\",\"prefix\":24,\"mtu\":1380,\"dns\":[\"1.1.1.1\"],\
+         \"interfaces\":[\"lo\"],\"pop\":\"127.0.0.1\"}"
+    );
+
     let status = shell.status();
     assert!(
         status.starts_with("{\"state\":\"up\",\"session\":\""),

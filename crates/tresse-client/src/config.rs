@@ -14,11 +14,11 @@
 //! address6 = "fd77::2"                 # optional: IPv6 in the tunnel
 //! prefix6 = 64
 //! mtu = 1380
+//! dns = ["1.1.1.1"]                    # iOS and Android only
 //!
 //! [[path]]
 //! id = 0
-//! interface = "wlan0"                 # Linux, Android
-//! interface_index = 12                 # Apple systems, instead
+//! interface = "wlan0"                 # "en0", "pdp_ip0" on an iPhone
 //! pop = "203.0.113.10:51820"
 //! carrier = 0                          # MCC*1000+MNC of a cellular path
 //! metered = false                      # true: backup only (ADR 0015)
@@ -78,6 +78,10 @@ pub struct TunConfig {
     pub prefix6: u8,
     #[serde(default = "default_mtu")]
     pub mtu: u16,
+    /// Resolvers the tunnel hands to the system, on the platforms whose
+    /// tunnel API sets them (iOS, Android). Linux leaves DNS alone.
+    #[serde(default)]
+    pub dns: Vec<IpAddr>,
 }
 
 fn default_prefix6() -> u8 {

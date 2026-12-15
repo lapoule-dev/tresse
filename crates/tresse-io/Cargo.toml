@@ -30,6 +30,11 @@ tun-rs = { version = "2", features = ["async_tokio"] }
 nix = { version = "0.31", default-features = false, features = ["socket"] }
 libc = "0.2"
 
+# Interface name to index on Apple systems, where sockets bind by index:
+# a safe wrapper over if_nametoindex.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["net"] }
+
 [dev-dependencies]
 tresse-stream = { path = "../tresse-stream" }
 tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt", "rt-multi-thread", "test-util"] }

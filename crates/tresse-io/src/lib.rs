@@ -28,3 +28,11 @@ pub use tresse_relay::{Datagram, MAX_PIECE, fec};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use device::{Tun, TunQueue, TunSpec, open_tun, open_tun_queues};
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
+pub use socket::interface_index;
