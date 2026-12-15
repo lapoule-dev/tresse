@@ -6,6 +6,7 @@
 //!   datagrams to send on paths, inner packets and datagrams to deliver.
 //! - [`fec`]: forward error correction of relayed interactive flows
 //!   (ADR 0018).
+//! - [`fq_codel`]: the ingress queue of striped frames (ADR 0021).
 //!
 //! `tresse-io` runs the engine with real sockets, a TUN and the clock; the
 //! simulator runs it in simulated time, so what it does is reproducible to
@@ -17,9 +18,11 @@ use tresse_adapt::udp::{FRAME_OVERHEAD, Mode, Part};
 
 pub mod engine;
 pub mod fec;
+pub mod fq_codel;
 
 pub use engine::{Engine, EngineConfig, EngineStats, HostSession, Transmits};
 pub use fec::{FecFlows, FecStats};
+pub use fq_codel::{FqCodel, FqCodelConfig, FqCodelStats};
 
 /// Largest frames carried in one payload, before sealing: one inner packet
 /// of the tunnel's default MTU (1380) plus WireGuard's 32 bytes, minus the

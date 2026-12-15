@@ -90,7 +90,7 @@ judgement and striping, for example:
 - holding striped traffic to the paths' windows.
 
 It is not a threshold to tune in FEC. Acceptance test:
-`known_striped_flow_collapses_with_jitter`.
+`a_striped_flow_holds_with_jitter`.
 
 ## Finding 3: slow interactive flows pay one repair per frame
 
