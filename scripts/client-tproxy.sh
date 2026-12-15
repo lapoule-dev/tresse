@@ -12,6 +12,9 @@
 #   client-tproxy.sh 7071 443,80
 #   client-tproxy.sh 7071 all br-lan
 # Remove: client-tproxy.sh off
+#
+# SYNs with a TTL (hop limit) under 32 are path probes (traceroute -T):
+# they are not taken, so routers along the tunnel answer them.
 set -eu
 MARK=0x7417
 TABLE=7417
@@ -32,7 +35,8 @@ esac
 LAN=""
 for i in "$@"; do
   LAN="$LAN
-    iifname \"$i\" meta l4proto tcp fib daddr type != local $SELECT meta mark set $MARK"
+    iifname \"$i\" ip ttl >= 32 meta l4proto tcp fib daddr type != local $SELECT meta mark set $MARK
+    iifname \"$i\" ip6 hoplimit >= 32 meta l4proto tcp fib daddr type != local $SELECT meta mark set $MARK"
 done
 
 off
@@ -52,7 +56,8 @@ table inet tresse_tproxy {
   chain output {
     type route hook output priority mangle; policy accept;
     fib daddr type local return
-    meta l4proto tcp ct state new $SELECT ct mark set $MARK
+    ip ttl >= 32 meta l4proto tcp ct state new $SELECT ct mark set $MARK
+    ip6 hoplimit >= 32 meta l4proto tcp ct state new $SELECT ct mark set $MARK
     ct direction original ct mark $MARK meta mark set $MARK
   }
 }

@@ -27,6 +27,8 @@ pub mod udp;
 pub use egress::{Egress, EgressStats};
 pub use policy::{Cidr, EgressPolicy, ProxyRules};
 pub use splice::{Endpoint, SpliceStats, splice, splice_tcp};
+/// Below this TTL, a packet is a path probe and is never captured.
+pub use tresse_adapt::udp::PROBE_TTL;
 pub use udp::{Captured, UdpConfig, UdpEgress, UdpSplit, UdpStats, run_client};
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

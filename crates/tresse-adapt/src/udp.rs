@@ -5,11 +5,13 @@
 //! - [`build_udp`] writes the reverse packet, with the IPv4 header checksum
 //!   and the UDP checksum, to hand back to the TUN device.
 //! - [`encode_frame`] and [`decode_frame`] carry one datagram between the
-//!   client and the PoP: `[flow u32][kind u8][ip 4 or 16][port u16][payload]`.
+//!   client and the PoP:
+//!   `[flow u32][kind u8][seq u16][ip 4 or 16][port u16][payload]`.
 //!   The address is the remote end: the destination going up, the source
-//!   coming down. The kind is the address family (4 or 6), with its high
-//!   bit set for real-time traffic: the PoP sends replies in the class the
-//!   client chose.
+//!   coming down. The kind is the address family (4 or 6) in its low bits
+//!   and the [`Mode`] in its high bits: the PoP sends replies in the mode
+//!   the client chose. `seq` numbers the flow's datagrams in each
+//!   direction, for the receiver's reorder buffer (ADR 0016).
 //!
 //! Fragments and IPv6 extension headers are not parsed: such packets are
 //! left to the regular tunnel.
@@ -23,19 +25,42 @@ const V4_HEADER: usize = 20;
 const V6_HEADER: usize = 40;
 
 /// Largest overhead of a relay frame over its payload (IPv6 remote).
-pub const FRAME_OVERHEAD: usize = 4 + 1 + 16 + 2;
+pub const FRAME_OVERHEAD: usize = 4 + 1 + 2 + 16 + 2;
 
 const RT_BIT: u8 = 0x80;
+const STRIPE_BIT: u8 = 0x40;
+const FAMILY: u8 = 0x0f;
+
+/// How a relayed flow crosses the paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// On one path at a time, like any bulk flow (flowlets).
+    #[default]
+    Bulk,
+    /// Each datagram on the path where it arrives first; the receiver
+    /// restores the order (ADR 0016).
+    Stripe,
+    /// Real-time traffic (calls): duplicated on two paths.
+    Rt,
+}
 
 /// One relayed datagram, as carried between client and PoP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame<'a> {
     pub flow: u32,
     pub remote: SocketAddr,
-    /// Real-time traffic (calls): sent in the interactive class.
-    pub rt: bool,
+    pub mode: Mode,
+    /// The flow's datagram number in this direction.
+    pub seq: u16,
     pub payload: &'a [u8],
 }
+
+/// Packets sent with a TTL (hop limit) below this are path probes
+/// (traceroute and the like), never an application's ordinary traffic
+/// (initial TTLs are 64 or more): they stay in the tunnel, where each
+/// router, the PoP included, decrements the TTL and answers with ICMP. A
+/// relay or a proxy would re-send them with a fresh TTL and hide every hop.
+pub const PROBE_TTL: u8 = 32;
 
 /// A UDP datagram read from an IP packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +68,16 @@ pub struct UdpPacket<'a> {
     pub src: SocketAddr,
     pub dst: SocketAddr,
     pub dscp: u8,
+    /// TTL (IPv4) or hop limit (IPv6).
+    pub ttl: u8,
     pub payload: &'a [u8],
+}
+
+impl UdpPacket<'_> {
+    /// Whether this is a path probe (see [`PROBE_TTL`]).
+    pub fn is_probe(&self) -> bool {
+        self.ttl < PROBE_TTL
+    }
 }
 
 fn be16(b: &[u8], at: usize) -> Option<u16> {
@@ -64,7 +98,7 @@ fn v6(b: &[u8]) -> Option<Ipv6Addr> {
 /// a complete, unfragmented UDP datagram.
 pub fn parse_udp(pkt: &[u8]) -> Option<UdpPacket<'_>> {
     let first = *pkt.first()?;
-    let (src_ip, dst_ip, dscp, l4) = match first >> 4 {
+    let (src_ip, dst_ip, dscp, ttl, l4) = match first >> 4 {
         4 => {
             let ihl = usize::from(first & 0x0f) * 4;
             if ihl < V4_HEADER || *pkt.get(9)? != PROTO_UDP {
@@ -81,6 +115,7 @@ pub fn parse_udp(pkt: &[u8]) -> Option<UdpPacket<'_>> {
                 IpAddr::V4(v4(pkt.get(12..16)?)?),
                 IpAddr::V4(v4(pkt.get(16..20)?)?),
                 *pkt.get(1)? >> 2,
+                *pkt.get(8)?,
                 pkt.get(ihl..)?,
             )
         }
@@ -94,6 +129,7 @@ pub fn parse_udp(pkt: &[u8]) -> Option<UdpPacket<'_>> {
                 IpAddr::V6(v6(pkt.get(8..24)?)?),
                 IpAddr::V6(v6(pkt.get(24..40)?)?),
                 tc >> 2,
+                *pkt.get(7)?,
                 pkt.get(V6_HEADER..V6_HEADER.checked_add(len)?)?,
             )
         }
@@ -110,6 +146,7 @@ pub fn parse_udp(pkt: &[u8]) -> Option<UdpPacket<'_>> {
         src: SocketAddr::new(src_ip, sport),
         dst: SocketAddr::new(dst_ip, dport),
         dscp,
+        ttl,
         payload,
     })
 }
@@ -209,18 +246,23 @@ pub fn build_udp(
 
 /// Writes a relay frame into `out` and returns its length.
 pub fn encode_frame(f: &Frame<'_>, out: &mut [u8]) -> Option<usize> {
-    let rt = if f.rt { RT_BIT } else { 0 };
+    let mode = match f.mode {
+        Mode::Bulk => 0,
+        Mode::Stripe => STRIPE_BIT,
+        Mode::Rt => RT_BIT,
+    };
     put(out, 0, &f.flow.to_be_bytes())?;
+    put(out, 5, &f.seq.to_be_bytes())?;
     let at = match f.remote.ip() {
         IpAddr::V4(a) => {
-            put(out, 4, &[4 | rt])?;
-            put(out, 5, &a.octets())?;
-            9
+            put(out, 4, &[4 | mode])?;
+            put(out, 7, &a.octets())?;
+            11
         }
         IpAddr::V6(a) => {
-            put(out, 4, &[6 | rt])?;
-            put(out, 5, &a.octets())?;
-            21
+            put(out, 4, &[6 | mode])?;
+            put(out, 7, &a.octets())?;
+            23
         }
     };
     put(out, at, &f.remote.port().to_be_bytes())?;
@@ -232,19 +274,28 @@ pub fn encode_frame(f: &Frame<'_>, out: &mut [u8]) -> Option<usize> {
 pub fn decode_frame(frame: &[u8]) -> Option<Frame<'_>> {
     let flow = u32::from_be_bytes(frame.get(..4)?.try_into().ok()?);
     let kind = *frame.get(4)?;
-    let (ip, at) = match kind & !RT_BIT {
-        4 => (IpAddr::V4(v4(frame.get(5..9)?)?), 9),
-        6 => (IpAddr::V6(v6(frame.get(5..21)?)?), 21),
+    let mode = match kind & !FAMILY {
+        0 => Mode::Bulk,
+        STRIPE_BIT => Mode::Stripe,
+        RT_BIT => Mode::Rt,
+        _ => return None,
+    };
+    let seq = be16(frame, 5)?;
+    let (ip, at) = match kind & FAMILY {
+        4 => (IpAddr::V4(v4(frame.get(7..11)?)?), 11),
+        6 => (IpAddr::V6(v6(frame.get(7..23)?)?), 23),
         _ => return None,
     };
     let port = be16(frame, at)?;
     Some(Frame {
         flow,
         remote: SocketAddr::new(ip, port),
-        rt: kind & RT_BIT != 0,
+        mode,
+        seq,
         payload: frame.get(at + 2..)?,
     })
 }
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
@@ -279,6 +330,11 @@ mod tests {
             (p.src, p.dst, p.dscp, p.payload),
             (src, dst, 46, &b"odd payload"[..])
         );
+        assert_eq!(p.ttl, TTL);
+        assert!(!p.is_probe());
+        let mut probe = pkt.to_vec();
+        probe[8] = 3;
+        assert!(parse_udp(&probe).unwrap().is_probe());
     }
 
     #[test]
@@ -329,11 +385,12 @@ mod tests {
 
     proptest! {
         #[test]
-        fn frames_round_trip(flow: u32, v6addr: bool, rt: bool, ip: [u8; 16], port: u16,
+        fn frames_round_trip(flow: u32, v6addr: bool, m in 0u8..3, seq: u16, ip: [u8; 16], port: u16,
                              payload in proptest::collection::vec(any::<u8>(), 0..300)) {
             let remote = if v6addr { a6(ip, port) } else { a4([ip[0], ip[1], ip[2], ip[3]], port) };
             let mut out = [0u8; 400];
-            let f = Frame { flow, remote, rt, payload: &payload };
+            let mode = [Mode::Bulk, Mode::Stripe, Mode::Rt][usize::from(m)];
+            let f = Frame { flow, remote, mode, seq, payload: &payload };
             let n = encode_frame(&f, &mut out).unwrap();
             prop_assert!(n <= payload.len() + FRAME_OVERHEAD);
             prop_assert_eq!(decode_frame(&out[..n]).unwrap(), f);

@@ -3,7 +3,9 @@
 //! A bench run writes one directory per (scenario, mode), holding:
 //! - `meta.json`: `{"scenario": ..., "mode": ..., "description": ...}`;
 //! - `probe.json`: the probe receiver's statistics;
-//! - `iperf.json` (optional): `iperf3 -J` output of the background bulk flow.
+//! - `iperf.json` (optional): `iperf3 -J` output of the background bulk flow
+//!   (with `--get-server-output` for UDP: the receiver's intervals count
+//!   what arrived, the sender's what was sent).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -33,9 +35,16 @@ pub struct RunResult {
 /// Scenario on which gate B is judged: one link cut under load.
 pub const GATE_SCENARIO: &str = "cut-a";
 
-/// Per-second goodput from `iperf3 -J` output.
+/// Per-second goodput from `iperf3 -J` output: the receiver's intervals
+/// when the output carries them, else the sender's.
 pub fn iperf_series(v: &serde_json::Value) -> Vec<f64> {
-    v["intervals"]
+    let server = &v["server_output_json"]["intervals"];
+    let intervals = if server.is_array() {
+        server
+    } else {
+        &v["intervals"]
+    };
+    intervals
         .as_array()
         .map(|a| {
             a.iter()
@@ -192,5 +201,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(iperf_series(&v), vec![2.0, 4.0]);
+        // UDP with --get-server-output: what the receiver got.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"intervals":[{"sum":{"bits_per_second":4e7}}],
+               "server_output_json":{"intervals":[{"sum":{"bits_per_second":3.5e7}}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(iperf_series(&v), vec![35.0]);
     }
 }
