@@ -917,6 +917,18 @@ impl UdpEgress {
     }
 }
 
+/// Let `socket` send the largest UDP datagram. BSD kernels (macOS, iOS)
+/// refuse a datagram larger than the send buffer, 9216 bytes by default;
+/// Linux defaults far above it and is left alone.
+pub fn room_for_largest(socket: &UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    if sock.send_buffer_size().is_ok_and(|n| n < BUF)
+        && let Err(e) = sock.set_send_buffer_size(BUF)
+    {
+        tracing::debug!(error = %e, "UDP egress send buffer");
+    }
+}
+
 /// A flow's socket: sends what the relay queues, at the TTL it asks for,
 /// and relays what comes back from the remotes the flow sent to.
 #[allow(clippy::too_many_arguments)]
@@ -944,6 +956,7 @@ async fn run_flow(
             return;
         }
     };
+    room_for_largest(&socket);
     let mut buf: Vec<u8> = Vec::with_capacity(BUF);
     let mut seq = 0u16;
     let mut ttl = DEFAULT_TTL;

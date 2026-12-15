@@ -295,6 +295,7 @@ async fn unselected_udp_stays_in_the_tunnel() {
 /// A server that sends each datagram back as it is, up to the largest.
 async fn mirror() -> SocketAddr {
     let s = UdpSocket::bind(LOCAL).await.unwrap();
+    tresse_proxy::udp::room_for_largest(&s);
     let addr = s.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
