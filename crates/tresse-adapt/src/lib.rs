@@ -6,6 +6,7 @@
 //! - [`udp`]: UDP datagrams read from and written to IP packets, and the
 //!   relay frame that carries them between client and PoP (ADR 0014).
 //! - [`reorder`]: the reorder buffer of a striped flow (ADR 0016).
+//! - [`fec`]: forward error correction of interactive flows (ADR 0018).
 //!
 //! Opening a TUN device is I/O and lives in `tresse-io` (ADR 0005); this
 //! crate is embeddable like the core (ADR 0003): `no_std`, no `alloc`, no
@@ -20,6 +21,7 @@
 )]
 
 mod classify;
+pub mod fec;
 pub mod reorder;
 pub mod udp;
 
