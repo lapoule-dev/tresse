@@ -160,3 +160,21 @@ congestion controls and two reorderings.
 Gaps, if an MPTCP ingress is built: a per-stream hint for backup-only
 paths would be needed to honour `MP_PRIO`, and an MPTCP client reaches
 arbitrary destinations only through an authenticated explicit proxy.
+
+## Note: ideas to take from Multipath QUIC
+
+QUIC was not adopted (Decision). Multipath QUIC, now RFC 10069 ("Managing
+Multiple Paths for a QUIC Connection", Standards Track, November 2026),
+still solves problems tresse has. It leaves scheduling to implementations,
+so it constrains nothing in the scheduler. Ideas to evaluate, none decided:
+
+| Multipath QUIC | tresse today | Idea |
+|---|---|---|
+| `PATH_ACK`: acknowledgements name a path and travel on any path | `PATH_STATUS` already names its path and may arrive on any path | Nothing to change: same design |
+| `PATH_ABANDON`: closes a named path, with an error code, from any path | `CLOSE` carries a reason, not a path id | Close a path from another one when its own return direction is dead; give closures a code |
+| `PATH_STATUS_BACKUP` / `PATH_STATUS_AVAILABLE`: an endpoint tells its peer which paths to use only as backup | No peer-signalled preference | Let a node mark a path backup-only: metered cellular, a lender's cap, battery. Also fills the `MP_PRIO` gap of the MPTCP note |
+| `MAX_PATH_ID` and `PATHS_BLOCKED`: credit on path identifiers, raised as paths are retired | `path_id` is a `u8`, never reused in a session (ADR 0008); 256 openings at most | A path-id credit with retirement, or a wider id, before long sessions with frequent hot-plug or mesh routes hit the ceiling |
+| Connection IDs per path, changed on migration | Path id in clear in the header | Evaluate per-path identifiers that an observer cannot link across paths and rebindings, with the rotating identifiers of BRIEF section 4d |
+| Separate packet number space per path | `path_seq` per path | Nothing to change: same design |
+
+Source: [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html).
