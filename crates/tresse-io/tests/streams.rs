@@ -146,6 +146,7 @@ async fn setup_with(wrong_keys: bool, clear: bool) -> Setup {
         };
         let meta = PathMeta {
             carrier: 208_000 + u32::from(path_id),
+            backup: false,
         };
         client
             .add_path(path_id, binding, meta)

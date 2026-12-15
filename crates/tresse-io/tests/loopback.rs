@@ -163,6 +163,7 @@ async fn setup_with_delays<C: CryptoModule + Send + 'static>(
         // Two carriers, so interactive duplicates spread across both.
         let meta = PathMeta {
             carrier: 208_000 + u32::from(path_id),
+            backup: false,
         };
         client
             .add_path(path_id, binding, meta)
@@ -429,7 +430,14 @@ async fn removed_path_closes_at_once_and_a_new_one_opens() {
         learn: false,
     };
     s.client
-        .add_path(2, binding, PathMeta { carrier: 208_002 })
+        .add_path(
+            2,
+            binding,
+            PathMeta {
+                carrier: 208_002,
+                backup: false,
+            },
+        )
         .await
         .unwrap()
         .unwrap();

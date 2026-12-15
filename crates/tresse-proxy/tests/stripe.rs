@@ -159,6 +159,7 @@ async fn setup(stripe: bool) -> Setup {
                 binding,
                 PathMeta {
                     carrier: 208_001 + u32::from(id),
+                    backup: false,
                 },
             )
             .await

@@ -73,6 +73,10 @@ pub struct SessionConfig {
     /// when their path fails: the sender's transport has retransmitted
     /// them, or given up (ADR 0013).
     pub reinject_max_age: Duration,
+    /// Bytes of data a backup path may carry per minute as probes and
+    /// shadow copies while an available path is in service (ADR 0015), so
+    /// re-evaluation does not spend a metered allowance.
+    pub backup_probe_bytes: u32,
 }
 
 impl Default for SessionConfig {
@@ -84,6 +88,7 @@ impl Default for SessionConfig {
             host_late: Duration::from_millis(10),
             regroup: Duration::from_millis(10),
             reinject_max_age: Duration::from_millis(250),
+            backup_probe_bytes: 64 * 1024,
         }
     }
 }
@@ -160,7 +165,16 @@ enum Abandon {
 pub struct PathMeta {
     /// Mobile network (MCC × 1000 + MNC); 0 if unknown or not cellular.
     pub carrier: u32,
+    /// Keep this path for backup (metered, capped, low battery): it
+    /// carries data only when no available path is in service. The peer
+    /// is told with `PATH_PREFERENCE` (ADR 0015).
+    pub backup: bool,
 }
+
+/// Times a `PATH_PREFERENCE` is sent for one change.
+const PREFERENCE_SENDS: u8 = 3;
+/// Window of [`SessionConfig::backup_probe_bytes`].
+const BACKUP_BUDGET_WINDOW: Duration = Duration::from_secs(60);
 
 /// Errors of session operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +215,31 @@ struct Slot<const H: usize, const R: usize> {
     path: Path<H, R>,
     meta: PathMeta,
     abandon: Abandon,
+    pref: Preference,
+}
+
+/// Backup status of a path, ours and the peer's (ADR 0015, point 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Preference {
+    /// Sequence of our latest `PATH_PREFERENCE` for the path.
+    seq: u32,
+    /// Copies of it still to send, and when the next is due.
+    sends: u8,
+    next: Option<Instant>,
+    /// The peer keeps the path for backup.
+    peer_backup: bool,
+    /// Highest sequence seen from the peer.
+    peer_seq: Option<u32>,
+    /// Data bytes carried as a backup since `budget_since`.
+    budget_used: u32,
+    budget_since: Option<Instant>,
+}
+
+impl<const H: usize, const R: usize> Slot<H, R> {
+    /// Kept for backup, by either end: each follows the stricter choice.
+    fn backup(&self) -> bool {
+        self.meta.backup || self.pref.peer_backup
+    }
 }
 
 /// Stash size for user-space hosts with memory to spare (ADR 0013): 1 MiB
@@ -362,6 +401,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 path,
                 meta,
                 abandon: Abandon::Quiet,
+                pref: Preference {
+                    sends: if meta.backup { PREFERENCE_SENDS } else { 0 },
+                    ..Preference::default()
+                },
             });
         }
         self.flows.unpin_path(path_id);
@@ -407,6 +450,11 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     pub fn set_path_meta(&mut self, path_id: u8, meta: PathMeta) -> Result<(), SessionError> {
         let i = self.slot_index(path_id).ok_or(SessionError::UnknownPath)?;
         if let Some(Some(s)) = self.paths.get_mut(i) {
+            if s.meta.backup != meta.backup {
+                s.pref.seq = s.pref.seq.wrapping_add(1);
+                s.pref.sends = PREFERENCE_SENDS;
+                s.pref.next = None;
+            }
             s.meta = meta;
         }
         Ok(())
@@ -437,11 +485,38 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .saturating_add(loss.saturating_mul(4))
     }
 
+    /// Whether an available path (not kept for backup) can carry `class`.
+    fn available_in_service(&self, class: Class) -> bool {
+        self.paths
+            .iter()
+            .flatten()
+            .any(|s| !s.backup() && s.path.usable_for(class))
+    }
+
+    /// Whether `s` may carry `class` now: fit for it, and not kept for
+    /// backup while an available path can carry it (ADR 0015).
+    fn in_service(&self, s: &Slot<H, R>, class: Class) -> bool {
+        s.path.usable_for(class) && (!s.backup() || !self.available_in_service(class))
+    }
+
+    /// Whether `s` may carry `bytes` of probe or shadow copy at `now`: a
+    /// backup path only within its budget while an available path works.
+    fn may_probe(&self, now: Instant, s: &Slot<H, R>, bytes: usize) -> bool {
+        if !s.backup() || !self.available_in_service(Class::Bulk) {
+            return true;
+        }
+        let used = match s.pref.budget_since {
+            Some(t) if now.saturating_since(t) < BACKUP_BUDGET_WINDOW => s.pref.budget_used,
+            _ => 0,
+        };
+        u64::from(used) + bytes as u64 <= u64::from(self.cfg.backup_probe_bytes)
+    }
+
     fn best(&self, class: Class, except: Option<u8>, carrier_not: Option<u32>) -> Option<u8> {
         self.paths
             .iter()
             .flatten()
-            .filter(|s| s.path.usable_for(class))
+            .filter(|s| self.in_service(s, class))
             .filter(|s| Some(s.path.id()) != except)
             .filter(|s| {
                 carrier_not.is_none_or(|c| c == 0 || s.meta.carrier == 0 || s.meta.carrier != c)
@@ -466,11 +541,32 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let duplicate = self
             .best(Class::Rt, Some(first), carrier)
             .or_else(|| self.best(Class::Rt, Some(first), None))
-            .or_else(|| self.best(Class::Bulk, Some(first), None));
+            .or_else(|| self.best(Class::Bulk, Some(first), None))
+            .or_else(|| self.backup_duplicate(first));
         SendReport {
             first: Some(first),
             duplicate,
         }
+    }
+
+    /// A backup path for an interactive duplicate, when fewer than two
+    /// available paths are in service (ADR 0015).
+    fn backup_duplicate(&self, first: u8) -> Option<u8> {
+        let available = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| !s.backup() && s.path.usable_for(Class::Rt))
+            .count();
+        if available >= 2 {
+            return None;
+        }
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| s.backup() && s.path.id() != first && s.path.usable_for(Class::Rt))
+            .min_by_key(|s| Self::score(&s.path))
+            .map(|s| s.path.id())
     }
 
     /// Estimated time to deliver `bytes` more on a path, in µs.
@@ -535,7 +631,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         loss > LOSS_MOVE
             && self.paths.iter().flatten().any(|s| {
                 s.path.id() != pinned.id()
-                    && s.path.usable_for(Class::Bulk)
+                    && self.in_service(s, Class::Bulk)
                     && s.path.loss_q16() < loss / 2
             })
     }
@@ -546,10 +642,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             duplicate: None,
         };
         if let Some((pinned, last)) = self.flows.get(flow_label) {
-            let keep = self.path(pinned).is_some_and(|p| {
-                p.usable_for(Class::Bulk)
+            let keep = self.slot(pinned).is_some_and(|s| {
+                self.in_service(s, Class::Bulk)
                     && now.saturating_since(last) < self.cfg.flowlet_gap
-                    && !self.should_leave(p)
+                    && !self.should_leave(&s.path)
             });
             if keep {
                 if !self.path(pinned).is_some_and(|p| p.has_room(bytes)) {
@@ -572,7 +668,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .iter()
             .flatten()
             .filter(|s| {
-                s.path.usable_for(Class::Bulk)
+                self.in_service(s, Class::Bulk)
                     && s.path.has_room(bytes)
                     && !self.should_leave(&s.path)
             })
@@ -600,7 +696,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// their probe like tagged payloads do, so they are re-evaluated with
     /// real data. Nothing waits: without room, the payload is dropped and
     /// the flow's own transport slows down.
-    fn pick_stripe(&self, bytes: usize) -> SendReport {
+    fn pick_stripe(&self, now: Instant, bytes: usize) -> SendReport {
         let any_usable = self
             .paths
             .iter()
@@ -611,8 +707,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .iter()
             .flatten()
             .filter(|s| {
-                (s.path.usable_for(Class::Stripe) && s.path.has_room(bytes))
-                    || s.path.can_probe(bytes)
+                (self.in_service(s, Class::Stripe) && s.path.has_room(bytes))
+                    || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
             })
             .min_by_key(|s| self.stripe_cost_us(s, bytes))
             .map(|s| s.path.id());
@@ -631,7 +727,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// paths fit for bulk with room in their window, their pace and their
     /// history.
     fn pick_tagged(&self, now: Instant, bytes: usize) -> Result<u8, SessionError> {
-        let usable = |s: &&Slot<H, R>| s.path.usable_for(Class::Bulk);
+        let usable = |s: &&Slot<H, R>| self.in_service(s, Class::Bulk);
         let any_usable = self.paths.iter().flatten().any(|s| usable(&s));
         let candidates = self.paths.iter().flatten().filter(|s| {
             // No `should_leave` here: losses of tagged payloads are
@@ -641,7 +737,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             // service carry a small probe of real data, so they are
             // re-evaluated at once, whatever the others do.
             let room = (usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now))
-                || s.path.can_probe(bytes)
+                || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
                 || (!any_usable && s.path.can_rescue(bytes));
             room && s.path.has_tag_room()
         });
@@ -672,18 +768,20 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .flatten()
             .filter(|s| s.path.id() != primary)
             .filter(|s| {
-                s.path.usable_for(Class::Bulk) && s.path.has_room(bytes) && s.path.can_send(bytes)
+                self.in_service(s, Class::Bulk) && s.path.has_room(bytes) && s.path.can_send(bytes)
             })
             .min_by_key(|s| self.completion_us(s, bytes))
             .map(|s| s.path.id())
     }
 
     /// A path to carry a shadow copy of a tagged payload sent on `primary`.
-    fn pick_shadow(&self, primary: u8, bytes: usize) -> Option<u8> {
+    fn pick_shadow(&self, now: Instant, primary: u8, bytes: usize) -> Option<u8> {
         self.paths
             .iter()
             .flatten()
-            .filter(|s| s.path.id() != primary && s.path.can_shadow(bytes))
+            .filter(|s| {
+                s.path.id() != primary && s.path.can_shadow(bytes) && self.may_probe(now, s, bytes)
+            })
             .min_by_key(|s| s.path.bytes_in_flight())
             .map(|s| s.path.id())
     }
@@ -714,6 +812,15 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Some(i) = self.slot_index(path_id) else {
             return false;
         };
+        // Data on a backup path while an available one works counts against
+        // its probe budget.
+        let charge = kind == PacketKind::Data
+            && self
+                .paths
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.backup())
+            && self.available_in_service(Class::Bulk);
         let compact_ok = kind == PacketKind::Data
             && class == Class::Rt
             && payload_len <= self.cfg.compact_max_payload
@@ -739,6 +846,18 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Ok(path_seq) = recorded else {
             return false;
         };
+        if charge {
+            let b = &mut slot.pref;
+            if b.budget_since
+                .is_none_or(|t| now.saturating_since(t) >= BACKUP_BUDGET_WINDOW)
+            {
+                b.budget_since = Some(now);
+                b.budget_used = 0;
+            }
+            b.budget_used = b
+                .budget_used
+                .saturating_add(u32::try_from(total).unwrap_or(u32::MAX));
+        }
         if kind == PacketKind::Data {
             self.note_data(now);
         }
@@ -796,7 +915,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let plan = match class {
             Class::Rt => self.pick_rt(),
             Class::Bulk => self.pick_bulk(now, flow_label, payload.len()),
-            Class::Stripe => self.pick_stripe(payload.len()),
+            Class::Stripe => self.pick_stripe(now, payload.len()),
             Class::Ctrl => SendReport {
                 first: self.best_with_fallback(Class::Ctrl),
                 duplicate: None,
@@ -949,9 +1068,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let total = HEADER_LEN + payload.len();
         let copy = if urgent {
             self.pick_urgent_copy(path_id, total)
-                .or_else(|| self.pick_shadow(path_id, total))
+                .or_else(|| self.pick_shadow(now, path_id, total))
         } else {
-            self.pick_shadow(path_id, total)
+            self.pick_shadow(now, path_id, total)
         };
         if let Some(shadow) = copy {
             self.emit(
@@ -1138,7 +1257,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 tx,
             );
         }
-        self.flush_abandons(now, tx);
+        self.flush_announcements(now, tx);
     }
 
     // ----- receiving -----
@@ -1237,6 +1356,27 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 self.note(t);
             }
             Frame::PathAbandon { path_id, code } => self.on_abandon(now, path_id, code),
+            Frame::PathPreference {
+                path_id,
+                status,
+                status_seq,
+            } => {
+                if let Some(Some(s)) = self.slot_index(path_id).and_then(|i| self.paths.get_mut(i))
+                {
+                    // Reordered across paths, an older preference must not
+                    // undo a newer one.
+                    let newer = s
+                        .pref
+                        .peer_seq
+                        .is_none_or(|p| (status_seq.wrapping_sub(p) as i32) > 0);
+                    if newer {
+                        s.pref.peer_seq = Some(status_seq);
+                        // Unknown statuses are taken as available.
+                        s.pref.peer_backup = status == 1;
+                        self.flows.unpin_path(path_id);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1269,15 +1409,45 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             })
     }
 
-    /// Send the `PATH_ABANDON` frames that are due, on the two best paths
-    /// in service (control traffic is duplicated).
-    fn flush_abandons(&mut self, now: Instant, tx: &mut impl Transmit) {
+    /// Send the `PATH_ABANDON` and `PATH_PREFERENCE` frames that are due,
+    /// on the two best paths in service (control traffic is duplicated);
+    /// a preference also goes on the path it names, whose first packet
+    /// opens it at the peer.
+    fn flush_announcements(&mut self, now: Instant, tx: &mut impl Transmit) {
         let Some(first) = self.best(Class::Ctrl, None, None) else {
             return;
         };
         let second = self.best(Class::Ctrl, Some(first), None);
         let wait = self.abandon_wait();
         let mut len = 0usize;
+        // Paths named by a preference sent now, as a bit set of path ids.
+        let mut named = [0u64; 4];
+        for s in self.paths.iter_mut().flatten() {
+            let path_id = s.path.id();
+            let due = s.pref.sends > 0
+                && s.pref.next.is_none_or(|t| t <= now)
+                && s.path.state() != PathState::Closed;
+            if !due {
+                continue;
+            }
+            let frame = Frame::PathPreference {
+                path_id,
+                status: u8::from(s.meta.backup),
+                status_seq: s.pref.seq,
+            };
+            let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN) else {
+                break;
+            };
+            let Ok(n) = encode_all(&[frame], dst) else {
+                break;
+            };
+            len += n;
+            s.pref.sends -= 1;
+            s.pref.next = Some(now + wait);
+            if let Some(w) = named.get_mut(usize::from(path_id / 64)) {
+                *w |= 1 << (path_id % 64);
+            }
+        }
         for s in self.paths.iter_mut().flatten() {
             let path_id = s.path.id();
             let code = match s.abandon {
@@ -1310,7 +1480,24 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         if len == 0 {
             return;
         }
-        for path_id in [Some(first), second].into_iter().flatten() {
+        let is_named = |id: u8| {
+            named
+                .get(usize::from(id / 64))
+                .is_some_and(|w| w & (1 << (id % 64)) != 0)
+        };
+        let own = (0..P).map(|i| {
+            self.paths
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.path.id())
+                .filter(|&id| is_named(id) && id != first && Some(id) != second)
+        });
+        let mut targets = [None; P];
+        for (t, id) in targets.iter_mut().zip(own) {
+            *t = id;
+        }
+        let targets = [Some(first), second].into_iter().chain(targets);
+        for path_id in targets.flatten() {
             let global_seq = self.global_seq;
             self.global_seq = self.global_seq.wrapping_add(1);
             self.emit(
@@ -1329,8 +1516,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
     }
 
-    /// Next instant a `PATH_ABANDON` is due, if a path can carry it.
-    fn abandon_timeout(&self, now: Instant) -> Option<Instant> {
+    /// Next instant a `PATH_ABANDON` or `PATH_PREFERENCE` is due, if a
+    /// path can carry it.
+    fn announce_timeout(&self, now: Instant) -> Option<Instant> {
         self.best(Class::Ctrl, None, None)?;
         self.paths
             .iter()
@@ -1340,6 +1528,13 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 Abandon::ByPeer { answer: true } => Some(now),
                 _ => None,
             })
+            .chain(
+                self.paths
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.pref.sends > 0 && s.path.state() != PathState::Closed)
+                    .map(|s| s.pref.next.unwrap_or(now)),
+            )
             .min()
     }
 
@@ -1382,7 +1577,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .filter_map(|s| s.path.poll_timeout(now))
             .chain(paced)
             .chain(self.regroup_until.filter(|&t| t > now))
-            .chain(self.abandon_timeout(now))
+            .chain(self.announce_timeout(now))
             .min()
     }
 

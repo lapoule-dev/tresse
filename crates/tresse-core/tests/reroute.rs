@@ -178,7 +178,14 @@ fn a_closed_path_is_left_at_once_and_its_id_reused() {
     w.links.push(w.links[0].clone());
     w.links[2].up = true;
     w.client
-        .add_path(w.now, 2, tresse_core::PathMeta { carrier: 20801 })
+        .add_path(
+            w.now,
+            2,
+            tresse_core::PathMeta {
+                carrier: 20801,
+                backup: false,
+            },
+        )
         .unwrap();
     w.run(ms(1000), voice);
     assert_eq!(w.client.path(2).unwrap().state(), PathState::Active);

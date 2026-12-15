@@ -21,11 +21,13 @@ prefix = 24
 fn parses_paths_and_defaults() {
     let c = ClientConfig::from_toml(&format!(
         "{BASE}[[path]]\nid = 0\ninterface = \"wlan0\"\npop = \"203.0.113.10:51820\"\n\
-         [[path]]\nid = 1\npop = \"203.0.113.10:51820\"\ncarrier = 208001\n"
+         [[path]]\nid = 1\npop = \"203.0.113.10:51820\"\ncarrier = 208001\nmetered = true\n"
     ))
     .unwrap();
     assert_eq!(c.paths.len(), 2);
     assert_eq!(c.paths[1].carrier, 208_001);
+    assert!(!c.paths[0].metered);
+    assert!(c.paths[1].metered);
     assert_eq!(c.paths[1].interface, None);
     assert_eq!(c.tun.mtu, 1380);
     assert_eq!(c.control.to_str(), Some("/run/tresse/client.sock"));

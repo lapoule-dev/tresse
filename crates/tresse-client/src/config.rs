@@ -20,6 +20,7 @@
 //! interface = "wlan0"
 //! pop = "203.0.113.10:51820"
 //! carrier = 0                          # MCC*1000+MNC of a cellular path
+//! metered = false                      # true: backup only (ADR 0015)
 //!
 //! [usb]                                # optional: pool tethered phones
 //! pop = "203.0.113.10:51820"           # default: the first path's PoP
@@ -99,6 +100,10 @@ pub struct PathConfig {
     /// Mobile network (MCC × 1000 + MNC), 0 if not cellular or unknown.
     #[serde(default)]
     pub carrier: u32,
+    /// Keep this path for backup: it carries data only when no other path
+    /// is in service, and the PoP is told to do the same (ADR 0015).
+    #[serde(default)]
+    pub metered: bool,
 }
 
 /// Pooling of phones tethered over USB.
