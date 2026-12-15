@@ -14,6 +14,7 @@ tresse-core = { path = "../tresse-core" }
 tresse-adapt = { path = "../tresse-adapt" }
 tresse-crypto = { path = "../tresse-crypto" }
 tresse-stream = { path = "../tresse-stream" }
+tresse-relay = { path = "../tresse-relay" }
 tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"] }
 socket2 = { version = "0.6", features = ["all"] }
 tracing = "0.1"

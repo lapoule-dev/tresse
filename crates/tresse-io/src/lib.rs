@@ -5,28 +5,26 @@
 //!   leaves through its own link whatever the routing table says.
 //! - [`device`]: where inner packets come from and go to: a TUN device, or an
 //!   in-memory device for tests and the bench.
-//! - [`driver`]: the event loop. It owns a [`tresse_core::Session`], a crypto
-//!   module and a classifier, feeds them datagrams, inner packets and time,
-//!   and carries out what they return.
-//! - [`fec`]: forward error correction of relayed interactive flows.
+//! - [`driver`]: the event loop. It owns a [`tresse_relay::Engine`] (the
+//!   session, its crypto module, classifier and relayed datagrams), feeds it
+//!   datagrams, inner packets and time, and carries out what it returns.
 //!
 //! One driver is one session. The PoP runs one per device (PR 7).
 
 pub mod device;
 pub mod driver;
-pub mod fec;
 pub mod handshake;
 pub mod socket;
 pub mod streams;
 
 pub use device::{MemDevice, MemPeer, PacketDevice};
 pub use driver::{
-    Command, Datagram, Driver, DriverConfig, DriverHandle, Inbound, MAX_PIECE, PathBinding,
-    PathInfo, Stats,
+    Command, Driver, DriverConfig, DriverHandle, Inbound, PathBinding, PathInfo, Stats,
 };
 pub use handshake::{ConnectOptions, connect};
 pub use socket::{BindSpec, Interface, RECV_BATCH, RecvBatch, bind_udp, bind_udp_shards};
 pub use streams::{Accepted, FromStream, StreamRx, StreamSetup, StreamStats, StreamTx};
+pub use tresse_relay::{Datagram, MAX_PIECE, fec};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use device::{Tun, TunQueue, TunSpec, open_tun, open_tun_queues};

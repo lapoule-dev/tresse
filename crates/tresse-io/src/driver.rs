@@ -1,10 +1,10 @@
-//! The event loop: drives one I/O-free [`Session`] with real sockets, a
-//! packet device, a crypto module and the clock.
+//! The event loop: drives one I/O-free [`Engine`] (ADR 0020) with real
+//! sockets, a packet device and the clock.
 //!
 //! ```text
-//!  device ─recv─▶ classify ─▶ crypto.seal ─▶ session.send ─▶ outbox ─▶ sockets
-//!  sockets ─recv─▶ session.on_datagram ─▶ inbox ─▶ crypto.open ─▶ device.send
-//!  clock ───────▶ session.on_timeout, crypto.tick
+//!  device ─recv─▶ engine.on_device_packet ─▶ transmits ─▶ sockets
+//!  sockets ─recv─▶ engine.on_datagram ─▶ frames ─▶ device.send
+//!  clock ───────▶ engine.on_timer, engine.crypto_tick
 //! ```
 //!
 //! With [`Driver::with_datagrams`], the driver also relays UDP datagrams
@@ -12,9 +12,8 @@
 //! AEAD and sends it once, unreliably; the peer's arrive on the returned
 //! queue.
 //!
-//! The core's callbacks are synchronous; the driver collects what they
-//! produce in a bounded outbox (datagrams) and inbox (deliveries), then
-//! carries it out. A full socket buffer drops the datagram (UDP semantics);
+//! The engine is synchronous; what a call produces waits in its bounded
+//! queues until the driver carries it out. A full socket buffer drops the datagram (UDP semantics);
 //! every drop is counted.
 //!
 //! Remote addresses: a path either has a fixed remote (client: the PoP) or
@@ -31,37 +30,33 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
-use tresse_adapt::udp::{
-    FRAME_OVERHEAD, FecFrame, Frame, Mode, Part, decode_fec, decode_frame, encode_frame,
-};
-use tresse_adapt::{Classifier, Policy};
+use tresse_adapt::Policy;
 use tresse_core::{
-    Deliver, Delivery, Event, HOST_STASH, Instant, PathConfig, PathMeta, PathState, Role, Session,
-    SessionConfig, SessionError, SessionKeys, Transmit,
+    Instant, PathConfig, PathMeta, PathState, Role, SessionConfig, SessionError, SessionKeys,
 };
-use tresse_crypto::{CryptoError, CryptoModule, Opened, Sealed};
-use tresse_proto::{Class, PayloadType};
+use tresse_crypto::CryptoModule;
+use tresse_proto::Class;
+use tresse_relay::engine::TRANSMIT_ITEMS;
+use tresse_relay::{Datagram, Engine, EngineConfig, FecStats};
 
 use crate::device::PacketDevice;
-use crate::fec::{FecFlows, FecStats};
 use crate::socket::RecvBatch;
-use crate::streams::{Accepted, AppMsg, StreamHost, StreamRx, StreamSetup, StreamStats, StreamTx};
+use crate::streams::{
+    Accepted, AppMsg, MAX_FRAMES, StreamHost, StreamRx, StreamSetup, StreamStats, StreamTx,
+};
 
 /// Largest inner packet or datagram handled.
 const BUF: usize = 2048;
 /// Datagrams injected for shared sockets, queued for the loop.
 const INBOUND_QUEUE: usize = 1024;
-/// Datagrams one core call may produce before the outbox drops.
-const OUTBOX_ITEMS: usize = 128;
-/// Room kept in the outbox for one more core call (duplicates on every path).
-const OUTBOX_HEADROOM: usize = 16;
+/// Room kept in the engine's transmit queue for one more call: past this,
+/// the driver sends before calling it again.
+const TRANSMIT_HEADROOM: usize = 300;
 /// Most datagrams in one offloaded send (the kernel takes up to 64).
 const GSO_SEGMENTS: usize = 32;
 /// Socket reads handled per wake-up, each of up to [`crate::RECV_BATCH`]
 /// datagrams.
 const RECV_ROUNDS: usize = 1;
-/// Deliveries one datagram may produce (one, in practice).
-const INBOX_ITEMS: usize = 8;
 /// Relayed datagrams queued each way: past this they are dropped, as a
 /// full socket buffer would.
 const DATAGRAM_QUEUE: usize = 1024;
@@ -141,6 +136,9 @@ pub struct Stats {
     /// Relayed datagrams dropped: full queue, no relay, too large, no path,
     /// congested window, or refused on opening.
     pub datagrams_dropped: u64,
+    /// Inner packets or stream payloads dropped on the engine's full
+    /// delivery queues.
+    pub deliver_dropped: u64,
     /// Times the session's timers ran. An idle session wakes a few times a
     /// second; far more means a deadline left in the past (a spinning loop).
     pub timer_runs: u64,
@@ -192,39 +190,6 @@ pub struct DriverHandle {
     inbound: mpsc::Sender<Inbound>,
     datagrams: mpsc::Sender<Datagram>,
 }
-
-/// One relayed UDP datagram (ADR 0014). `remote` is the far end: where it
-/// goes when sent from the client, where it came from when delivered there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Datagram {
-    /// Identifies the flow at both ends; chosen by the client.
-    pub flow: u32,
-    pub remote: SocketAddr,
-    /// How the datagram crosses the paths; the peer learns it with the
-    /// datagram.
-    pub mode: Mode,
-    /// The flow's frame number in this direction, for the receiver's
-    /// reorder buffer (striped flows) and to put a cut datagram together.
-    pub seq: u16,
-    /// TTL (hop limit) of the datagram as it reached the relay (ADR 0017).
-    pub ttl: u8,
-    /// Which piece of a datagram larger than [`MAX_PIECE`] this is.
-    pub part: Part,
-    /// Protect with forward error correction (ADR 0018): set by the
-    /// sender for interactive flows, and seen by the receiver.
-    pub fec: bool,
-    /// At most [`MAX_PIECE`] bytes.
-    pub payload: Vec<u8>,
-}
-
-/// Bytes a repair adds over the frame it follows: FEC headers, and room
-/// for the stream AEAD.
-const FEC_SPARE_OVERHEAD: usize = 64;
-
-/// Largest payload of one [`Datagram`]: its frame stays within
-/// [`crate::streams::MAX_FRAMES`], so a relayed datagram is no larger on
-/// the paths than a tunnel packet. Larger datagrams go in several pieces.
-pub const MAX_PIECE: usize = crate::streams::MAX_FRAMES - FRAME_OVERHEAD;
 
 impl DriverHandle {
     async fn ask<T>(&self, f: impl FnOnce(oneshot::Sender<T>) -> Command) -> io::Result<T> {
@@ -329,60 +294,9 @@ pub struct Inbound {
     data: Vec<u8>,
 }
 
-/// Datagrams produced by one core call, in one buffer.
-struct Outbox {
-    buf: Vec<u8>,
-    items: Vec<(u8, usize, usize)>,
-    dropped: u64,
-}
-
-impl Outbox {
-    fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(OUTBOX_ITEMS * 256),
-            items: Vec::with_capacity(OUTBOX_ITEMS),
-            dropped: 0,
-        }
-    }
-}
-
-impl Transmit for Outbox {
-    fn transmit(&mut self, path_id: u8, datagram: &[u8]) {
-        if self.items.len() >= OUTBOX_ITEMS {
-            self.dropped += 1;
-            return;
-        }
-        let start = self.buf.len();
-        self.buf.extend_from_slice(datagram);
-        self.items.push((path_id, start, datagram.len()));
-    }
-}
-
-/// Payloads delivered by one core call.
-struct Inbox {
-    buf: Vec<u8>,
-    items: Vec<(PayloadType, usize, usize)>,
-}
-
-impl Deliver for Inbox {
-    fn deliver(&mut self, d: Delivery<'_>) {
-        if self.items.len() >= INBOX_ITEMS {
-            return;
-        }
-        let start = self.buf.len();
-        self.buf.extend_from_slice(d.payload);
-        self.items.push((d.payload_type, start, d.payload.len()));
-    }
-}
-
-/// The session a host runs: with a stash for reinjection (ADR 0013).
-type HostSession = Session<8, 1024, 32, Box<[u8]>>;
-
 /// One session's event loop.
 pub struct Driver<D: PacketDevice, C: CryptoModule> {
-    session: Box<HostSession>,
-    crypto: C,
-    classifier: Classifier,
+    engine: Engine<C>,
     device: Arc<D>,
     /// Sockets by index; a released index is reused.
     sockets: Vec<Option<SocketSlot>>,
@@ -392,10 +306,10 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     inbound_tx: mpsc::Sender<Inbound>,
     inbound_rx: mpsc::Receiver<Inbound>,
     commands: mpsc::Receiver<Command>,
-    outbox: Outbox,
-    /// Datagrams of one offloaded send, end to end.
+    /// Datagrams of one offloaded send, end to end; which transmits went.
     gather: Vec<u8>,
-    inbox: Inbox,
+    done: Vec<bool>,
+    /// The driver's own counters; the engine keeps the others.
     stats: Stats,
     /// Streams, if enabled; their applications' messages, and their wake-up.
     streams: Option<Box<StreamHost>>,
@@ -405,7 +319,6 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     /// Datagrams to relay, and where the peer's go (ADR 0014).
     datagrams_rx: mpsc::Receiver<Datagram>,
     datagrams_out: Option<mpsc::Sender<Datagram>>,
-    fec: FecFlows,
 }
 
 struct SocketSlot {
@@ -498,7 +411,7 @@ fn try_recv_any(sockets: &[Option<SocketSlot>], rx: &mut RecvBatch) -> Option<us
 impl<D: PacketDevice, C: CryptoModule> std::fmt::Debug for Driver<D, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Driver")
-            .field("session", &self.session.id())
+            .field("session", &self.engine.session().id())
             .field("sockets", &self.sockets.iter().flatten().count())
             .finish_non_exhaustive()
     }
@@ -507,25 +420,25 @@ impl<D: PacketDevice, C: CryptoModule> std::fmt::Debug for Driver<D, C> {
 impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     /// Build a driver; run it with [`Driver::run`].
     pub fn new(cfg: DriverConfig, device: Arc<D>, crypto: C) -> (Self, DriverHandle) {
-        let session = Box::new(
-            Session::new(
-                cfg.role,
-                cfg.session_id,
-                cfg.keys,
-                cfg.seed,
-                cfg.path,
-                cfg.session,
-            )
-            .with_stash(vec![0u8; HOST_STASH].into_boxed_slice()),
+        let engine = Engine::new(
+            EngineConfig {
+                role: cfg.role,
+                session_id: cfg.session_id,
+                keys: cfg.keys,
+                seed: cfg.seed,
+                label_key: cfg.label_key,
+                policy: cfg.policy,
+                path: cfg.path,
+                session: cfg.session,
+            },
+            crypto,
         );
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
         let (cmd_tx, commands) = mpsc::channel(16);
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         let (datagrams_tx, datagrams_rx) = mpsc::channel(DATAGRAM_QUEUE);
         let driver = Self {
-            session,
-            crypto,
-            classifier: Classifier::new(cfg.label_key, cfg.policy),
+            engine,
             device,
             sockets: Vec::new(),
             bindings: [None; 256],
@@ -534,12 +447,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             inbound_tx,
             inbound_rx,
             commands,
-            outbox: Outbox::new(),
             gather: Vec::with_capacity(GSO_SEGMENTS * 2048),
-            inbox: Inbox {
-                buf: Vec::with_capacity(BUF),
-                items: Vec::new(),
-            },
+            done: Vec::with_capacity(TRANSMIT_ITEMS),
             stats: Stats::default(),
             streams: None,
             app_tx,
@@ -547,7 +456,6 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             wake: Arc::new(Notify::new()),
             datagrams_rx,
             datagrams_out: None,
-            fec: FecFlows::default(),
         };
         let inbound = driver.inbound_tx.clone();
         (
@@ -566,7 +474,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         mut self,
         setup: StreamSetup,
     ) -> io::Result<(Self, mpsc::Receiver<Accepted>)> {
-        let (host, accepted) = StreamHost::new(setup, self.app_tx.clone(), Arc::clone(&self.wake))?;
+        let (host, accepted) = StreamHost::new(
+            setup.side,
+            setup.config,
+            self.app_tx.clone(),
+            Arc::clone(&self.wake),
+        )?;
+        self.engine.set_stream_cipher(setup.cipher);
         self.streams = Some(Box::new(host));
         Ok((self, accepted))
     }
@@ -582,214 +496,24 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             ));
         }
         let (tx, rx) = mpsc::channel(DATAGRAM_QUEUE);
+        self.engine.enable_datagrams();
         self.datagrams_out = Some(tx);
         Ok((self, rx))
     }
 
-    /// Seal and send one relayed datagram. No retransmission: a loss is the
-    /// application's to handle, as on any UDP path, or the forward error
-    /// correction's for a protected flow (ADR 0018).
-    fn send_datagram(&mut self, d: &Datagram, frame: &mut [u8], sealed: &mut [u8]) {
-        if self.streams.is_none() || d.payload.len() > MAX_PIECE {
-            self.stats.datagrams_dropped += 1;
-            return;
-        }
-        let f = Frame {
-            flow: d.flow,
-            remote: d.remote,
-            mode: d.mode,
-            seq: d.seq,
-            ttl: d.ttl,
-            part: d.part,
-            fec: d.fec,
-            payload: &d.payload,
-        };
-        let Some(n) = encode_frame(&f, frame) else {
-            self.stats.datagrams_dropped += 1;
-            return;
-        };
-        let class = match d.mode {
-            Mode::Bulk => Class::Bulk,
-            Mode::Stripe => Class::Stripe,
-            Mode::Rt => Class::Rt,
-        };
-        let Some(bytes) = frame.get(..n) else {
-            return;
-        };
-        let sent = self.send_frame(d.flow, class, bytes, sealed);
-        if sent {
-            self.stats.datagrams_tx += 1;
-        } else {
-            self.stats.datagrams_dropped += 1;
-        }
-        if d.fec {
-            let now = self.now();
-            if !sent {
-                self.fec.refused(d.flow, now);
-            }
-            let due = self.fec.sent(d.flow, d.seq, bytes, now);
-            for _ in 0..due {
-                // In spare room only: a repair never takes the place of
-                // the frames it protects.
-                if self.fec.held(now) {
-                    self.fec.skipped(d.flow, now, false);
-                    break;
-                }
-                if !self.session.has_spare(n + FEC_SPARE_OVERHEAD) {
-                    self.fec.skipped(d.flow, now, true);
-                    break;
-                }
-                let Some(n) = self.fec.repair(d.flow, now, frame) else {
-                    break;
-                };
-                // Repairs spread over the paths: a repair on one path
-                // gives back a frame lost on another.
-                if let Some(r) = frame.get(..n) {
-                    self.send_frame(d.flow, Class::Stripe, r, sealed);
-                }
+    /// Hand the engine's outputs on: relayed datagrams to their queue,
+    /// stream payloads to the stream host.
+    fn forward_outputs(&mut self) {
+        for d in self.engine.take_datagrams() {
+            match self.datagrams_out.as_ref().map(|out| out.try_send(d)) {
+                Some(Ok(())) => self.stats.datagrams_rx += 1,
+                _ => self.stats.datagrams_dropped += 1,
             }
         }
-        self.flush_if_full();
-    }
-
-    /// Repairs of the protected flows that stopped sending with frames not
-    /// yet covered (ADR 0018), in spare room only.
-    fn send_tail_repairs(&mut self, now: Instant) {
-        if self.fec.deadline().is_none_or(|t| t > now) {
-            return;
-        }
-        let mut flows = Vec::new();
-        self.fec.tails_due(now, &mut flows);
-        let mut frame = [0u8; crate::streams::MAX_FRAMES];
-        let mut sealed = [0u8; crate::streams::MAX_FRAMES + FEC_SPARE_OVERHEAD];
-        for (flow, count) in flows {
-            for _ in 0..count {
-                if self.fec.held(now) || !self.session.has_spare(frame.len()) {
-                    self.fec.skipped(flow, now, !self.fec.held(now));
-                    break;
-                }
-                match self.fec.repair(flow, now, &mut frame) {
-                    Some(n) => {
-                        if let Some(r) = frame.get(..n) {
-                            self.send_frame(flow, Class::Stripe, r, &mut sealed);
-                        }
-                    }
-                    // Not owed again: the deadline must move on.
-                    None => {
-                        self.fec.skipped(flow, now, false);
-                        break;
-                    }
-                }
-            }
-        }
-        self.flush_if_full();
-    }
-
-    /// Seal one relay or FEC frame of `flow` and hand it to the session;
-    /// the caller flushes. Returns whether the session took it.
-    fn send_frame(&mut self, flow: u32, class: Class, bytes: &[u8], sealed: &mut [u8]) -> bool {
-        let Some(host) = self.streams.as_mut() else {
-            return false;
-        };
-        let ptype = host.cipher.datagram_payload_type();
-        let Some(payload) = host
-            .cipher
-            .seal_datagram(bytes, sealed)
-            .ok()
-            .and_then(|n| sealed.get(..n))
-        else {
-            return false;
-        };
-        let now = self.now();
-        // One label per flow: the scheduler keeps a flow on its path.
-        let label = (flow ^ (flow >> 16)) as u16;
-        match self
-            .session
-            .send(now, class, label, ptype, payload, &mut self.outbox)
-        {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::trace!(error = ?e, flow, "datagram dropped");
-                false
-            }
-        }
-    }
-
-    /// One relayed datagram from the peer, or an FEC frame of a flow.
-    fn on_datagram_payload(&mut self, ptype: PayloadType, payload: &[u8], opened: &mut [u8]) {
-        let (Some(host), Some(_)) = (self.streams.as_ref(), self.datagrams_out.as_ref()) else {
-            self.stats.datagrams_dropped += 1;
-            return;
-        };
-        let Some(bytes) = host
-            .cipher
-            .open_datagram(ptype, payload, opened)
-            .ok()
-            .and_then(|n| opened.get(..n))
-        else {
-            self.stats.open_rejected += 1;
-            return;
-        };
-        let now = self.now();
-        if let Some((flow, f)) = decode_fec(bytes) {
-            match f {
-                FecFrame::Repair(body) => {
-                    self.fec.on_repair(flow, body, now);
-                    self.deliver_recovered(flow);
-                }
-                FecFrame::Report(r) => self.fec.on_report(flow, r),
-            }
-            return;
-        }
-        let Some(f) = decode_frame(bytes) else {
-            self.stats.open_rejected += 1;
-            return;
-        };
-        if f.fec && !self.fec.received(f.flow, f.seq, bytes, now) {
-            // Already given back by a repair.
-            return;
-        }
-        self.deliver_datagram(&f);
-        if f.fec {
-            self.deliver_recovered(f.flow);
-            let mut out = [0u8; 16];
-            if let Some(n) = self.fec.report(f.flow, &mut out) {
-                let mut sealed = [0u8; 64];
-                if let Some(r) = out.get(..n) {
-                    self.send_frame(f.flow, Class::Rt, r, &mut sealed);
-                    self.flush_if_full();
-                }
-            }
-        }
-    }
-
-    fn deliver_datagram(&mut self, f: &Frame<'_>) {
-        let Some(out) = self.datagrams_out.as_ref() else {
-            return;
-        };
-        let d = Datagram {
-            flow: f.flow,
-            remote: f.remote,
-            mode: f.mode,
-            seq: f.seq,
-            ttl: f.ttl,
-            part: f.part,
-            fec: f.fec,
-            payload: f.payload.to_vec(),
-        };
-        if out.try_send(d).is_ok() {
-            self.stats.datagrams_rx += 1;
-        } else {
-            self.stats.datagrams_dropped += 1;
-        }
-    }
-
-    /// Hand on the frames of `flow` that repairs gave back.
-    fn deliver_recovered(&mut self, flow: u32) {
-        let mut buf = [0u8; crate::fec::SYMBOL];
-        while let Some(n) = self.fec.recovered(flow, &mut buf) {
-            if let Some(f) = buf.get(..n).and_then(decode_frame) {
-                self.deliver_datagram(&f);
+        let (payloads, cipher) = self.engine.take_stream_payloads();
+        if let (Some(host), Some(cipher)) = (self.streams.as_mut(), cipher) {
+            for (ptype, payload) in payloads {
+                host.on_payload(cipher, ptype, &payload);
             }
         }
     }
@@ -800,20 +524,22 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let Some(mut host) = self.streams.take() else {
             return;
         };
-        while let Some(o) = self.session.poll_outcome() {
-            host.on_outcome(o.tag, o.acked);
+        let now = self.now();
+        {
+            let (session, _, _) = self.engine.parts();
+            while let Some(o) = session.poll_outcome() {
+                host.on_outcome(o.tag, o.acked);
+            }
         }
         host.on_events();
-        let now = self.now();
-        let mut frames = [0u8; crate::streams::MAX_FRAMES];
+        let mut frames = [0u8; MAX_FRAMES];
         let mut sealed = [0u8; BUF];
-        let overhead = host.cipher.overhead();
-        let ptype = host.cipher.payload_type();
-        while host.wants_to_send()
-            && self
-                .session
-                .can_send_tagged(now, crate::streams::MAX_FRAMES + overhead)
-        {
+        while let (session, transmits, Some(cipher)) = self.engine.parts() {
+            let overhead = cipher.overhead();
+            let ptype = cipher.payload_type();
+            if !host.wants_to_send() || !session.can_send_tagged(now, MAX_FRAMES + overhead) {
+                break;
+            }
             let Some(t) = host.poll_transmit(&mut frames) else {
                 break;
             };
@@ -821,7 +547,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 host.on_outcome(t.tag, false);
                 break;
             };
-            let n = match host.cipher.seal(f, &mut sealed) {
+            let n = match cipher.seal(f, &mut sealed) {
                 Ok(n) => n,
                 Err(_) => {
                     host.on_outcome(t.tag, false);
@@ -830,11 +556,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             };
             let payload = sealed.get(..n).unwrap_or_default();
             let r = if t.urgent {
-                self.session
-                    .send_tagged_urgent(now, 0, ptype, payload, t.tag, &mut self.outbox)
+                session.send_tagged_urgent(now, 0, ptype, payload, t.tag, transmits)
             } else {
-                self.session
-                    .send_tagged(now, 0, ptype, payload, t.tag, &mut self.outbox)
+                session.send_tagged(now, 0, ptype, payload, t.tag, transmits)
             };
             self.flush_if_full();
             if let Err(e) = r {
@@ -876,7 +600,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     /// Close and unbind a path; release its socket if no path uses it.
     fn remove_path(&mut self, path_id: u8) {
         let now = self.now();
-        let _ = self.session.close_path(now, path_id);
+        // Tells the peer at once (PATH_ABANDON, ADR 0015).
+        self.engine.close_path(now, path_id);
         let Some(binding) = self
             .bindings
             .get_mut(usize::from(path_id))
@@ -897,7 +622,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     /// Send what the core produced if the outbox is close to full; the
     /// rest goes at the end of the loop's turn, in batches.
     fn flush_if_full(&mut self) {
-        if self.outbox.items.len() + OUTBOX_HEADROOM > OUTBOX_ITEMS {
+        if self.engine.transmits().len() + TRANSMIT_HEADROOM > TRANSMIT_ITEMS {
             self.flush_outbox();
         }
     }
@@ -907,17 +632,22 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     /// kernel segments them (UDP GSO): equal sizes, the last one may be
     /// shorter. Order is kept per remote, which is all a path sees.
     fn flush_outbox(&mut self) {
-        let n = self.outbox.items.len();
-        let mut done = 0u128;
+        let out = self.engine.transmits();
+        let n = out.len();
+        self.done.clear();
+        self.done.resize(n, false);
         for i in 0..n {
-            if done & (1u128 << i) != 0 {
+            if self.done.get(i).copied().unwrap_or(true) {
                 continue;
             }
-            let Some(&(path_id, _, len)) = self.outbox.items.get(i) else {
+            let Some((path_id, first)) = out.get(i) else {
                 break;
             };
-            let Some((sock, remote)) = self.route(path_id) else {
-                done |= 1u128 << i;
+            let len = first.len();
+            let Some((sock, remote)) = route(&self.bindings, &self.sockets, path_id) else {
+                if let Some(d) = self.done.get_mut(i) {
+                    *d = true;
+                }
                 self.stats.udp_dropped += 1;
                 continue;
             };
@@ -933,12 +663,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             self.gather.clear();
             let mut count = 0usize;
             for j in i..n {
-                if count >= max || done & (1u128 << j) != 0 {
+                if count >= max || self.done.get(j).copied().unwrap_or(true) {
                     continue;
                 }
-                let Some(&(pj, sj, lj)) = self.outbox.items.get(j) else {
+                let Some((pj, bytes)) = out.get(j) else {
                     break;
                 };
+                let lj = bytes.len();
                 if pj != path_id
                     && self
                         .bindings
@@ -952,11 +683,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 if count > 0 && lj > len {
                     break;
                 }
-                let Some(bytes) = self.outbox.buf.get(sj..sj + lj) else {
-                    break;
-                };
                 self.gather.extend_from_slice(bytes);
-                done |= 1u128 << j;
+                if let Some(d) = self.done.get_mut(j) {
+                    *d = true;
+                }
                 count += 1;
                 if lj < len {
                     break;
@@ -991,195 +721,61 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 }
             }
         }
-        self.stats.udp_dropped += self.outbox.dropped;
-        self.outbox.buf.clear();
-        self.outbox.items.clear();
-        self.outbox.dropped = 0;
+        // Drops on the engine's full queue are counted by the engine.
+        self.engine.clear_transmits();
     }
 
-    /// The socket and remote a path sends through.
-    fn route(&self, path_id: u8) -> Option<(usize, SocketAddr)> {
-        let b = self.bindings.get(usize::from(path_id)).copied().flatten()?;
-        let remote = b.remote?;
-        matches!(self.sockets.get(b.socket), Some(Some(_))).then_some((b.socket, remote))
-    }
-
-    /// Hand a sealed payload to the session.
-    fn send_payload(&mut self, class: Class, flow_label: u16, payload: &[u8]) {
-        let now = self.now();
-        let ptype = self.crypto.payload_type();
-        match self
-            .session
-            .send(now, class, flow_label, ptype, payload, &mut self.outbox)
-        {
-            Ok(_) => {}
-            Err(SessionError::Congested) => self.stats.congested += 1,
-            Err(e) => {
-                tracing::debug!(error = ?e, ?class, len = payload.len(), "send dropped");
-                self.stats.send_dropped += 1;
-            }
-        }
-        self.flush_if_full();
-    }
-
-    fn handle_sealed(
-        &mut self,
-        r: Result<Sealed, CryptoError>,
-        buf: &[u8],
-        class: Class,
-        label: u16,
-    ) {
-        match r {
-            Ok(Sealed::Payload(n)) => {
-                if let Some(p) = buf.get(..n) {
-                    self.send_payload(class, label, p);
-                }
-            }
-            // Handshake messages go everywhere, as control traffic.
-            Ok(Sealed::Handshake(n)) => {
-                if let Some(p) = buf.get(..n) {
-                    self.send_payload(Class::Ctrl, 0, p);
-                }
-            }
-            Ok(Sealed::Nothing) => {}
-            Err(e) => {
-                tracing::debug!(error = ?e, "crypto refused to seal");
-                self.stats.send_dropped += 1;
-            }
-        }
-    }
-
-    /// One inner packet from the device.
-    fn on_device_packet(&mut self, pkt: &[u8], sealed: &mut [u8]) {
-        self.stats.device_rx += 1;
-        let c = self.classifier.classify(pkt);
-        let r = self.crypto.seal(pkt, sealed);
-        self.handle_sealed(r, sealed, c.class, c.flow_label);
-    }
-
-    /// One datagram from a socket. Returns inner packets to write.
-    fn on_inbound(
-        &mut self,
-        socket: usize,
-        from: SocketAddr,
-        data: &[u8],
-        opened: &mut [u8],
-        frames: &mut Vec<Vec<u8>>,
-    ) {
+    /// One datagram from a socket: the inner packets it carried wait in
+    /// the engine for the device.
+    fn on_inbound(&mut self, socket: usize, from: SocketAddr, data: &[u8]) {
         self.stats.udp_rx += 1;
         let now = self.now();
-        let accepted = self
-            .session
-            .on_datagram(now, data, &mut self.outbox, &mut self.inbox);
-        match accepted {
-            Ok(path_id) => {
-                if let Some(Some(b)) = self.bindings.get_mut(usize::from(path_id)) {
-                    if b.learn {
-                        b.socket = socket;
-                        b.remote = Some(from);
-                    }
-                } else if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
-                    // A path the peer opened (PoP side): it lives on the
-                    // socket it arrived on, at the address it came from.
-                    *slot = Some(PathBinding {
-                        socket,
-                        remote: Some(from),
-                        learn: true,
-                    });
+        if let Ok(path_id) = self.engine.on_datagram(now, data) {
+            if let Some(Some(b)) = self.bindings.get_mut(usize::from(path_id)) {
+                if b.learn {
+                    b.socket = socket;
+                    b.remote = Some(from);
                 }
-            }
-            Err(e) => {
-                tracing::debug!(error = ?e, %from, "datagram rejected");
-                self.stats.rejected += 1;
+            } else if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
+                // A path the peer opened (PoP side): it lives on the
+                // socket it arrived on, at the address it came from.
+                *slot = Some(PathBinding {
+                    socket,
+                    remote: Some(from),
+                    learn: true,
+                });
             }
         }
         self.flush_if_full();
-
-        let items = std::mem::take(&mut self.inbox.items);
-        let buf = std::mem::take(&mut self.inbox.buf);
-        for &(ptype, start, len) in &items {
-            let Some(payload) = buf.get(start..start + len) else {
-                continue;
-            };
-            if ptype == PayloadType::STREAM || ptype == PayloadType::STREAM_CLEAR {
-                // Stream payloads have their own AEAD (ADR 0010); never the
-                // IP crypto module.
-                if let Some(host) = self.streams.as_mut() {
-                    host.on_payload(ptype, payload);
-                }
-                continue;
-            }
-            if ptype == PayloadType::DATAGRAM || ptype == PayloadType::DATAGRAM_CLEAR {
-                self.on_datagram_payload(ptype, payload, opened);
-                continue;
-            }
-            match self.crypto.open(payload, opened) {
-                Ok(Opened::Frame(n)) => {
-                    if let Some(f) = opened.get(..n) {
-                        frames.push(f.to_vec());
-                    }
-                }
-                Ok(Opened::Reply(n)) => {
-                    tracing::trace!(len = n, "crypto reply");
-                    if let Some(reply) = opened.get(..n) {
-                        self.send_payload(Class::Ctrl, 0, reply);
-                    }
-                    // A completed handshake may release queued packets.
-                    self.drain_crypto(opened);
-                }
-                Ok(Opened::Nothing) => self.drain_crypto(opened),
-                Err(e) => {
-                    tracing::debug!(error = ?e, len, "crypto refused to open");
-                    self.stats.open_rejected += 1;
-                }
-            }
-        }
-        let mut items = items;
-        let mut buf = buf;
-        items.clear();
-        buf.clear();
-        self.inbox.items = items;
-        self.inbox.buf = buf;
+        self.forward_outputs();
         // Feedback carries outcomes; payloads carry credit and data.
         self.pump_streams();
     }
 
-    fn drain_crypto(&mut self, scratch: &mut [u8]) {
-        // Bounded: the crypto module's own queue is bounded.
-        for _ in 0..256 {
-            match self.crypto.drain(scratch) {
-                Ok(Sealed::Nothing) | Err(_) => return,
-                // Packets queued during a handshake lost their class; they
-                // are few and go as bulk.
-                r => self.handle_sealed(r, scratch, Class::Bulk, 0),
-            }
-        }
-    }
-
     fn on_timer(&mut self) {
-        self.stats.timer_runs += 1;
         let now = self.now();
-        self.session.on_timeout(now, &mut self.outbox);
+        self.engine.on_timer(now);
         self.flush_if_full();
-        while let Some(e) = self.session.poll_event() {
-            match e {
-                Event::PathAdded(id) => tracing::debug!(path = id, "path added"),
-                Event::Path(t) => tracing::info!(?t, "path transition"),
-                Event::PathAbandoned { path_id, code } => {
-                    tracing::info!(path = path_id, code, "path abandoned by the peer")
-                }
-                Event::PathRetired(id) => tracing::debug!(path = id, "path retired"),
-            }
-        }
         // Paths changed, a pace released, losses declared: streams move.
         self.pump_streams();
-        self.send_tail_repairs(now);
     }
 
     fn snapshot(&self) -> Stats {
         let mut s = self.stats.clone();
+        let e = self.engine.stats();
+        s.device_rx += e.device_rx;
+        s.rejected += e.rejected;
+        s.send_dropped += e.send_dropped;
+        s.congested += e.congested;
+        s.udp_dropped += e.transmit_dropped;
+        s.open_rejected += e.open_rejected;
+        s.datagrams_tx += e.datagrams_tx;
+        s.datagrams_dropped += e.datagrams_dropped;
+        s.deliver_dropped += e.deliver_dropped;
+        s.timer_runs += e.timer_runs;
         s.paths = self
-            .session
+            .engine
+            .session()
             .paths()
             .map(|p| PathInfo {
                 path_id: p.id(),
@@ -1199,7 +795,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             })
             .collect();
         s.streams = self.streams.as_ref().map(|h| h.snapshot());
-        s.fec = self.fec.stats();
+        s.fec = self.engine.fec_stats();
         s
     }
 
@@ -1220,13 +816,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 reply,
             } => {
                 let now = self.now();
-                let r = self.session.add_path(now, path_id, meta);
+                // Probes leave at once, at the next flush: bound by then.
+                let r = self.engine.add_path(now, path_id, meta);
                 if r.is_ok() {
                     if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
                         *slot = Some(binding);
                     }
-                    // Start probing at once.
-                    self.on_timer();
+                    self.pump_streams();
                 }
                 let _ = reply.send(r);
             }
@@ -1237,8 +833,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             }
             Command::RemovePath(path_id) => {
                 self.remove_path(path_id);
-                // Tell the peer at once (PATH_ABANDON, ADR 0015).
-                self.on_timer();
+                self.pump_streams();
             }
             Command::Stats(reply) => {
                 let _ = reply.send(self.snapshot());
@@ -1259,12 +854,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     pub async fn run(mut self) -> io::Result<()> {
         let device = Arc::clone(&self.device);
         let mut dev_buf = vec![0u8; BUF];
-        let mut sealed = vec![0u8; BUF];
-        let mut opened = vec![0u8; BUF];
-        let mut frame = vec![0u8; BUF + FRAME_OVERHEAD];
         let mut rx = RecvBatch::new()?;
         let mut next_socket = 0usize;
-        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(INBOX_ITEMS);
         let mut next_tick = TokioInstant::now() + self.crypto_tick;
         // One timer, moved when the deadline changes, instead of a new one
         // registered per packet.
@@ -1274,11 +865,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let result = loop {
             let now = self.now();
             let wake = self
-                .session
+                .engine
                 .poll_timeout(now)
-                .into_iter()
-                .chain(self.fec.deadline())
-                .min()
                 .map(|t| self.to_tokio(t))
                 .map_or(next_tick, |t| t.min(next_tick));
             if sleep.deadline() != wake {
@@ -1287,7 +875,11 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             // Read the device only when a path can carry something: packets
             // then wait in the device's queue instead of being sealed into
             // nothing (a crypto handshake lost that way stalls for seconds).
-            let can_send = self.session.paths().any(|p| p.usable_for(Class::Ctrl));
+            let can_send = self
+                .engine
+                .session()
+                .paths()
+                .any(|p| p.usable_for(Class::Ctrl));
             let streams_on = self.streams.is_some();
             let wake = Arc::clone(&self.wake);
 
@@ -1306,23 +898,23 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     let mut rounds = 0;
                     while let Some(i) = next {
                         for (from, data) in rx.datagrams() {
-                            self.on_inbound(i, from, data, &mut opened, &mut frames);
+                            self.on_inbound(i, from, data);
                         }
                         rounds += 1;
                         next = if rounds < RECV_ROUNDS { try_recv_any(&self.sockets, &mut rx) } else { None };
                     }
                     // One write for the batch: the device can coalesce it.
-                    write_frames(&*device, &mut frames, &mut self.stats).await;
+                    write_frames(&*device, self.engine.frames_mut(), &mut self.stats).await;
                 }
                 Some(inbound) = self.inbound_rx.recv() => {
                     let mut next = Some(inbound);
                     let mut count = 0;
                     while let Some(inbound) = next {
-                        self.on_inbound(inbound.socket, inbound.from, &inbound.data, &mut opened, &mut frames);
+                        self.on_inbound(inbound.socket, inbound.from, &inbound.data);
                         count += 1;
                         next = if count < BATCH { self.inbound_rx.try_recv().ok() } else { None };
                     }
-                    write_frames(&*device, &mut frames, &mut self.stats).await;
+                    write_frames(&*device, self.engine.frames_mut(), &mut self.stats).await;
                 }
                 Some((id, msg)) = self.app_rx.recv(), if streams_on => {
                     if let Some(host) = self.streams.as_mut() {
@@ -1339,7 +931,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     let mut count = 0;
                     while let Some(d) = next {
                         if can_send {
-                            self.send_datagram(&d, &mut frame, &mut sealed);
+                            let now = self.now();
+                            self.engine.send_datagram(now, &d);
+                            self.flush_if_full();
                         } else {
                             self.stats.datagrams_dropped += 1;
                         }
@@ -1357,12 +951,14 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     match r {
                         Ok(n) => {
                             if let Some(pkt) = dev_buf.get(..n) {
-                                self.on_device_packet(pkt, &mut sealed);
+                                self.engine.on_device_packet(self.now(), pkt);
+                                self.flush_if_full();
                             }
                             for _ in 1..BATCH {
                                 let Ok(n) = device.try_recv(&mut dev_buf) else { break };
                                 if let Some(pkt) = dev_buf.get(..n) {
-                                    self.on_device_packet(pkt, &mut sealed);
+                                    self.engine.on_device_packet(self.now(), pkt);
+                                    self.flush_if_full();
                                 }
                             }
                         }
@@ -1372,8 +968,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 () = &mut sleep => {
                     if TokioInstant::now() >= next_tick {
                         next_tick = TokioInstant::now() + self.crypto_tick;
-                        let r = self.crypto.tick(&mut sealed);
-                        self.handle_sealed(r, &sealed, Class::Ctrl, 0);
+                        self.engine.crypto_tick(self.now());
                     }
                     self.on_timer();
                 }
@@ -1385,7 +980,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             // paths on a silence whose feedback already waits in the socket:
             // each such spurious exit gives back everything in flight.
             let now = self.now();
-            if self.session.poll_timeout(now).is_some_and(|t| t <= now) {
+            if self.engine.session_due(now) {
                 self.on_timer();
             }
             self.flush_outbox();
@@ -1393,6 +988,17 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         self.sockets.clear();
         result
     }
+}
+
+/// The socket and remote a path sends through.
+fn route(
+    bindings: &[Option<PathBinding>; 256],
+    sockets: &[Option<SocketSlot>],
+    path_id: u8,
+) -> Option<(usize, SocketAddr)> {
+    let b = bindings.get(usize::from(path_id)).copied().flatten()?;
+    let remote = b.remote?;
+    matches!(sockets.get(b.socket), Some(Some(_))).then_some((b.socket, remote))
 }
 
 /// Write the inner packets the last datagrams carried.
