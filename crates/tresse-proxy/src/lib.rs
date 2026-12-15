@@ -10,6 +10,8 @@
 //!   half-close and resets carried across.
 //! - [`tproxy`]: capture on Linux by transparent redirection (`TPROXY`).
 //! - [`egress`]: the PoP side.
+//! - [`udp`]: the UDP relay (ADR 0014): selected UDP carried as unreliable
+//!   datagrams, sent from a PoP socket per application socket.
 //!
 //! **End-to-end semantics change**: the device acknowledges bytes before the
 //! server has them. If the PoP fails, acknowledged bytes can be lost. The
@@ -20,10 +22,12 @@ pub mod policy;
 pub mod splice;
 #[cfg(target_os = "linux")]
 pub mod tproxy;
+pub mod udp;
 
 pub use egress::{Egress, EgressStats};
 pub use policy::{Cidr, EgressPolicy, ProxyRules};
 pub use splice::{Endpoint, SpliceStats, splice, splice_tcp};
+pub use udp::{Captured, UdpConfig, UdpEgress, UdpSplit, UdpStats, run_client};
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

@@ -194,6 +194,10 @@ impl PayloadType {
     pub const STREAM: PayloadType = PayloadType(5);
     /// Stream frames in clear (`null` crypto module).
     pub const STREAM_CLEAR: PayloadType = PayloadType(6);
+    /// A relayed UDP datagram sealed by the stream AEAD (ADR 0014).
+    pub const DATAGRAM: PayloadType = PayloadType(7);
+    /// A relayed UDP datagram in clear (`null` crypto module).
+    pub const DATAGRAM_CLEAR: PayloadType = PayloadType(8);
 }
 
 /// Full 32-byte header.

@@ -19,7 +19,7 @@ pub mod streams;
 
 pub use device::{MemDevice, MemPeer, PacketDevice};
 pub use driver::{
-    Command, Driver, DriverConfig, DriverHandle, Inbound, PathBinding, PathInfo, Stats,
+    Command, Datagram, Driver, DriverConfig, DriverHandle, Inbound, PathBinding, PathInfo, Stats,
 };
 pub use handshake::{ConnectOptions, connect};
 pub use socket::{BindSpec, Interface, bind_udp};
