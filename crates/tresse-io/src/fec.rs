@@ -10,7 +10,10 @@
 //! hands on the frames repairs give back, drops copies of frames already
 //! given back, and reports what it saw so the sender's repair rate
 //! follows the loss. Tables are bounded: past [`MAX_FLOWS`] protected
-//! flows, the one unused the longest is forgotten.
+//! flows, the one unused the longest is forgotten if it has been idle for
+//! [`FLOW_IDLE`]; otherwise the new flow crosses unprotected. A burst of
+//! new flows (a page load, a scan) so takes no state from the calls in
+//! progress, and does not cost a codec set up and forgotten per frame.
 
 use std::collections::HashMap;
 
@@ -35,6 +38,8 @@ const RECV_WINDOW: usize = 128;
 const REPAIRS: usize = 16;
 /// Protected flows a session keeps state for, each way.
 pub const MAX_FLOWS: usize = 32;
+/// A protected flow unused this long gives its place to a new one.
+pub const FLOW_IDLE: Duration = Duration::from_secs(1);
 /// A flow that sent frames and no repair for this long sends one.
 pub const REPAIR_EVERY: Duration = Duration::from_millis(60);
 /// The same, while the receiver reports no loss.
@@ -103,6 +108,9 @@ pub struct FecStats {
     pub duplicates: u64,
     /// Protected frames lost for good (missing when they left the window).
     pub unrecovered: u64,
+    /// Frames of flows that found the table full of live flows, and
+    /// crossed unprotected.
+    pub unprotected: u64,
     /// Reports sent and received.
     pub reports_tx: u64,
     pub reports_rx: u64,
@@ -132,20 +140,28 @@ impl FecFlows {
         }
     }
 
-    fn flow(&mut self, id: u32, now: Instant) -> &mut Flow {
+    /// The state of flow `id`, made if there is room: a free place, or
+    /// that of the flow unused the longest if it is idle. `None`: the
+    /// flow goes unprotected.
+    fn flow(&mut self, id: u32, now: Instant) -> Option<&mut Flow> {
         if !self.flows.contains_key(&id) && self.flows.len() >= MAX_FLOWS {
             let oldest = self
                 .flows
                 .iter()
                 .min_by_key(|(_, f)| f.used)
+                .filter(|(_, f)| now.saturating_since(f.used) >= FLOW_IDLE)
                 .map(|(&k, _)| k);
-            if let Some(k) = oldest {
-                self.forget(k);
+            match oldest {
+                Some(k) => self.forget(k),
+                None => {
+                    self.stats.unprotected += 1;
+                    return None;
+                }
             }
         }
         let f = self.flows.entry(id).or_insert_with(|| Flow::new(now));
         f.used = now;
-        f
+        Some(f)
     }
 
     fn forget(&mut self, id: u32) {
@@ -158,8 +174,13 @@ impl FecFlows {
 
     /// A protected frame of `flow` was sent: how many repairs to send now.
     pub fn sent(&mut self, flow: u32, seq: u16, frame: &[u8], now: Instant) -> u32 {
+        if self.flow(flow, now).is_none() {
+            return 0;
+        }
         self.stats.protected += 1;
-        let f = self.flow(flow, now);
+        let Some(f) = self.flows.get_mut(&flow) else {
+            return 0;
+        };
         let enc = f.enc.get_or_insert_with(|| Box::new(Enc::new()));
         let mut due = enc.push(seq, frame);
         f.unrepaired += 1;
@@ -243,7 +264,9 @@ impl FecFlows {
     /// A protected frame of `flow` arrived. `false`: a copy of a frame
     /// already given back, to drop.
     pub fn received(&mut self, flow: u32, seq: u16, frame: &[u8], now: Instant) -> bool {
-        let f = self.flow(flow, now);
+        let Some(f) = self.flow(flow, now) else {
+            return true;
+        };
         let dec = f.dec.get_or_insert_with(|| Box::new(Dec::new()));
         let new = dec.on_frame(seq, frame);
         if !new {
@@ -255,10 +278,11 @@ impl FecFlows {
     /// A repair of `flow` arrived.
     pub fn on_repair(&mut self, flow: u32, body: &[u8], now: Instant) {
         self.stats.repairs_rx += 1;
-        let f = self.flow(flow, now);
-        f.dec
-            .get_or_insert_with(|| Box::new(Dec::new()))
-            .on_repair(body);
+        if let Some(f) = self.flow(flow, now) {
+            f.dec
+                .get_or_insert_with(|| Box::new(Dec::new()))
+                .on_repair(body);
+        }
     }
 
     /// The receiver of `flow` reported what it saw.
@@ -288,5 +312,42 @@ impl FecFlows {
         let n = encode_report(flow, r, out)?;
         self.stats.reports_tx += 1;
         Some(n)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn at(ms: u64) -> Instant {
+        Instant::from_micros(ms * 1000)
+    }
+
+    #[test]
+    fn a_burst_of_new_flows_leaves_the_live_ones_protected() {
+        let mut fec = FecFlows::default();
+        let frame = [7u8; 100];
+        let live = 0..u32::try_from(MAX_FLOWS).unwrap();
+        for flow in live.clone() {
+            fec.sent(flow, 0, &frame, at(0));
+        }
+        // 200 new flows while the table is full of live ones: none takes
+        // a place, each crosses unprotected.
+        for flow in 1000..1200 {
+            fec.sent(flow, 0, &frame, at(10));
+        }
+        assert_eq!(fec.stats().unprotected, 200);
+        assert!(live.clone().all(|f| fec.flows.contains_key(&f)));
+        // The receiving end hands them on as they come.
+        assert!(fec.received(2000, 0, &frame, at(10)));
+        // Once a live flow is idle, a new one takes its place.
+        for flow in live.clone().skip(1) {
+            fec.sent(flow, 1, &frame, at(900));
+        }
+        fec.sent(5000, 0, &frame, at(1000));
+        assert!(fec.flows.contains_key(&5000));
+        assert!(!fec.flows.contains_key(&0));
+        assert_eq!(fec.stats().protected, u64::try_from(MAX_FLOWS).unwrap() * 2);
     }
 }

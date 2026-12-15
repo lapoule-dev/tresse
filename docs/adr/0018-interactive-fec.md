@@ -40,8 +40,10 @@ protocol.
   report `[loss per thousand u16][longest burst u8]`.
 - **Per flow in the driver** (`tresse-io::fec`): an encoder of the last 64
   frames each way the flow is protected, a decoder of 128 frames and 16
-  repairs; at most 32 protected flows per session, the one unused longest
-  forgotten. Frames repairs give back are delivered like received ones,
+  repairs; at most 32 protected flows per session. A new flow takes the
+  place of the one unused longest only if that one has been idle for 1 s;
+  otherwise it crosses unprotected, so a burst of new flows neither evicts
+  the calls in progress nor sets up and forgets a codec per frame. Frames repairs give back are delivered like received ones,
   before the reorder buffer (ADR 0016), and a late copy of a frame already
   given back is dropped.
 - **Repairs follow the loss the receiver reports**: about twice the loss
