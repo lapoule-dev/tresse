@@ -27,6 +27,12 @@ pub struct PathConfig {
     /// reset to the current delay. Without it, a lasting rise would keep
     /// the path suspect for good.
     pub delay_rebase: Duration,
+    /// Span over which the lowest one-way delay is the floor delays are
+    /// measured from. A floor kept for ever drifts with the two clocks
+    /// (50 ppm is 30 ms in ten minutes) and never follows a route change.
+    /// 10 s: Copa's window for its minimum RTT; LEDBAT (RFC 6817) keeps a
+    /// history for the same reasons.
+    pub delay_base_window: Duration,
     /// Time in `Suspect` after which the path goes to standby.
     pub standby_after: Duration,
     /// Silence after which a path is closed.
@@ -100,6 +106,7 @@ impl Default for PathConfig {
             suspect_floor: Duration::from_millis(15),
             delay_shift: Duration::from_millis(60),
             delay_rebase: Duration::from_secs(2),
+            delay_base_window: Duration::from_secs(10),
             standby_after: Duration::from_millis(500),
             close_after: Duration::from_secs(30),
             probe_interval: Duration::from_millis(100),
