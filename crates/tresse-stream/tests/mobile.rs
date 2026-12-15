@@ -384,6 +384,13 @@ fn reevaluation_matrix() {
         let (mut stall, mut stalled, mut stalls) = (0, 0, 0);
         for seed in 1..=8u64 {
             for upload in [true, false] {
+                // SEED=n and UPLOAD=0|1 run one case of the matrix.
+                let pick = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+                if pick("SEED").is_some_and(|n| n != seed)
+                    || pick("UPLOAD").is_some_and(|u| (u == 1) != upload)
+                {
+                    continue;
+                }
                 let r = run_with(
                     three_links(seed * 10 + u64::from(upload)),
                     &[(20_000, 3_000)],
@@ -391,6 +398,12 @@ fn reevaluation_matrix() {
                     upload,
                     cfg.clone(),
                 );
+                if std::env::var("PER_RUN").is_ok() {
+                    println!(
+                        "  seed {seed} upload {upload}: longest stall {} ms, {} stalls, {} ms",
+                        r.longest_stall_ms, r.stalls, r.stalled_ms
+                    );
+                }
                 eff.push(r.goodput_kbps * 100 / r.capacity_kbps.max(1));
                 stall = stall.max(r.longest_stall_ms);
                 stalled += r.stalled_ms;
