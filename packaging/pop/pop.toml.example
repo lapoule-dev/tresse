@@ -1,0 +1,21 @@
+# tresse PoP. Copy to /etc/tresse/pop.toml, then:
+#   tresse-pop keygen            # paste private_key below, keep public_key
+#                                # for the devices' pop_public_key
+#   systemctl enable --now tresse-pop
+# Open UDP port 51820 in the firewall of the host and of its cloud.
+
+listen = "0.0.0.0:51820"          # or "[::]:51820" for a PoP reached over IPv6
+private_key = "<64 hex digits>"
+
+[tun]
+name = "tresse0"
+address = "10.77.0.1"
+prefix = 24
+mtu = 1380
+
+# One table per device: its public key (`tresse-client keygen` on Linux)
+# and the tunnel address it gets.
+[[device]]
+name = "laptop"
+public_key = "<64 hex digits>"
+address = "10.77.0.2"

@@ -1,0 +1,29 @@
+# tresse client. Copy to /etc/tresse/client.toml, then:
+#   tresse-client keygen         # paste private_key below; public_key goes
+#                                # in a [[device]] table on the PoP
+#   systemctl enable --now tresse-client
+#   tresse-ctl status
+
+private_key = "<64 hex digits>"
+pop_public_key = "<64 hex digits>"
+# Everything through the tunnel, each interface keeping its own default
+# route for the paths (as wg-quick does).
+routes = ["0.0.0.0/1", "128.0.0.0/1"]
+
+[tun]
+name = "tresse0"
+address = "10.77.0.2"
+prefix = 24
+
+[[path]]
+id = 0
+interface = "wlan0"
+pop = "203.0.113.10:51820"
+
+# Phones tethered over USB are pooled as they are plugged in.
+[usb]
+
+# UDP (QUIC, calls) spread over every path, interactive flows repaired.
+[udp]
+stripe = true
+fec = true

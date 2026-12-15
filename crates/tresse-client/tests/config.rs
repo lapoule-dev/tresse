@@ -112,3 +112,13 @@ fn status_lists_paths() {
     assert!(out.contains("12.3"));
     assert!(out.contains("203.0.113.10:51820"));
 }
+
+/// The configuration shipped in the package parses once its keys are set.
+#[test]
+fn the_packaged_example_is_a_valid_configuration() {
+    let example = include_str!("../../../packaging/client/client.toml.example");
+    let cfg =
+        ClientConfig::from_toml(&example.replace("<64 hex digits>", &"ab".repeat(32))).unwrap();
+    assert_eq!(cfg.paths.len(), 1);
+    assert!(cfg.usb.is_some() && cfg.udp.is_some());
+}
