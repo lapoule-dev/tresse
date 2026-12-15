@@ -73,6 +73,7 @@ fn parses_the_udp_relay() {
     .unwrap();
     let udp = c.udp.unwrap();
     assert!(udp.stripe, "striped by default");
+    assert!(udp.fec, "interactive flows protected by default");
     let rules = udp.rules().unwrap();
     assert!(rules.matches("142.250.1.1".parse().unwrap(), 3478));
     assert!(!rules.matches("142.250.1.1".parse().unwrap(), 53));

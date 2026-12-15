@@ -15,6 +15,10 @@
 //!   (ADR 0016). `ttl` is the datagram's TTL (hop limit) as it reached the
 //!   relay: the other end sends it on one lower, so the relay counts as
 //!   one hop, as a router would (ADR 0017).
+//!   Bit 3 of the kind marks a frame protected by forward error correction
+//!   (ADR 0018); a kind with both mode bits set is an FEC frame of the
+//!   flow instead, `[flow u32][kind u8][body]`, read by [`decode_fec`]:
+//!   a repair ([`crate::fec`]) or the receiver's loss report.
 //! - [`parse_fragment`] reads an IPv4 or IPv6 fragment, and
 //!   [`fragment_ip`] cuts an IP packet into fragments that fit an MTU: a
 //!   datagram larger than the tunnel's MTU is put back together before it
@@ -45,7 +49,15 @@ const MODE: u8 = 0xc0;
 const MORE_BIT: u8 = 0x20;
 /// This piece continues the datagram of the previous frame.
 const CONT_BIT: u8 = 0x10;
-const FAMILY: u8 = 0x0f;
+/// The frame is protected by forward error correction (ADR 0018).
+const FEC_BIT: u8 = 0x08;
+const FAMILY: u8 = 0x07;
+/// Kind of an FEC frame: both mode bits, and the operation below them.
+const FEC_KIND: u8 = 0xc0;
+const OP_REPAIR: u8 = 1;
+const OP_REPORT: u8 = 2;
+/// Bytes of an FEC frame before its body.
+pub const FEC_HEADER: usize = 5;
 const PROTO_FRAGMENT: u8 = 44;
 const FRAG_HEADER: usize = 8;
 
@@ -124,7 +136,19 @@ pub struct Frame<'a> {
     /// TTL (hop limit) of the datagram as it reached the relay.
     pub ttl: u8,
     pub part: Part,
+    /// Protected by forward error correction (ADR 0018): the receiver
+    /// keeps it to decode repairs.
+    pub fec: bool,
     pub payload: &'a [u8],
+}
+
+/// An FEC frame of a flow (ADR 0018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FecFrame<'a> {
+    /// A repair body, for [`crate::fec::Decoder::on_repair`].
+    Repair(&'a [u8]),
+    /// What the receiver of the flow's protected frames saw.
+    Report(crate::fec::Report),
 }
 
 /// Packets sent with a TTL (hop limit) below this are path probes
@@ -492,7 +516,8 @@ pub fn encode_frame(f: &Frame<'_>, out: &mut [u8]) -> Option<usize> {
         Mode::Bulk => 0,
         Mode::Stripe => STRIPE_BIT,
         Mode::Rt => RT_BIT,
-    } | f.part.bits();
+    } | f.part.bits()
+        | if f.fec { FEC_BIT } else { 0 };
     put(out, 0, &f.flow.to_be_bytes())?;
     put(out, 5, &f.seq.to_be_bytes())?;
     put(out, 7, &[f.ttl])?;
@@ -538,8 +563,45 @@ pub fn decode_frame(frame: &[u8]) -> Option<Frame<'_>> {
         seq,
         ttl,
         part: Part::of(kind),
+        fec: kind & FEC_BIT != 0,
         payload: frame.get(at + 2..)?,
     })
+}
+
+/// Writes the header of a repair frame of `flow`: the repair body goes
+/// after [`FEC_HEADER`] bytes.
+pub fn encode_repair_header(flow: u32, out: &mut [u8]) -> Option<usize> {
+    put(out, 0, &flow.to_be_bytes())?;
+    put(out, 4, &[FEC_KIND | OP_REPAIR])?;
+    Some(FEC_HEADER)
+}
+
+/// Writes a report frame of `flow`.
+pub fn encode_report(flow: u32, r: crate::fec::Report, out: &mut [u8]) -> Option<usize> {
+    put(out, 0, &flow.to_be_bytes())?;
+    put(out, 4, &[FEC_KIND | OP_REPORT])?;
+    let n = r.encode(out.get_mut(FEC_HEADER..)?)?;
+    Some(FEC_HEADER + n)
+}
+
+/// Reads an FEC frame; `None` for a relay frame or anything else.
+pub fn decode_fec(frame: &[u8]) -> Option<(u32, FecFrame<'_>)> {
+    let flow = u32::from_be_bytes(frame.get(..4)?.try_into().ok()?);
+    let kind = *frame.get(4)?;
+    if kind & MODE != FEC_KIND {
+        return None;
+    }
+    let body = frame.get(FEC_HEADER..)?;
+    match kind & !MODE {
+        OP_REPAIR => Some((flow, FecFrame::Repair(body))),
+        OP_REPORT => Some((flow, FecFrame::Report(crate::fec::Report::decode(body)?))),
+        _ => None,
+    }
+}
+
+/// The sequence number of a relay frame, without reading the rest.
+pub fn frame_seq(frame: &[u8]) -> Option<u16> {
+    be16(frame, 5)
 }
 
 #[cfg(test)]
@@ -652,16 +714,33 @@ mod tests {
     proptest! {
         #[test]
         fn frames_round_trip(flow: u32, v6addr: bool, m in 0u8..3, seq: u16, ttl: u8, pt in 0usize..4,
-                             ip: [u8; 16], port: u16,
+                             fec: bool, ip: [u8; 16], port: u16,
                              payload in proptest::collection::vec(any::<u8>(), 0..300)) {
             let remote = if v6addr { a6(ip, port) } else { a4([ip[0], ip[1], ip[2], ip[3]], port) };
             let mut out = [0u8; 400];
             let mode = [Mode::Bulk, Mode::Stripe, Mode::Rt][usize::from(m)];
             let part = [Part::Whole, Part::First, Part::Middle, Part::Last][pt];
-            let f = Frame { flow, remote, mode, seq, ttl, part, payload: &payload };
+            let f = Frame { flow, remote, mode, seq, ttl, part, fec, payload: &payload };
             let n = encode_frame(&f, &mut out).unwrap();
             prop_assert!(n <= payload.len() + FRAME_OVERHEAD);
             prop_assert_eq!(decode_frame(&out[..n]).unwrap(), f);
+            prop_assert_eq!(frame_seq(&out[..n]), Some(seq));
+            prop_assert!(decode_fec(&out[..n]).is_none());
+        }
+
+        #[test]
+        fn fec_frames_round_trip(flow: u32, loss in 0u16..=1000, burst: u8,
+                                 body in proptest::collection::vec(any::<u8>(), 0..300)) {
+            let mut out = [0u8; 400];
+            let n = encode_repair_header(flow, &mut out).unwrap();
+            out[n..n + body.len()].copy_from_slice(&body);
+            let frame = &out[..n + body.len()];
+            prop_assert_eq!(decode_fec(frame), Some((flow, FecFrame::Repair(&body[..]))));
+            prop_assert!(decode_frame(frame).is_none());
+            let r = crate::fec::Report { loss_permille: loss, burst };
+            let n = encode_report(flow, r, &mut out).unwrap();
+            prop_assert_eq!(decode_fec(&out[..n]), Some((flow, FecFrame::Report(r))));
+            prop_assert!(decode_frame(&out[..n]).is_none());
         }
 
         #[test]
