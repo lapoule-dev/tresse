@@ -8,11 +8,13 @@
 //! - [`driver`]: the event loop. It owns a [`tresse_core::Session`], a crypto
 //!   module and a classifier, feeds them datagrams, inner packets and time,
 //!   and carries out what they return.
+//! - [`fec`]: forward error correction of relayed interactive flows.
 //!
 //! One driver is one session. The PoP runs one per device (PR 7).
 
 pub mod device;
 pub mod driver;
+pub mod fec;
 pub mod handshake;
 pub mod socket;
 pub mod streams;

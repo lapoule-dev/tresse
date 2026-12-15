@@ -24,6 +24,14 @@
 //! [`Reorder`] buffer per flow before handing them on, so the application
 //! sees no more reordering than a single path would show.
 //!
+//! **Interactive flows** (ADR 0018): calls, video, games, whatever their
+//! protocol, are protected by forward error correction (in the driver).
+//! A flow is interactive when the classifier says so (marking, known
+//! ports) or by its behaviour: two-way, with about as many bytes each
+//! way. Every flow is protected from its first datagram until its
+//! behaviour is known. The PoP protects the replies of a flow the client
+//! protects.
+//!
 //! **An IP hop** (ADR 0017): the relay forwards a datagram one TTL lower,
 //! as a router would. A datagram the sender's kernel fragmented to the
 //! tunnel's MTU is put back together before it is relayed; one larger
@@ -33,7 +41,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,6 +91,9 @@ pub struct UdpConfig {
     /// Client: MTU of the device; larger datagrams are written to it as
     /// fragments.
     pub mtu: usize,
+    /// Client: protect interactive flows with forward error correction
+    /// (ADR 0018). The PoP follows each flow.
+    pub fec: bool,
 }
 
 impl Default for UdpConfig {
@@ -95,6 +106,7 @@ impl Default for UdpConfig {
             stripe: true,
             reorder: WaitBounds::default(),
             mtu: 1380,
+            fec: true,
         }
     }
 }
@@ -521,6 +533,55 @@ fn sweep_every(idle: Duration) -> Duration {
     (idle / 4).max(Duration::from_millis(100))
 }
 
+/// What a flow's traffic looks like: to find the interactive flows that
+/// no marking or port names (ADR 0018).
+#[derive(Debug, Default, Clone, Copy)]
+struct Behaviour {
+    up: u32,
+    up_bytes: u64,
+    down: u32,
+    down_bytes: u64,
+}
+
+impl Behaviour {
+    /// Datagrams each way before a flow is judged.
+    const SEEN: u32 = 16;
+    /// Most bytes one way per byte the other way, for a two-way flow.
+    const BALANCE: u64 = 8;
+
+    fn note(&mut self, up: bool, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        if up {
+            self.up += 1;
+            self.up_bytes = self.up_bytes.saturating_add(bytes);
+        } else {
+            self.down += 1;
+            self.down_bytes = self.down_bytes.saturating_add(bytes);
+        }
+        // Halve the past: the judgement follows the flow.
+        if self.up.max(self.down) >= 4096 {
+            *self = Self {
+                up: self.up / 2,
+                up_bytes: self.up_bytes / 2,
+                down: self.down / 2,
+                down_bytes: self.down_bytes / 2,
+            };
+        }
+    }
+
+    /// Two-way with balanced bytes: a call, a video call, a game. A
+    /// download or an upload is one-sided (acknowledgements against full
+    /// packets) and recovers its own losses. Until enough was seen, a flow
+    /// counts as interactive: a call is protected from its first packet.
+    fn interactive(&self) -> bool {
+        if self.up.saturating_add(self.down) < 2 * Self::SEEN {
+            return true;
+        }
+        let (u, d) = (self.up_bytes.max(1), self.down_bytes.max(1));
+        u <= d * Self::BALANCE && d <= u * Self::BALANCE
+    }
+}
+
 /// A flow at the client.
 #[derive(Debug)]
 struct ClientFlow {
@@ -530,6 +591,7 @@ struct ClientFlow {
     seq: u16,
     restore: Option<Box<Restore>>,
     joiner: Joiner,
+    seen: Behaviour,
 }
 
 /// Client end: relay what [`UdpSplit`] takes through `driver`, and write
@@ -579,19 +641,28 @@ pub async fn run_client<T: PacketDevice>(
                         let f = next_flow;
                         next_flow = next_flow.wrapping_add(1);
                         by_app.insert(c.app, f);
-                        flows.insert(f, ClientFlow { app: c.app, last: now, seq: 0, restore: None, joiner: Joiner::default() });
+                        flows.insert(f, ClientFlow {
+                            app: c.app,
+                            last: now,
+                            seq: 0,
+                            restore: None,
+                            joiner: Joiner::default(),
+                            seen: Behaviour::default(),
+                        });
                         inc(&stats.flows);
                         f
                     }
                 };
                 let Some(f) = flows.get_mut(&flow) else { continue };
                 f.last = now;
+                f.seen.note(true, c.payload.len());
                 let mode = match (c.rt, cfg.stripe) {
                     (true, _) => Mode::Rt,
                     (false, true) => Mode::Stripe,
                     (false, false) => Mode::Bulk,
                 };
-                let d = Datagram { flow, remote: c.remote, mode, seq: 0, ttl: c.ttl, part: Part::Whole, payload: c.payload };
+                let fec = cfg.fec && (c.rt || f.seen.interactive());
+                let d = Datagram { flow, remote: c.remote, mode, seq: 0, ttl: c.ttl, part: Part::Whole, fec, payload: c.payload };
                 if send_cut(&driver, d, &mut f.seq, &stats) {
                     inc(&stats.up);
                 } else {
@@ -606,6 +677,7 @@ pub async fn run_client<T: PacketDevice>(
                     continue;
                 };
                 f.last = Instant::now();
+                f.seen.note(false, d.payload.len());
                 admit(&mut f.restore, cfg.reorder, us_since(origin), d, &mut ready, &stats);
                 f.joiner.join(&mut ready, &stats);
                 let app = f.app;
@@ -720,6 +792,8 @@ struct FlowShared {
     last: AtomicU64,
     /// Mode of the latest datagram going up: replies go the same way.
     mode: AtomicU8,
+    /// Whether the latest datagram going up was protected: replies are.
+    fec: AtomicBool,
 }
 
 /// A datagram for a flow's socket: remote, TTL, payload.
@@ -782,6 +856,7 @@ impl UdpEgress {
                     let Some(f) = flows.get_mut(&flow) else { continue };
                     f.shared.last.store(ms(), Ordering::Relaxed);
                     f.shared.mode.store(mode_byte(d.mode), Ordering::Relaxed);
+                    f.shared.fec.store(d.fec, Ordering::Relaxed);
                     admit(&mut f.restore, self.cfg.reorder, us_since(origin), d, &mut ready, &self.stats);
                     f.joiner.join(&mut ready, &self.stats);
                     if f.restore.as_ref().is_some_and(|r| !r.is_empty()) {
@@ -896,6 +971,7 @@ impl UdpEgress {
             remotes: Mutex::new(VecDeque::new()),
             last: AtomicU64::new(now),
             mode: AtomicU8::new(0),
+            fec: AtomicBool::new(false),
         });
         let task = tokio::spawn(run_flow(
             flow,
@@ -1018,6 +1094,7 @@ async fn run_flow(
             seq: 0,
             ttl: DEFAULT_TTL,
             part: Part::Whole,
+            fec: shared.fec.load(Ordering::Relaxed),
             payload,
         };
         if send_cut(&driver, d, &mut seq, &stats) {

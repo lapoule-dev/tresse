@@ -55,6 +55,9 @@ fn cipher(initiator: bool) -> StreamCipher {
     StreamCipher::new(&keys)
 }
 
+/// Idle time a shaped link may carry over (10 kB at 4 Mbit/s).
+const CREDIT: Duration = Duration::from_millis(20);
+
 /// A link to `pop`: `rate_kbps` each way with 60 ms of buffer, then
 /// `delay`. Returns the address clients send to.
 async fn shaped(pop: SocketAddr, rate_kbps: u64, delay: Duration) -> SocketAddr {
@@ -74,7 +77,11 @@ async fn shaped(pop: SocketAddr, rate_kbps: u64, delay: Duration) -> SocketAddr 
                 (0, pop)
             };
             let now = Instant::now();
-            let start = free[dir].max(now);
+            // A link idle for at most CREDIT before this packet is taken as
+            // busy until now: a stall of this task (a loaded host), with the
+            // packets waiting in its socket, then costs the link no
+            // capacity. A token bucket of CREDIT at the link's rate.
+            let start = free[dir].max(now - CREDIT);
             let done = start + Duration::from_micros(n as u64 * 8_000 / rate_kbps);
             if done - now > Duration::from_millis(60) {
                 continue; // Tail drop.
@@ -317,10 +324,11 @@ async fn a_striped_flow_beats_one_path_and_stays_in_order() {
     for (end, h) in [("client", &s.handles.0), ("pop", &s.handles.1)] {
         let st = h.stats().await.unwrap();
         println!(
-            "{end}: datagrams tx {} rx {} dropped {}, paths {:?}",
+            "{end}: datagrams tx {} rx {} dropped {}, {:?}, paths {:?}",
             st.datagrams_tx,
             st.datagrams_rx,
             st.datagrams_dropped,
+            st.fec,
             st.paths
                 .iter()
                 .map(|p| (p.acked, p.lost, p.srtt.as_millis(), p.state))
@@ -328,7 +336,9 @@ async fn a_striped_flow_beats_one_path_and_stays_in_order() {
         );
     }
     // 6 Mbit/s offered, 4 Mbit/s per path: one path carries at most two
-    // thirds; both carry it all once warmed up.
+    // thirds; both carry it all once warmed up. The echo is two-way and
+    // balanced, so it is protected (ADR 0018): its repairs find no spare
+    // room on the loaded paths and do not take theirs.
     assert!(pct(one.up.got.len(), one.sent) < 75);
     assert!(pct(both.up.got.len(), both.sent) > 95);
     assert!(pct(both.down.got.len(), both.sent) > 95);

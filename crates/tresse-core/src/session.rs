@@ -46,6 +46,10 @@ pub const MAX_DATAGRAM: usize = 1500;
 pub const LOSS_MOVE: u32 = LOSS_ONE / 10;
 
 /// Header MAC keys of a session, one per direction (ADR 0002).
+/// Queueing delay above which a path has no spare room for repairs
+/// (ADR 0018), microseconds.
+pub const SPARE_QUEUE_US: i64 = 10_000;
+
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
     pub tx: MacKey,
@@ -1227,6 +1231,32 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             }
             Err(_) => false,
         }
+    }
+
+    /// Whether a payload of `len` bytes that may as well not be sent (a
+    /// repair of forward error correction, ADR 0018) fits in spare room:
+    /// no path in service for striped traffic builds a queue (smoothed
+    /// one-way delay within [`SPARE_QUEUE_US`] of its minimum, so one late
+    /// packet does not count as a queue), and together they
+    /// stay under half their windows with it (a window is about twice what
+    /// its link carries). Losses on a full link are congestion, which
+    /// repairs would only feed: they take the room the flows leave, never
+    /// theirs.
+    pub fn has_spare(&self, len: usize) -> bool {
+        let mut any = false;
+        let (mut flight, mut window) = ((HEADER_LEN + len) as u64, 0u64);
+        for s in self.paths.iter().flatten() {
+            if !self.in_service(s, Class::Stripe) {
+                continue;
+            }
+            if s.path.queue_delay_us() >= SPARE_QUEUE_US {
+                return false;
+            }
+            any = true;
+            flight = flight.saturating_add(s.path.bytes_in_flight());
+            window = window.saturating_add(s.path.cwnd() / 2);
+        }
+        any && flight <= window
     }
 
     fn note_congested(&mut self) {
