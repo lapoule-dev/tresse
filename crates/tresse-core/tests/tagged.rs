@@ -360,3 +360,115 @@ fn a_delay_hovering_at_the_threshold_does_not_flap() {
     );
     assert!(progress > 10_000, "only {progress} acknowledged in 5 s");
 }
+
+/// What one host pause did: transitions seen at each end, payloads given
+/// back, throughput before and after, the estimate of path A before and
+/// after.
+#[derive(Debug)]
+struct PauseOutcome {
+    client_suspects: usize,
+    pop_suspects: usize,
+    given_back: u64,
+    before_kbps: u64,
+    after_kbps: u64,
+    bw_before: u32,
+    bw_after: u32,
+    /// Losses the client's paths declared from feedback (not give-backs).
+    declared_lost: u64,
+    /// Datagrams the links really dropped meanwhile.
+    tail_drops: u64,
+}
+
+/// Bulk from the client over two capped links; one end pauses for `d`.
+fn host_pause(pop: bool, d: Duration, timers_first: bool) -> PauseOutcome {
+    use tresse_core::{Event, PathState};
+    let mut w = World::new(
+        vec![capped(15, 30_000, 1), capped(25, 15_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    let mut suspects = [0usize; 2];
+    let tick = |w: &mut World, s: &mut Sender, suspects: &mut [usize; 2]| {
+        if !w.is_paused(false) {
+            s.pump(w, None);
+        }
+        for (i, sess) in [&mut w.client, &mut w.pop].into_iter().enumerate() {
+            while let Some(e) = sess.poll_event() {
+                if let Event::Path(t) = e
+                    && t.to == PathState::Suspect
+                {
+                    suspects[i] += 1;
+                }
+            }
+        }
+    };
+    w.run(Duration::from_secs(2), |w, _| {
+        tick(w, &mut s, &mut suspects)
+    });
+    let a0 = s.acked.len();
+    w.run(Duration::from_secs(1), |w, _| {
+        tick(w, &mut s, &mut suspects)
+    });
+    let before = (s.acked.len() - a0) as u64;
+    let bw_before = w.client.paths().next().unwrap().bandwidth_kbps();
+    let lost0 = s.lost;
+    let declared = |w: &World| w.client.paths().map(|p| p.counters().1).sum::<u64>();
+    let declared0 = declared(&w);
+    let drops0 = w.tail_drops;
+    suspects = [0, 0];
+    w.pause(pop, d, timers_first);
+    w.run(d + ms(500), |w, _| tick(w, &mut s, &mut suspects));
+    let bw_after = w.client.paths().next().unwrap().bandwidth_kbps();
+    let a1 = s.acked.len();
+    w.run(Duration::from_secs(1), |w, _| {
+        tick(w, &mut s, &mut suspects)
+    });
+    let after = (s.acked.len() - a1) as u64;
+    let kbps = |n: u64| n * LEN as u64 * 8 / 1000;
+    PauseOutcome {
+        client_suspects: suspects[0],
+        pop_suspects: suspects[1],
+        given_back: s.lost - lost0,
+        before_kbps: kbps(before),
+        after_kbps: kbps(after),
+        bw_before,
+        bw_after,
+        declared_lost: declared(&w) - declared0,
+        tail_drops: w.tail_drops - drops0,
+    }
+}
+
+/// A host paused (descheduled, loaded) for 0 to 200 ms, at either end, in
+/// the middle of a transfer over two capped links. The paused end must not
+/// judge its paths on what queued meanwhile; the other end, which does see
+/// a real silence of every path, must keep what was in flight rather than
+/// give it back; nothing may overflow the links on resumption; the
+/// throughput and the estimates must come back to where they were.
+#[test]
+fn a_host_pause_costs_nothing() {
+    for (pop, d, first) in [
+        (true, ms(200), false),
+        (false, ms(200), false),
+        (false, ms(200), true),
+        (true, ms(50), false),
+        (false, ms(50), false),
+        (true, ms(0), false),
+    ] {
+        let o = host_pause(pop, d, first);
+        let case = format!("{} paused {d:?}: {o:?}", if pop { "pop" } else { "client" });
+        let paused_suspects = if pop {
+            o.pop_suspects
+        } else {
+            o.client_suspects
+        };
+        assert_eq!(paused_suspects, 0, "{case}");
+        assert_eq!(o.given_back, 0, "{case}");
+        assert_eq!(o.tail_drops, 0, "{case}");
+        assert_eq!(o.declared_lost, 0, "{case}");
+        assert!(o.after_kbps * 100 >= o.before_kbps * 95, "{case}");
+        assert!(
+            u64::from(o.bw_after) * 10 >= u64::from(o.bw_before) * 9,
+            "{case}"
+        );
+    }
+}

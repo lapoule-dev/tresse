@@ -59,6 +59,15 @@ pub struct SessionConfig {
     pub compact_max_payload: usize,
     /// Rate assumed for a path before the peer reports one.
     pub default_rate_kbps: u32,
+    /// Called this much later than the instant `poll_timeout` asked for,
+    /// the host was paused (descheduled, loaded): what queued meanwhile is
+    /// not a measure of the paths (see `Path::on_host_resume`).
+    pub host_late: Duration,
+    /// After a silence of every path at once (most likely the peer, paused,
+    /// not every link), the paths still suspect when the first one comes
+    /// back are given this long to come back too before what they carried
+    /// is given back (see `Path::give_back`).
+    pub regroup: Duration,
 }
 
 impl Default for SessionConfig {
@@ -67,6 +76,8 @@ impl Default for SessionConfig {
             flowlet_gap: Duration::from_millis(50),
             compact_max_payload: 256,
             default_rate_kbps: 10_000,
+            host_late: Duration::from_millis(10),
+            regroup: Duration::from_millis(10),
         }
     }
 }
@@ -166,6 +177,13 @@ pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 3
     /// A tagged payload was refused for lack of room or pace: report the
     /// next pace release in `poll_timeout`.
     tagged_waiting: bool,
+    /// Instant of the latest call that let time pass or brought a datagram.
+    last_entry: Option<Instant>,
+    /// No path could carry bulk at the latest check.
+    all_down: bool,
+    /// Until then, suspect paths keep what they carried: some path just
+    /// came back after a silence of all of them.
+    regroup_until: Option<Instant>,
 }
 
 impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
@@ -194,6 +212,9 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             scratch: [0; MAX_DATAGRAM],
             frames: [0; MAX_DATAGRAM],
             tagged_waiting: false,
+            last_entry: None,
+            all_down: false,
+            regroup_until: None,
         }
     }
 
@@ -788,8 +809,36 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             .find_map(|s| s.path.poll_outcome())
     }
 
+    /// A suspect path keeps what it carried in case it was only a pause
+    /// (`Path::give_back`): once another path can carry bulk, waiting is no
+    /// longer the cheaper choice, and it is given back to be sent there.
+    fn give_back(&mut self, now: Instant) {
+        if !self
+            .paths
+            .iter()
+            .flatten()
+            .any(|s| s.path.usable_for(Class::Bulk) && s.path.heard_lately(now))
+        {
+            self.all_down = true;
+            return;
+        }
+        if core::mem::take(&mut self.all_down) {
+            self.regroup_until = Some(now + self.cfg.regroup);
+        }
+        if self.regroup_until.is_some_and(|t| now < t) {
+            return;
+        }
+        self.regroup_until = None;
+        for s in self.paths.iter_mut().flatten() {
+            if s.path.state() == PathState::Suspect {
+                s.path.give_back();
+            }
+        }
+    }
+
     /// Send whatever control frames the paths need.
     fn flush(&mut self, now: Instant, tx: &mut impl Transmit) {
+        self.give_back(now);
         for i in 0..P {
             let Some(Some(slot)) = self.paths.get_mut(i) else {
                 continue;
@@ -841,6 +890,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         tx: &mut impl Transmit,
         deliver: &mut impl Deliver,
     ) -> Result<u8, Dropped> {
+        self.enter(now);
         let pkt = authenticate(&self.keys.rx, bytes)?;
         if pkt.session_id() != self.id {
             return Err(Dropped::BadMac);
@@ -930,6 +980,24 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
 
     // ----- time -----
 
+    /// Every call that lets time pass goes through here first. Nothing
+    /// changed since the previous call, so `poll_timeout` from then gives
+    /// the instant the host was asked to call back: much later means the
+    /// host was paused, and the paths learn it before judging anything.
+    fn enter(&mut self, now: Instant) {
+        // A deadline already past at the previous call meant "call back at
+        // once": the host is late only from that call on.
+        if let Some(prev) = self.last_entry
+            && let Some(due) = self.poll_timeout(prev).map(|d| d.max(prev))
+            && now.saturating_since(due) > self.cfg.host_late
+        {
+            for s in self.paths.iter_mut().flatten() {
+                s.path.on_host_resume(due, now);
+            }
+        }
+        self.last_entry = Some(self.last_entry.map_or(now, |p| p.max(now)));
+    }
+
     /// Earliest instant at which [`Session::on_timeout`] has work.
     /// After a refused tagged payload, this includes the next pace release.
     pub fn poll_timeout(&self, now: Instant) -> Option<Instant> {
@@ -944,11 +1012,13 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             .flatten()
             .filter_map(|s| s.path.poll_timeout(now))
             .chain(paced)
+            .chain(self.regroup_until)
             .min()
     }
 
     /// Let time pass: update path states and send due control frames.
     pub fn on_timeout(&mut self, now: Instant, tx: &mut impl Transmit) {
+        self.enter(now);
         self.tagged_waiting = false;
         for i in 0..P {
             let t = self

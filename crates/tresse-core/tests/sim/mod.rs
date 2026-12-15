@@ -113,6 +113,12 @@ pub struct World {
     /// Per link, the sum over steps of its capacity (kbit/s × ms).
     pub link_capacity_sum: Vec<u64>,
     taken: [usize; 2],
+    /// Host pauses, client then PoP: until when the end processes nothing
+    /// (a descheduled process), and whether on resuming it runs its timers
+    /// before reading what queued up meanwhile (the worst order).
+    pub paused: [Option<(Instant, bool)>; 2],
+    /// Datagrams dropped by a full bottleneck queue.
+    pub tail_drops: u64,
 }
 
 impl World {
@@ -161,6 +167,8 @@ impl World {
             capacity_log: Vec::new(),
             link_capacity_sum: Vec::new(),
             taken: [0, 0],
+            paused: [None, None],
+            tail_drops: 0,
         }
     }
 
@@ -188,6 +196,7 @@ impl World {
                 let start = self.busy_until[i][dir].max(self.now);
                 queued = start - self.now;
                 if queued > link.buffer {
+                    self.tail_drops += 1;
                     continue; // tail drop
                 }
                 self.busy_until[i][dir] = start + Duration::from_micros(tx_us);
@@ -334,14 +343,45 @@ impl World {
     }
 
     /// Advance time by `step`: deliver due datagrams, then run timers.
+    /// Whether the client (`pop` false) or the PoP is paused now.
+    pub fn is_paused(&self, pop: bool) -> bool {
+        self.paused[usize::from(pop)].is_some_and(|(until, _)| self.now < until)
+    }
+
+    /// Pause one end for `d`: it neither reads, sends nor runs timers.
+    pub fn pause(&mut self, pop: bool, d: Duration, timers_first: bool) {
+        self.paused[usize::from(pop)] = Some((self.now + d, timers_first));
+    }
+
     pub fn step(&mut self, step: Duration) {
         self.now = self.now + step;
         self.evolve();
         let now = self.now;
         self.client_in.now = Some(now);
         self.pop_in.now = Some(now);
-        let (mut due, rest): (Vec<_>, Vec<_>) =
-            self.queue.drain(..).partition(|(at, ..)| *at <= now);
+        let held = [self.is_paused(false), self.is_paused(true)];
+        // An end resuming now with timers first runs them before reading.
+        for end in [false, true] {
+            let i = usize::from(end);
+            if let Some((until, timers_first)) = self.paused[i]
+                && now >= until
+            {
+                self.paused[i] = None;
+                if timers_first {
+                    let mut out = Out::default();
+                    if end {
+                        self.pop.on_timeout(now, &mut out);
+                    } else {
+                        self.client.on_timeout(now, &mut out);
+                    }
+                    self.enqueue(!end, out);
+                }
+            }
+        }
+        let (mut due, rest): (Vec<_>, Vec<_>) = self
+            .queue
+            .drain(..)
+            .partition(|(at, _, to_pop, _)| *at <= now && !held[usize::from(*to_pop)]);
         self.queue = rest;
         due.sort_by_key(|(at, ..)| *at);
         for (_, _, to_pop, bytes) in due {
@@ -358,12 +398,16 @@ impl World {
                 self.enqueue(true, out);
             }
         }
-        let mut out = Out::default();
-        self.client.on_timeout(now, &mut out);
-        self.enqueue(true, out);
-        let mut out = Out::default();
-        self.pop.on_timeout(now, &mut out);
-        self.enqueue(false, out);
+        if !held[0] {
+            let mut out = Out::default();
+            self.client.on_timeout(now, &mut out);
+            self.enqueue(true, out);
+        }
+        if !held[1] {
+            let mut out = Out::default();
+            self.pop.on_timeout(now, &mut out);
+            self.enqueue(false, out);
+        }
     }
 
     /// Run for `total` in 1 ms steps, calling `each` before every step.

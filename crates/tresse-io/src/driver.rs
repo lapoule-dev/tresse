@@ -113,6 +113,9 @@ pub struct Stats {
     pub udp_dropped: u64,
     /// Payloads the crypto module refused.
     pub open_rejected: u64,
+    /// Times the session's timers ran. An idle session wakes a few times a
+    /// second; far more means a deadline left in the past (a spinning loop).
+    pub timer_runs: u64,
     pub paths: Vec<PathInfo>,
     /// Stream layer, if the driver carries streams.
     pub streams: Option<StreamStats>,
@@ -721,6 +724,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     }
 
     fn on_timer(&mut self) {
+        self.stats.timer_runs += 1;
         let now = self.now();
         self.session.on_timeout(now, &mut self.outbox);
         self.flush_outbox();
