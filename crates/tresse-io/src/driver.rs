@@ -20,6 +20,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -37,12 +38,16 @@ use crate::device::PacketDevice;
 
 /// Largest inner packet or datagram handled.
 const BUF: usize = 2048;
-/// Datagrams queued between socket reader tasks and the loop.
+/// Datagrams injected for shared sockets, queued for the loop.
 const INBOUND_QUEUE: usize = 1024;
 /// Datagrams one core call may produce before the outbox drops.
 const OUTBOX_ITEMS: usize = 64;
 /// Deliveries one datagram may produce (one, in practice).
 const INBOX_ITEMS: usize = 8;
+/// Most packets handled per wake-up from one source before the loop polls
+/// the others again: amortises the wake-up and timer work without letting
+/// one direction starve the other.
+const BATCH: usize = 32;
 
 /// Static configuration of one driver (one session).
 #[derive(Debug, Clone)]
@@ -224,7 +229,7 @@ impl DriverHandle {
     }
 }
 
-/// A datagram read by a socket task or injected.
+/// A datagram injected by the owner of a shared socket.
 #[derive(Debug)]
 pub struct Inbound {
     socket: usize,
@@ -300,16 +305,55 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
 #[derive(Debug)]
 struct SocketSlot {
     socket: Arc<UdpSocket>,
-    /// The task reading it, unless the socket is shared.
-    reader: Option<tokio::task::JoinHandle<()>>,
+    /// Whether the loop reads it; a shared socket is fed by injection.
+    read: bool,
 }
 
-impl Drop for SocketSlot {
-    fn drop(&mut self) {
-        if let Some(r) = &self.reader {
-            r.abort();
+/// Wait until one of the sockets the loop reads has a datagram, read it
+/// into `buf`: `(socket index, sender, length)`. Starts after the socket
+/// served last, so a busy socket cannot hide the others.
+fn poll_sockets(
+    sockets: &[Option<SocketSlot>],
+    next: &mut usize,
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+) -> Poll<(usize, SocketAddr, usize)> {
+    let count = sockets.len();
+    for k in 0..count {
+        let i = (*next + k) % count;
+        let Some(Some(slot)) = sockets.get(i) else {
+            continue;
+        };
+        if !slot.read {
+            continue;
+        }
+        // A socket error (an ICMP report, say) is not a datagram: poll the
+        // same socket again, a bounded number of times.
+        for _ in 0..4 {
+            let mut rb = tokio::io::ReadBuf::new(buf);
+            match slot.socket.poll_recv_from(cx, &mut rb) {
+                Poll::Ready(Ok(from)) => {
+                    *next = (i + 1) % count;
+                    return Poll::Ready((i, from, rb.filled().len()));
+                }
+                Poll::Ready(Err(_)) => continue,
+                Poll::Pending => break,
+            }
         }
     }
+    Poll::Pending
+}
+
+/// A datagram already queued on one of the read sockets, if any.
+fn try_recv_any(
+    sockets: &[Option<SocketSlot>],
+    buf: &mut [u8],
+) -> Option<(usize, SocketAddr, usize)> {
+    sockets.iter().enumerate().find_map(|(i, s)| {
+        let slot = s.as_ref().filter(|s| s.read)?;
+        let (n, from) = slot.socket.try_recv_from(buf).ok()?;
+        Some((i, from, n))
+    })
 }
 
 impl<D: PacketDevice, C: CryptoModule> std::fmt::Debug for Driver<D, C> {
@@ -378,31 +422,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             .iter()
             .position(Option::is_none)
             .unwrap_or(self.sockets.len());
-        let reader = read.then(|| {
-            let tx = self.inbound_tx.clone();
-            let reader = Arc::clone(&socket);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; BUF];
-                loop {
-                    let Ok((n, from)) = reader.recv_from(&mut buf).await else {
-                        continue;
-                    };
-                    let data = buf.get(..n).unwrap_or_default().to_vec();
-                    if tx
-                        .send(Inbound {
-                            socket: index,
-                            from,
-                            data,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            })
-        });
-        let slot = Some(SocketSlot { socket, reader });
+        let slot = Some(SocketSlot { socket, read });
         match self.sockets.get_mut(index) {
             Some(s) => *s = slot,
             None => self.sockets.push(slot),
@@ -512,31 +532,38 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     }
 
     /// One datagram from a socket. Returns inner packets to write.
-    fn on_inbound(&mut self, inbound: &Inbound, opened: &mut [u8], frames: &mut Vec<Vec<u8>>) {
+    fn on_inbound(
+        &mut self,
+        socket: usize,
+        from: SocketAddr,
+        data: &[u8],
+        opened: &mut [u8],
+        frames: &mut Vec<Vec<u8>>,
+    ) {
         self.stats.udp_rx += 1;
         let now = self.now();
-        let accepted =
-            self.session
-                .on_datagram(now, &inbound.data, &mut self.outbox, &mut self.inbox);
+        let accepted = self
+            .session
+            .on_datagram(now, data, &mut self.outbox, &mut self.inbox);
         match accepted {
             Ok(path_id) => {
                 if let Some(Some(b)) = self.bindings.get_mut(usize::from(path_id)) {
                     if b.learn {
-                        b.socket = inbound.socket;
-                        b.remote = Some(inbound.from);
+                        b.socket = socket;
+                        b.remote = Some(from);
                     }
                 } else if let Some(slot) = self.bindings.get_mut(usize::from(path_id)) {
                     // A path the peer opened (PoP side): it lives on the
                     // socket it arrived on, at the address it came from.
                     *slot = Some(PathBinding {
-                        socket: inbound.socket,
-                        remote: Some(inbound.from),
+                        socket,
+                        remote: Some(from),
                         learn: true,
                     });
                 }
             }
             Err(e) => {
-                tracing::debug!(error = ?e, from = %inbound.from, "datagram rejected");
+                tracing::debug!(error = ?e, %from, "datagram rejected");
                 self.stats.rejected += 1;
             }
         }
@@ -671,8 +698,14 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let mut dev_buf = vec![0u8; BUF];
         let mut sealed = vec![0u8; BUF];
         let mut opened = vec![0u8; BUF];
+        let mut rx_buf = vec![0u8; BUF];
+        let mut next_socket = 0usize;
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(INBOX_ITEMS);
         let mut next_tick = TokioInstant::now() + self.crypto_tick;
+        // One timer, moved when the deadline changes, instead of a new one
+        // registered per packet.
+        let sleep = tokio::time::sleep_until(next_tick);
+        tokio::pin!(sleep);
 
         let result = loop {
             let now = self.now();
@@ -681,6 +714,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 .poll_timeout(now)
                 .map(|t| self.to_tokio(t))
                 .map_or(next_tick, |t| t.min(next_tick));
+            if sleep.deadline() != wake {
+                sleep.as_mut().reset(wake);
+            }
             // Read the device only when a path can carry something: packets
             // then wait in the device's queue instead of being sealed into
             // nothing (a crypto handshake lost that way stalls for seconds).
@@ -694,13 +730,28 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                         None => break Ok(()),
                     }
                 }
-                Some(inbound) = self.inbound_rx.recv() => {
-                    self.on_inbound(&inbound, &mut opened, &mut frames);
-                    for f in frames.drain(..) {
-                        match device.send(&f).await {
-                            Ok(_) => self.stats.device_tx += 1,
-                            Err(e) => log_device_error(&e),
+                (i, from, n) = std::future::poll_fn(|cx| {
+                    poll_sockets(&self.sockets, &mut next_socket, cx, &mut rx_buf)
+                }) => {
+                    let mut next = Some((i, from, n));
+                    let mut count = 0;
+                    while let Some((i, from, n)) = next {
+                        if let Some(data) = rx_buf.get(..n) {
+                            self.on_inbound(i, from, data, &mut opened, &mut frames);
                         }
+                        write_frames(&*device, &mut frames, &mut self.stats).await;
+                        count += 1;
+                        next = if count < BATCH { try_recv_any(&self.sockets, &mut rx_buf) } else { None };
+                    }
+                }
+                Some(inbound) = self.inbound_rx.recv() => {
+                    let mut next = Some(inbound);
+                    let mut count = 0;
+                    while let Some(inbound) = next {
+                        self.on_inbound(inbound.socket, inbound.from, &inbound.data, &mut opened, &mut frames);
+                        write_frames(&*device, &mut frames, &mut self.stats).await;
+                        count += 1;
+                        next = if count < BATCH { self.inbound_rx.try_recv().ok() } else { None };
                     }
                 }
                 r = device.recv(&mut dev_buf), if can_send => {
@@ -709,11 +760,17 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                             if let Some(pkt) = dev_buf.get(..n) {
                                 self.on_device_packet(pkt, &mut sealed);
                             }
+                            for _ in 1..BATCH {
+                                let Ok(n) = device.try_recv(&mut dev_buf) else { break };
+                                if let Some(pkt) = dev_buf.get(..n) {
+                                    self.on_device_packet(pkt, &mut sealed);
+                                }
+                            }
                         }
                         Err(e) => break Err(e),
                     }
                 }
-                () = tokio::time::sleep_until(wake) => {
+                () = &mut sleep => {
                     if TokioInstant::now() >= next_tick {
                         next_tick = TokioInstant::now() + self.crypto_tick;
                         let r = self.crypto.tick(&mut sealed);
@@ -725,6 +782,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         };
         self.sockets.clear();
         result
+    }
+}
+
+/// Write the inner packets the last datagram carried.
+async fn write_frames<D: PacketDevice>(device: &D, frames: &mut Vec<Vec<u8>>, stats: &mut Stats) {
+    for f in frames.drain(..) {
+        match device.send(&f).await {
+            Ok(_) => stats.device_tx += 1,
+            Err(e) => log_device_error(&e),
+        }
     }
 }
 

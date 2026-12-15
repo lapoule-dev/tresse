@@ -1,6 +1,6 @@
 [package]
 name = "tresse-bench"
-description = "tresse test bench: interactive probe and comparative reports."
+description = "tresse test bench: interactive probe, comparative reports and micro-benchmarks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tresse-proto = { path = "../tresse-proto" }
+tresse-core = { path = "../tresse-core" }
+tresse-adapt = { path = "../tresse-adapt" }
+tresse-crypto = { path = "../tresse-crypto" }
 socket2 = { version = "0.6", features = ["all"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

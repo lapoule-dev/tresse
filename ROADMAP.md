@@ -58,6 +58,7 @@ These tests need two iPhones, a developer account and a person to run them; they
 | 9 | `feat/bench` | `tresse-bench`: `netem` scenarios, trace replay, plain WireGuard baseline, RTP-like probe for perceived outage | Baseline table produced by one command |
 | 9b | `feat/rate-control` | Per-path rate control and priority of interactive over bulk at the sockets (the two misses of PR 8: bulk recovery after a cut, interactive loss under saturation) | The bench shows both improved against PR 9's numbers |
 | 10 | `feat/usb-pooling` | USB pooling on the Linux client: tethered phones detected and used as paths, hot-plugged and unplugged while the client runs (ADR 0008) | Several tethered phones used at once; count per host recorded |
+| 10a | `feat/profiling` | Profiling and optimisation of the core: micro-benchmarks of the per-packet work (`tresse-bench micro`), instruction-count profiles (`bench/profile.sh`, callgrind), CPU per Gbit/s in the namespace test; hot spots removed; numeric targets recorded | Targets met or the gap reported with measurements |
 
 **Gate B.** Rerouting under 50 ms under `netem`. Report `docs/reports/gate-b.md`.
 
