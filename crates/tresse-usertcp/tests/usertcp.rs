@@ -21,8 +21,8 @@ use tresse_adapt::Policy;
 use tresse_core::{PathConfig, PathMeta, PathState, Role, SessionConfig, SessionKeys};
 use tresse_crypto::{NullModule, StreamCipher, StreamKeys};
 use tresse_io::{
-    Accepted, BindSpec, Driver, DriverConfig, FromStream, MemDevice, MemPeer, PathBinding,
-    StreamSetup, bind_udp,
+    Accepted, BindSpec, Driver, DriverConfig, DriverHandle, FromStream, MemDevice, MemPeer,
+    PathBinding, StreamSetup, bind_udp,
 };
 use tresse_proto::mac::MacKey;
 use tresse_proxy::ProxyRules;
@@ -69,6 +69,19 @@ struct Setup {
     pop_ip: MemPeer,
     accepted: mpsc::Receiver<Accepted>,
     stack: Stack,
+    /// The two drivers, kept for their statistics when a test times out.
+    client: DriverHandle,
+    pop: DriverHandle,
+}
+
+/// What both ends and the stack report: printed when a transfer stalls.
+async fn dump(stack: &Stack, client: &DriverHandle, pop: &DriverHandle) -> String {
+    format!(
+        "stack {:?}\nclient {:#?}\npop {:#?}",
+        stack.stats(),
+        client.stats().await.ok(),
+        pop.stats().await.ok()
+    )
 }
 
 async fn setup(rules: ProxyRules) -> Setup {
@@ -81,6 +94,7 @@ async fn setup(rules: ProxyRules) -> Setup {
         .unwrap();
     tokio::spawn(pop_driver.run());
     pop.add_socket(pop_sock).await.unwrap();
+    let pop_handle = pop.clone();
     std::mem::forget(pop);
 
     let (dev, app) = MemDevice::pair(256);
@@ -122,12 +136,15 @@ async fn setup(rules: ProxyRules) -> Setup {
     })
     .await
     .expect("path did not become active");
+    let client_handle = client.clone();
     std::mem::forget(client);
     Setup {
         app,
         pop_ip,
         accepted,
         stack,
+        client: client_handle,
+        pop: pop_handle,
     }
 }
 
@@ -286,7 +303,7 @@ async fn a_connection_is_terminated_in_user_space() {
     let mut closed = false;
     let mut got = Vec::new();
     let mut buf = vec![0u8; 65536];
-    timeout(
+    let done = timeout(
         Duration::from_secs(20),
         app.drive(
             &mut s.app,
@@ -307,8 +324,19 @@ async fn a_connection_is_terminated_in_user_space() {
             h,
         ),
     )
-    .await
-    .expect("transfer timed out");
+    .await;
+    if done.is_err() {
+        let sock = app.sockets.get::<tcp::Socket>(h);
+        panic!(
+            "transfer timed out: sent {sent}, got {}, app socket {:?} send queue {} \
+             recv queue {}\n{}",
+            got.len(),
+            sock.state(),
+            sock.send_queue(),
+            sock.recv_queue(),
+            dump(&s.stack, &s.client, &s.pop).await
+        );
+    }
     let mut expect = data;
     expect.reverse();
     assert!(got == expect, "bytes differ");
