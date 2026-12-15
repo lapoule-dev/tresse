@@ -834,6 +834,10 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
     /// (`Path::give_back`): once another path can carry bulk, waiting is no
     /// longer the cheaper choice, and it is given back to be sent there.
     fn give_back(&mut self, now: Instant) {
+        let suspect = |s: &Slot<H, R>| s.path.state() == PathState::Suspect;
+        if !self.paths.iter().flatten().any(suspect) {
+            return;
+        }
         if !self
             .paths
             .iter()
@@ -1009,7 +1013,11 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
     fn enter(&mut self, now: Instant) {
         // A deadline already past at the previous call meant "call back at
         // once": the host is late only from that call on.
+        // The lateness is at most the time since the previous call: under
+        // traffic the calls are close together, and the deadline is not
+        // computed at all.
         if let Some(prev) = self.last_entry
+            && now.saturating_since(prev) > self.cfg.host_late
             && let Some(due) = self.poll_timeout(prev).map(|d| d.max(prev))
             && now.saturating_since(due) > self.cfg.host_late
         {
