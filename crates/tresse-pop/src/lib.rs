@@ -20,4 +20,4 @@ mod device;
 mod pop;
 
 pub use config::{CryptoChoice, DeviceConfig, PopConfig, TunConfig};
-pub use pop::{Pop, PopHandle, SessionInfo};
+pub use pop::{CrossShard, Pop, PopHandle, SessionInfo};

@@ -64,17 +64,54 @@ async fn real_main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run(cfg: PopConfig) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
-    use tresse_io::{BindSpec, TunSpec, bind_udp, open_tun};
+    use tresse_io::{BindSpec, TunSpec, bind_udp, bind_udp_shards, open_tun, open_tun_queues};
 
-    let socket = bind_udp(&BindSpec::any(cfg.listen))?;
-    let tun = Arc::new(open_tun(&TunSpec {
+    let spec = TunSpec {
         name: cfg.tun.name.clone(),
         ipv4: (cfg.tun.address, cfg.tun.prefix),
         ipv6: cfg.tun.address6.map(|a| (a, cfg.tun.prefix6)),
         mtu: cfg.tun.mtu,
-    })?);
-    let (pop, handle) = tresse_pop::Pop::new(&cfg, socket, tun)?;
-    tracing::info!(listen = %handle.local_addr(), "tresse-pop up");
+    };
+    let shards = if cfg!(target_os = "linux") {
+        cfg.shard_count()
+    } else {
+        1
+    };
+    let (pop, handle) = if shards > 1 {
+        // One thread per shard: its socket, steered by session id, and its
+        // TUN queue (ADR 0019).
+        let sockets = bind_udp_shards(&BindSpec::any(cfg.listen), shards)?;
+        let queues = open_tun_queues(&spec, shards)?;
+        let parts = sockets
+            .into_iter()
+            .zip(queues)
+            .map(|(s, q)| (s, move || q.into_tun()))
+            .collect();
+        tresse_pop::Pop::sharded(&cfg, parts)?
+    } else {
+        let socket = bind_udp(&BindSpec::any(cfg.listen))?;
+        tresse_pop::Pop::new(&cfg, socket, Arc::new(open_tun(&spec)?))?
+    };
+    tracing::info!(listen = %handle.local_addr(), shards, "tresse-pop up");
+    if shards > 1 {
+        // How well the kernel steers to the sessions' shards (ADR 0019).
+        let h = handle.clone();
+        tokio::spawn(async move {
+            let mut last = tresse_pop::CrossShard::default();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let c = h.cross_shard();
+                if c != last {
+                    tracing::info!(
+                        datagrams = c.datagrams,
+                        packets = c.packets,
+                        "cross-shard hops"
+                    );
+                    last = c;
+                }
+            }
+        });
+    }
     tokio::select! {
         r = pop.run() => r?,
         _ = tokio::signal::ctrl_c() => {}

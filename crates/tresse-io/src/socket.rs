@@ -58,6 +58,98 @@ impl BindSpec {
 /// Open a non-blocking UDP socket as `spec` says, registered with the
 /// current Tokio runtime.
 pub fn bind_udp(spec: &BindSpec) -> io::Result<tokio::net::UdpSocket> {
+    tokio::net::UdpSocket::from_std(open_udp(spec, false)?.into())
+}
+
+/// Open `shards` UDP sockets on the same address, one per core of a
+/// sharded PoP (ADR 0019). The kernel hands each datagram of a session to
+/// the socket of index `session id % shards`: a classic BPF program on the
+/// `SO_REUSEPORT` group reads the session id from the header. Datagrams
+/// without one (handshakes, junk) go to any socket. The sockets are not
+/// registered with a runtime: register each in the thread that reads it.
+pub fn bind_udp_shards(spec: &BindSpec, shards: usize) -> io::Result<Vec<std::net::UdpSocket>> {
+    if shards <= 1 {
+        return Ok(vec![open_udp(spec, false)?.into()]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out: Vec<Socket> = Vec::with_capacity(shards);
+        let mut spec = spec.clone();
+        for _ in 0..shards {
+            let s = open_udp(&spec, true)?;
+            // Port 0: the others join the port the first one got.
+            if let Some(local) = s.local_addr()?.as_socket() {
+                spec.local = local;
+            }
+            out.push(s);
+        }
+        // The group's indices follow the order of binding; the program is
+        // the group's, set through any member.
+        if let Some(first) = out.first() {
+            steer::by_session(first, shards)?;
+        }
+        Ok(out.into_iter().map(Into::into).collect())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "sharded sockets need Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+mod steer {
+    use std::io;
+
+    use nix::sys::socket::{setsockopt, sockopt::AttachReusePortCbpf};
+    use socket2::Socket;
+
+    /// Offset of the session id in a data, control or compact header
+    /// (ADR 0001, `tresse_proto::peek_session_id`), big-endian.
+    const SESSION_ID_AT: u32 = 4;
+
+    // Classic BPF opcodes (linux/filter.h).
+    /// `BPF_LD | BPF_W | BPF_ABS` (0x00 | 0x00 | 0x20).
+    const LD_W_ABS: u16 = 0x20;
+    /// `BPF_ALU | BPF_MOD | BPF_K`.
+    const ALU_MOD_K: u16 = 0x04 | 0x90;
+    /// `BPF_RET | BPF_A`.
+    const RET_A: u16 = 0x06 | 0x10;
+
+    /// Attach to the socket's reuseport group a program returning
+    /// `session id % shards`. A datagram too short to hold an id ends the
+    /// program early: the kernel then picks by hash.
+    pub(super) fn by_session(socket: &Socket, shards: usize) -> io::Result<()> {
+        let n = u32::try_from(shards).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut prog = [
+            libc::sock_filter {
+                code: LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: SESSION_ID_AT,
+            },
+            libc::sock_filter {
+                code: ALU_MOD_K,
+                jt: 0,
+                jf: 0,
+                k: n,
+            },
+            libc::sock_filter {
+                code: RET_A,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+        ];
+        let fprog = libc::sock_fprog {
+            len: 3,
+            filter: prog.as_mut_ptr(),
+        };
+        setsockopt(socket, AttachReusePortCbpf, &fprog).map_err(io::Error::from)
+    }
+}
+
+fn open_udp(spec: &BindSpec, reuse_port: bool) -> io::Result<Socket> {
     let domain = Domain::for_address(spec.local);
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     if spec.local.is_ipv6() {
@@ -69,9 +161,15 @@ pub fn bind_udp(spec: &BindSpec) -> io::Result<tokio::net::UdpSocket> {
     if let Some(iface) = &spec.interface {
         bind_interface(&socket, iface, spec.local.is_ipv6())?;
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if reuse_port {
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = reuse_port;
     socket.set_nonblocking(true)?;
     socket.bind(&spec.local.into())?;
-    tokio::net::UdpSocket::from_std(socket.into())
+    Ok(socket)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -183,5 +281,38 @@ impl RecvBatch {
                     .unwrap_or_default();
                 slot.chunks(m.stride.max(1)).map(move |d| (m.addr, d))
             })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// Each session's datagrams reach the socket of index `id % shards`.
+    #[test]
+    fn sharded_sockets_are_steered_by_session_id() {
+        let shards = 4;
+        let sockets =
+            bind_udp_shards(&BindSpec::any("127.0.0.1:0".parse().unwrap()), shards).unwrap();
+        let to = sockets[0].local_addr().unwrap();
+        assert!(sockets.iter().all(|s| s.local_addr().unwrap() == to));
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for id in [1u32, 2, 3, 4, 5, 0x1234_5679, u32::MAX] {
+            let mut pkt = [0u8; 32];
+            pkt[4..8].copy_from_slice(&id.to_be_bytes());
+            sender.send_to(&pkt, to).unwrap();
+            let want = (id % 4) as usize;
+            let s = &sockets[want];
+            s.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            s.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 64];
+            let (n, _) = s
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("id {id}: {e}"));
+            assert_eq!(&buf[4..8], &id.to_be_bytes(), "id {id} on socket {want}");
+            assert_eq!(n, 32);
+        }
     }
 }

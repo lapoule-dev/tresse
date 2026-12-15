@@ -1234,6 +1234,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -2127,6 +2128,8 @@ dependencies = [
 name = "tresse-io"
 version = "0.0.0"
 dependencies = [
+ "libc",
+ "nix 0.31.4",
  "quinn-udp",
  "socket2",
  "tokio",

@@ -6,6 +6,8 @@
 #               ==vb0/vb1 (link B, 10.2.0.0/24)==
 #
 # Usage: tests/e2e/netns.sh <bin-dir> [null|wireguard]
+# Knobs: STRACE=1 (system call profile), SHARDS=N (PoP threads, 0: one per
+# core), TRESSE_TUN_OFFLOAD=0 and TRESSE_UDP_GSO=0 (offloads off).
 set -euo pipefail
 BIN="$(cd "$1" && pwd)"; CRYPTO="${2:-wireguard}"
 WORK="$(mktemp -d)"; NS="tc tp ti"
@@ -62,6 +64,7 @@ cat > "$WORK/pop.toml" <<TOML
 listen = "0.0.0.0:51820"
 private_key = "$(val "$POP_KEYS" private_key)"
 crypto = "$CRYPTO"
+shards = ${SHARDS:-0}
 [tun]
 name = "tresse0"
 address = "10.77.0.1"
