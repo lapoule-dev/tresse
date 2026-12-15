@@ -159,6 +159,7 @@ async fn client(env: &Env, crypto: CryptoChoice) -> (DriverHandle, MemPeer, Esta
             binding,
             PathMeta {
                 carrier: 208_001 + u32::from(path_id),
+                backup: false,
             },
         )
         .await

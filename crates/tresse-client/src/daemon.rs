@@ -273,7 +273,14 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
             learn: false,
         };
         handle
-            .add_path(p.id, binding, PathMeta { carrier: p.carrier })
+            .add_path(
+                p.id,
+                binding,
+                PathMeta {
+                    carrier: p.carrier,
+                    backup: p.metered,
+                },
+            )
             .await?
             .map_err(|e| io::Error::other(format!("path {}: {e:?}", p.id)))?;
     }
@@ -387,7 +394,14 @@ async fn add_bound(
     };
     // Carrier unknown: a phone's operator is not visible from here.
     match handle
-        .add_path(id, binding, PathMeta { carrier: 0 })
+        .add_path(
+            id,
+            binding,
+            PathMeta {
+                carrier: 0,
+                backup: false,
+            },
+        )
         .await?
     {
         Ok(()) => Ok(true),

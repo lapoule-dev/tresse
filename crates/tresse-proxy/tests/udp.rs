@@ -114,7 +114,14 @@ async fn setup(rules: ProxyRules, policy: EgressPolicy) -> Setup {
         learn: false,
     };
     client
-        .add_path(0, binding, PathMeta { carrier: 208_001 })
+        .add_path(
+            0,
+            binding,
+            PathMeta {
+                carrier: 208_001,
+                backup: false,
+            },
+        )
         .await
         .unwrap()
         .unwrap();

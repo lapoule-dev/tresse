@@ -158,7 +158,14 @@ impl World {
         );
         for (i, l) in links.iter().enumerate() {
             client
-                .add_path(now, i as u8, PathMeta { carrier: l.carrier })
+                .add_path(
+                    now,
+                    i as u8,
+                    PathMeta {
+                        carrier: l.carrier,
+                        backup: false,
+                    },
+                )
                 .unwrap();
         }
         Self {

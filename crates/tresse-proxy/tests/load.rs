@@ -117,7 +117,14 @@ async fn setup(client_cfg: UdpConfig, pop_cfg: UdpConfig) -> Setup {
         learn: false,
     };
     client
-        .add_path(0, binding, PathMeta { carrier: 208_001 })
+        .add_path(
+            0,
+            binding,
+            PathMeta {
+                carrier: 208_001,
+                backup: false,
+            },
+        )
         .await
         .unwrap()
         .unwrap();
