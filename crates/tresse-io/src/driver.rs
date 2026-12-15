@@ -901,6 +901,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             match e {
                 Event::PathAdded(id) => tracing::debug!(path = id, "path added"),
                 Event::Path(t) => tracing::info!(?t, "path transition"),
+                Event::PathAbandoned { path_id, code } => {
+                    tracing::info!(path = path_id, code, "path abandoned by the peer")
+                }
             }
         }
         // Paths changed, a pace released, losses declared: streams move.
@@ -965,7 +968,11 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     *slot = None;
                 }
             }
-            Command::RemovePath(path_id) => self.remove_path(path_id),
+            Command::RemovePath(path_id) => {
+                self.remove_path(path_id);
+                // Tell the peer at once (PATH_ABANDON, ADR 0015).
+                self.on_timer();
+            }
             Command::Stats(reply) => {
                 let _ = reply.send(self.snapshot());
             }

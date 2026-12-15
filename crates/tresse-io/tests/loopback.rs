@@ -392,6 +392,23 @@ async fn removed_path_closes_at_once_and_a_new_one_opens() {
     let st = s.client.stats().await.unwrap();
     let p0 = st.paths.iter().find(|p| p.path_id == 0).unwrap();
     assert_eq!(p0.state, PathState::Closed);
+    // The PoP is told with PATH_ABANDON on path 1 and closes path 0 too,
+    // without waiting for its silence detector (ADR 0015).
+    let told = timeout(Duration::from_secs(1), async {
+        loop {
+            let st = s.pop.stats().await.unwrap();
+            if st
+                .paths
+                .iter()
+                .any(|p| p.path_id == 0 && p.state == PathState::Closed)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(told.is_ok(), "the PoP did not close path 0");
     // Traffic goes on over path 1.
     s.client_dev.tx.send(packet(9000, 3)).await.unwrap();
     let got = timeout(Duration::from_secs(2), s.pop_dev.rx.recv())

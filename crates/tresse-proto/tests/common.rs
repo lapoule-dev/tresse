@@ -229,6 +229,16 @@ pub fn frame() -> impl Strategy<Value = OwnedFrame> {
                     signature,
                 }))
             }),
+        (any::<u8>(), any::<u16>())
+            .prop_map(|(path_id, code)| OwnedFrame::Fixed(Frame::PathAbandon { path_id, code })),
+        (any::<u8>(), any::<u8>(), any::<u32>()).prop_map(|(path_id, status, status_seq)| {
+            OwnedFrame::Fixed(Frame::PathPreference {
+                path_id,
+                status,
+                status_seq,
+            })
+        }),
+        any::<u8>().prop_map(|paths| OwnedFrame::Fixed(Frame::PathCredit { paths })),
         (0x80u8..=0xFF, bytes()).prop_map(|(t, b)| OwnedFrame::Unknown(t, b)),
     ]
 }
