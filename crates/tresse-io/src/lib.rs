@@ -1,0 +1,23 @@
+//! tresse platform I/O (BRIEF sections 3 and 8): everything the I/O-free core
+//! does not do.
+//!
+//! - [`socket`]: UDP sockets bound to one network interface, so each path
+//!   leaves through its own link whatever the routing table says.
+//! - [`device`]: where inner packets come from and go to: a TUN device, or an
+//!   in-memory device for tests and the bench.
+//! - [`driver`]: the event loop. It owns a [`tresse_core::Session`], a crypto
+//!   module and a classifier, feeds them datagrams, inner packets and time,
+//!   and carries out what they return.
+//!
+//! One driver is one session. The PoP runs one per device (PR 7).
+
+pub mod device;
+pub mod driver;
+pub mod socket;
+
+pub use device::{MemDevice, MemPeer, PacketDevice};
+pub use driver::{Command, Driver, DriverConfig, DriverHandle, PathBinding, PathInfo, Stats};
+pub use socket::{BindSpec, Interface, bind_udp};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use device::{TunSpec, open_tun};

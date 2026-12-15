@@ -1,0 +1,27 @@
+[package]
+name = "tresse-io"
+description = "tresse platform I/O: interface-bound UDP sockets, TUN, and the event loop driving the I/O-free core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresse-proto = { path = "../tresse-proto" }
+tresse-core = { path = "../tresse-core" }
+tresse-adapt = { path = "../tresse-adapt" }
+tresse-crypto = { path = "../tresse-crypto" }
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"] }
+socket2 = { version = "0.6", features = ["all"] }
+tracing = "0.1"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tun-rs = { version = "2", features = ["async_tokio"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
