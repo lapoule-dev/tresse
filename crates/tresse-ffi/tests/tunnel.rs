@@ -39,6 +39,13 @@ fn seq_of(p: &[u8]) -> u32 {
     u32::from_be_bytes(p[28..32].try_into().unwrap())
 }
 
+/// The loopback interface, by the name the platform gives it.
+const LOOPBACK: &str = if cfg!(target_vendor = "apple") {
+    "lo0"
+} else {
+    "lo"
+};
+
 type Written = Mutex<Vec<Vec<u8>>>;
 
 /// The shell's write callback: `ctx` is a `Written`.
@@ -136,7 +143,7 @@ id = 0
 pop = "{addr}"
 [[path]]
 id = 2
-interface = "lo"
+interface = "{LOOPBACK}"
 pop = "{addr}"
 "#,
         to_hex(&device_key.private),
@@ -198,7 +205,7 @@ pop = "{addr}"
         .unwrap();
     assert_eq!(seq_of(&p), 99);
     // The shell's network monitor: an interface goes away and comes back.
-    let lo = CString::new("lo").unwrap();
+    let lo = CString::new(LOOPBACK).unwrap();
     // SAFETY: a live handle and a valid string.
     unsafe { tresse_interface_changed(shell.0, lo.as_ptr(), false) };
     shell.wait_for("{\"id\":2,\"state\":\"Closed\"").await;
@@ -212,8 +219,10 @@ pop = "{addr}"
     let n = unsafe { tresse_config_json(config.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
     assert_eq!(
         std::str::from_utf8(&buf[..n]).unwrap(),
-        "{\"address\":\"10.77.0.2\",\"prefix\":24,\"mtu\":1380,\"dns\":[\"1.1.1.1\"],\
-         \"interfaces\":[\"lo\"],\"pop\":\"127.0.0.1\"}"
+        format!(
+            "{{\"address\":\"10.77.0.2\",\"prefix\":24,\"mtu\":1380,\"dns\":[\"1.1.1.1\"],\
+             \"interfaces\":[\"{LOOPBACK}\"],\"pop\":\"127.0.0.1\"}}"
+        )
     );
 
     let status = shell.status();
