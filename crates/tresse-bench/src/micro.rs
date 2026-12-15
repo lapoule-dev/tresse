@@ -70,10 +70,17 @@ impl Deliver for Sink {
     }
 }
 
+/// As the hosts run it, with a stash for reinjection (ADR 0013).
+type Host = Session<8, 1024, 32, Box<[u8]>>;
+
+fn stash() -> Box<[u8]> {
+    vec![0u8; tresse_core::HOST_STASH].into_boxed_slice()
+}
+
 /// Two sessions joined in memory: client sends, PoP receives and answers.
 struct Pair {
-    client: Box<Session>,
-    pop: Box<Session>,
+    client: Box<Host>,
+    pop: Box<Host>,
     now: Instant,
     to_pop: Wire,
     to_client: Wire,
@@ -86,25 +93,31 @@ impl Pair {
         let k1 = MacKey([1; 16]);
         let k2 = MacKey([2; 16]);
         let now = Instant::from_micros(10_000_000);
-        let mut client = Box::new(Session::new(
-            Role::Initiator,
-            7,
-            SessionKeys {
-                tx: k1.clone(),
-                rx: k2.clone(),
-            },
-            [3; 16],
-            PathConfig::default(),
-            session.clone(),
-        ));
-        let pop = Box::new(Session::new(
-            Role::Responder,
-            7,
-            SessionKeys { tx: k2, rx: k1 },
-            [4; 16],
-            PathConfig::default(),
-            session,
-        ));
+        let mut client = Box::new(
+            Session::new(
+                Role::Initiator,
+                7,
+                SessionKeys {
+                    tx: k1.clone(),
+                    rx: k2.clone(),
+                },
+                [3; 16],
+                PathConfig::default(),
+                session.clone(),
+            )
+            .with_stash(stash()),
+        );
+        let pop = Box::new(
+            Session::new(
+                Role::Responder,
+                7,
+                SessionKeys { tx: k2, rx: k1 },
+                [4; 16],
+                PathConfig::default(),
+                session,
+            )
+            .with_stash(stash()),
+        );
         for id in 0..paths {
             let _ = client.add_path(
                 now,

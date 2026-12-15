@@ -39,13 +39,14 @@ pub mod ring;
 pub mod rng;
 pub mod rtt;
 pub mod session;
+pub mod stash;
 pub mod time;
 
 pub use config::PathConfig;
 pub use packet::{Authenticated, Dropped, authenticate};
 pub use path::{Need, Outcome, Path, PathError, PathState, Role, RxVerdict, Transition};
 pub use session::{
-    Deliver, Delivery, Event, PathMeta, SendReport, Session, SessionConfig, SessionError,
-    SessionKeys, Transmit,
+    Deliver, Delivery, Event, HOST_STASH, PathMeta, SendReport, Session, SessionConfig,
+    SessionError, SessionKeys, Transmit,
 };
 pub use time::Instant;

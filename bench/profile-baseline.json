@@ -1,7 +1,7 @@
 {
-  "core/bulk-1400-1path": 2615,
-  "core/bulk-1400-2paths": 2686,
-  "core/rt-160-dup": 4898,
+  "core/bulk-1400-1path": 3012,
+  "core/bulk-1400-2paths": 3092,
+  "core/rt-160-dup": 5266,
   "adapt/classify-1400": 376,
   "crypto/wireguard-1400": 18372
 }
