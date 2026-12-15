@@ -60,7 +60,15 @@ Run of commit dc7689a (stream window 512 KiB):
 - **Aggregation: not met.** 28.8 Mbit/s is under the best single link
   (30). The likely cause is the stream window: 512 KiB against a
   bandwidth-delay product of about 45 Mbit/s × 150 ms (delay plus netem
-  queues) ≈ 840 KB. The window is raised to 2 MiB; measured below.
+  queues) ≈ 840 KB. The window is raised to 2 MiB.
+- **First run with 2 MiB: worse.** `cap` 25.9 Mbit/s and `loss-both`
+  26.0; `loss-ramp` 19.1, ending at 0. CI also failed: a stream test
+  timed out on arm and the end-to-end download failed. The cause was
+  not the window itself. The deeper queue held a path's delay at the
+  shift threshold, and the path then flapped in and out of service until
+  the stream stalled (`docs/reports/streams.md`, "Flapping at the delay
+  threshold"). That is fixed; the 2 MiB window is measured again on the
+  next run, and goes back to 512 KiB if it is still worse.
 - **Cut under load:** 16.5 against 12.1 Mbit/s, with one empty second
   after the cut (the in-flight data of the dead path is repaired on B).
   The interactive probe crossed the cut with a 43 ms perceived outage.
