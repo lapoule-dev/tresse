@@ -311,6 +311,11 @@ pub struct Session<
     generations: [u32; 256],
     /// Highest number of open paths the peer accepts (`PATH_CREDIT`).
     peer_credit: Option<u8>,
+    /// Some path is kept for backup, by either end: the scheduler checks
+    /// the backup rules only then.
+    has_backup: bool,
+    /// Some `PATH_ABANDON` or `PATH_PREFERENCE` may be due.
+    announcing: bool,
 }
 
 impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Session<P, H, R, S> {
@@ -348,6 +353,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             reinjected: 0,
             generations: [0; 256],
             peer_credit: None,
+            has_backup: false,
+            announcing: false,
         }
     }
 
@@ -458,6 +465,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
         self.flows.unpin_path(path_id);
         self.events.push(Some(Event::PathAdded(path_id)));
+        self.announcing |= meta.backup;
+        self.note_backups();
         Ok(())
     }
 
@@ -473,6 +482,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
         self.flows.unpin_path(id);
         self.events.push(Some(Event::PathRetired(id)));
+        self.note_backups();
     }
 
     /// Delay before an abandoned path is retired: 3 × the largest smoothed
@@ -539,6 +549,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         if let Some(Some(s)) = self.paths.get_mut(i) {
             s.retire_at = Some(at);
         }
+        self.announcing = true;
         self.note(t);
         Ok(())
     }
@@ -554,6 +565,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             }
             s.meta = meta;
         }
+        self.announcing = true;
+        self.note_backups();
         Ok(())
     }
 
@@ -582,6 +595,11 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .saturating_add(loss.saturating_mul(4))
     }
 
+    /// Recompute [`Session::has_backup`] after a change of preference.
+    fn note_backups(&mut self) {
+        self.has_backup = self.paths.iter().flatten().any(Slot::backup);
+    }
+
     /// Whether an available path (not kept for backup) can carry `class`.
     fn available_in_service(&self, class: Class) -> bool {
         self.paths
@@ -593,13 +611,14 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// Whether `s` may carry `class` now: fit for it, and not kept for
     /// backup while an available path can carry it (ADR 0015).
     fn in_service(&self, s: &Slot<H, R>, class: Class) -> bool {
-        s.path.usable_for(class) && (!s.backup() || !self.available_in_service(class))
+        s.path.usable_for(class)
+            && (!self.has_backup || !s.backup() || !self.available_in_service(class))
     }
 
     /// Whether `s` may carry `bytes` of probe or shadow copy at `now`: a
     /// backup path only within its budget while an available path works.
     fn may_probe(&self, now: Instant, s: &Slot<H, R>, bytes: usize) -> bool {
-        if !s.backup() || !self.available_in_service(Class::Bulk) {
+        if !self.has_backup || !s.backup() || !self.available_in_service(Class::Bulk) {
             return true;
         }
         let used = match s.pref.budget_since {
@@ -649,6 +668,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// A backup path for an interactive duplicate, when fewer than two
     /// available paths are in service (ADR 0015).
     fn backup_duplicate(&self, first: u8) -> Option<u8> {
+        if !self.has_backup {
+            return None;
+        }
         let available = self
             .paths
             .iter()
@@ -912,6 +934,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         // Data on a backup path while an available one works counts against
         // its probe budget.
         let charge = kind == PacketKind::Data
+            && self.has_backup
             && self
                 .paths
                 .get(i)
@@ -1523,6 +1546,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                         // Unknown statuses are taken as available.
                         s.pref.peer_backup = status == 1;
                         self.flows.unpin_path(path_id);
+                        self.note_backups();
                     }
                 }
             }
@@ -1548,6 +1572,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             self.events
                 .push(Some(Event::PathAbandoned { path_id, code }));
         }
+        self.announcing = true;
         self.note(t);
     }
 
@@ -1566,6 +1591,20 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// a preference also goes on the path it names, whose first packet
     /// opens it at the peer.
     fn flush_announcements(&mut self, now: Instant, tx: &mut impl Transmit) {
+        if !self.announcing {
+            return;
+        }
+        let pending = self.paths.iter().flatten().any(|s| {
+            s.pref.sends > 0
+                || matches!(
+                    s.abandon,
+                    Abandon::Telling { .. } | Abandon::ByPeer { answer: true }
+                )
+        });
+        if !pending {
+            self.announcing = false;
+            return;
+        }
         let Some(first) = self.best(Class::Ctrl, None, None) else {
             return;
         };
@@ -1682,6 +1721,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// Next instant a `PATH_ABANDON` or `PATH_PREFERENCE` is due, if a
     /// path can carry it.
     fn announce_timeout(&self, now: Instant) -> Option<Instant> {
+        if !self.announcing {
+            return None;
+        }
         self.best(Class::Ctrl, None, None)?;
         self.paths
             .iter()
