@@ -184,6 +184,9 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
 
     // Activity, for the feedback cadence.
     last_data: Option<Instant>,
+    /// Latest instant the session carried data on any path: a standby path
+    /// carries none itself, yet must probe fast while the session needs it.
+    session_data: Option<Instant>,
     active_since: Instant,
 
     // Transmit side.
@@ -273,6 +276,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             rx_bytes_unvalidated: 0,
             tx_bytes_unvalidated: 0,
             last_data: None,
+            session_data: None,
             active_since: now,
             next_seq: 0,
             sent: Ring::default(),
@@ -1103,11 +1107,34 @@ impl<const H: usize, const R: usize> Path<H, R> {
     }
 
     fn status_interval(&self, now: Instant) -> Duration {
-        match (self.state, self.is_active(now)) {
-            (_, false) => self.cfg.idle_feedback_interval,
-            (PathState::Standby, true) => self.cfg.probe_interval,
-            (_, true) => self.cfg.feedback_interval,
+        if self.state == PathState::Standby {
+            return if self.session_busy(now) {
+                self.cfg.probe_interval
+            } else {
+                self.cfg.idle_feedback_interval
+            };
         }
+        if self.is_active(now) {
+            self.cfg.feedback_interval
+        } else {
+            self.cfg.idle_feedback_interval
+        }
+    }
+
+    fn session_busy(&self, now: Instant) -> bool {
+        self.session_data
+            .is_some_and(|t| now.saturating_since(t) <= self.cfg.active_window)
+    }
+
+    /// The session sent or received data, on whatever path. A standby path
+    /// then probes every `probe_interval` rather than at the idle cadence:
+    /// when every path in service fails, the one that comes back first is
+    /// found within that interval, not a second later.
+    pub fn note_session_data(&mut self, now: Instant) {
+        if self.state == PathState::Standby && !self.session_busy(now) {
+            self.next_status = self.next_status.min(now + self.cfg.probe_interval);
+        }
+        self.session_data = Some(now);
     }
 
     /// Next instant at which [`Path::on_timeout`] or [`Path::poll_transmit`]

@@ -184,6 +184,8 @@ pub struct Session<const P: usize = 8, const H: usize = 1024, const R: usize = 3
     /// Until then, suspect paths keep what they carried: some path just
     /// came back after a silence of all of them.
     regroup_until: Option<Instant>,
+    /// Latest instant the paths were told the session carries data.
+    data_noted: Option<Instant>,
 }
 
 impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
@@ -215,6 +217,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             last_entry: None,
             all_down: false,
             regroup_until: None,
+            data_noted: None,
         }
     }
 
@@ -563,6 +566,9 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         let Ok(path_seq) = recorded else {
             return false;
         };
+        if kind == PacketKind::Data {
+            self.note_data(now);
+        }
         let header = Header {
             kind,
             flags,
@@ -809,6 +815,21 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             .find_map(|s| s.path.poll_outcome())
     }
 
+    /// Tell the paths that the session carries data (see
+    /// `Path::note_session_data`), at most once a millisecond.
+    fn note_data(&mut self, now: Instant) {
+        if self
+            .data_noted
+            .is_some_and(|t| now.saturating_since(t) < Duration::from_millis(1))
+        {
+            return;
+        }
+        self.data_noted = Some(now);
+        for s in self.paths.iter_mut().flatten() {
+            s.path.note_session_data(now);
+        }
+    }
+
     /// A suspect path keeps what it carried in case it was only a pause
     /// (`Path::give_back`): once another path can carry bulk, waiting is no
     /// longer the cheaper choice, and it is given back to be sent there.
@@ -933,6 +954,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             }
         };
         if self.dedup.first_time(global_seq) {
+            self.note_data(now);
             deliver.deliver(Delivery {
                 path_id,
                 class,
