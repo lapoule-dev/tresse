@@ -67,8 +67,17 @@ Run of commit dc7689a (stream window 512 KiB):
   not the window itself. The deeper queue held a path's delay at the
   shift threshold, and the path then flapped in and out of service until
   the stream stalled (`docs/reports/streams.md`, "Flapping at the delay
-  threshold"). That is fixed; the 2 MiB window is measured again on the
-  next run, and goes back to 512 KiB if it is still worse.
+  threshold"). That is fixed.
+- **Second run with 2 MiB, flapping fixed (commit a9d4fa7): still lower.**
+  `cap` 26.6, `cap-cut-a` 18.9, `loss-both` 32.5, `loss-ramp` 29.8 Mbit/s,
+  against 28.8, 16.5, 34.1 and 31.5 with 512 KiB. Only the cut gains. The
+  end-to-end proxy test also kept failing on CI runners (never in 30 local
+  runs, one CPU included). Both paths went suspect on a silence of about
+  50 ms and came back within a millisecond, again and again, and the
+  transfer stopped. The window goes back to 512 KiB.
+- **Aggregation stays not met** (28.8 against 30 Mbit/s). The window is not
+  the lever; next to examine is the split between paths under a capped
+  queue, and the silence threshold (60 ms) on slow, loaded hosts.
 - **Cut under load:** 16.5 against 12.1 Mbit/s, with one empty second
   after the cut (the in-flight data of the dead path is repaired on B).
   The interactive probe crossed the cut with a 43 ms perceived outage.
