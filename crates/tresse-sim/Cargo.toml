@@ -1,0 +1,19 @@
+[package]
+name = "tresse-sim"
+description = "tresse simulator: relay engines on seeded links in simulated time, so quality is tested to the packet and every run replays (ADR 0020)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresse-proto = { path = "../tresse-proto" }
+tresse-core = { path = "../tresse-core" }
+tresse-adapt = { path = "../tresse-adapt" }
+tresse-crypto = { path = "../tresse-crypto" }
+tresse-relay = { path = "../tresse-relay" }
+
+[lints]
+workspace = true
