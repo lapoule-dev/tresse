@@ -1,0 +1,19 @@
+[package]
+name = "tresse-relay"
+description = "tresse relay engine: the session, the crypto module, forward error correction and relayed datagrams, without I/O, threads or clock."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresse-proto = { path = "../tresse-proto" }
+tresse-core = { path = "../tresse-core" }
+tresse-adapt = { path = "../tresse-adapt" }
+tresse-crypto = { path = "../tresse-crypto" }
+tracing = "0.1"
+
+[lints]
+workspace = true
