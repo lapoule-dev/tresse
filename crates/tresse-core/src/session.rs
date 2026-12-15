@@ -21,7 +21,8 @@
 use core::time::Duration;
 
 use tresse_proto::frame::{Frame, Frames, abandon, encode_all};
-use tresse_proto::mac::{MacKey, seal};
+use tresse_proto::mac::{MacKey, path_key, seal};
+use tresse_proto::peek_path_id;
 use tresse_proto::{
     COMPACT_HEADER_LEN, Class, CompactHeader, Flags, Frag, HEADER_LEN, Header, PacketKind,
     PayloadType, seq,
@@ -77,6 +78,9 @@ pub struct SessionConfig {
     /// shadow copies while an available path is in service (ADR 0015), so
     /// re-evaluation does not spend a metered allowance.
     pub backup_probe_bytes: u32,
+    /// An abandoned path is retired after 3 × the largest smoothed RTT of
+    /// the session without news of it, and never sooner than this.
+    pub retire_min: Duration,
 }
 
 impl Default for SessionConfig {
@@ -89,6 +93,7 @@ impl Default for SessionConfig {
             regroup: Duration::from_millis(10),
             reinject_max_age: Duration::from_millis(250),
             backup_probe_bytes: 64 * 1024,
+            retire_min: Duration::from_secs(1),
         }
     }
 }
@@ -135,6 +140,9 @@ pub enum Event {
         path_id: u8,
         code: u16,
     },
+    /// A closed path's slot was freed; its id can be used again, under a
+    /// new generation (ADR 0015).
+    PathRetired(u8),
 }
 
 /// Times a `PATH_ABANDON` is sent without an answer before giving up.
@@ -216,6 +224,15 @@ struct Slot<const H: usize, const R: usize> {
     meta: PathMeta,
     abandon: Abandon,
     pref: Preference,
+    /// Generation of the path id this slot uses, and the header keys
+    /// derived for it (ADR 0015).
+    generation: u32,
+    tx: MacKey,
+    rx: MacKey,
+    /// Once abandoned: when the slot is freed if nothing more is heard.
+    retire_at: Option<Instant>,
+    /// Our `PATH_CREDIT` went out with this path.
+    credit_sent: bool,
 }
 
 /// Backup status of a path, ours and the peer's (ADR 0015, point 2).
@@ -289,6 +306,11 @@ pub struct Session<
     reinject: Ring<u32, H>,
     /// Payloads sent again on another path after theirs failed.
     reinjected: u64,
+    /// Generation of each path id: bumped each time a slot using the id
+    /// is freed (ADR 0015).
+    generations: [u32; 256],
+    /// Highest number of open paths the peer accepts (`PATH_CREDIT`).
+    peer_credit: Option<u8>,
 }
 
 impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Session<P, H, R, S> {
@@ -324,6 +346,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             stash: Stash::new(S::default()),
             reinject: Ring::default(),
             reinjected: 0,
+            generations: [0; 256],
+            peer_credit: None,
         }
     }
 
@@ -373,29 +397,49 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         path_id: u8,
         meta: PathMeta,
     ) -> Result<(), SessionError> {
+        let closed = |s: &Option<Slot<H, R>>| {
+            s.as_ref()
+                .is_some_and(|s| s.path.state() == PathState::Closed)
+        };
         if let Some(i) = self.slot_index(path_id) {
-            let closed = self
-                .paths
-                .get(i)
-                .and_then(|s| s.as_ref())
-                .is_some_and(|s| s.path.state() == PathState::Closed);
-            if !closed {
+            let slot = self.paths.get(i).and_then(|s| s.as_ref());
+            // An abandoned id is used again only once retired: a late
+            // PATH_ABANDON naming it would close the new opening.
+            if !self.paths.get(i).is_some_and(closed) || slot.is_some_and(|s| s.retire_at.is_some())
+            {
                 return Err(SessionError::PathExists);
             }
-            if let Some(s) = self.paths.get_mut(i) {
-                *s = None;
+            // Closed without telling (silence): free it now. The new
+            // opening uses the next generation, which the peer recognises
+            // from its first packet.
+            self.free_slot(i);
+        }
+        if let Some(credit) = self.peer_credit {
+            let open = self
+                .paths
+                .iter()
+                .filter(|s| s.is_some() && !closed(s))
+                .count();
+            if open >= usize::from(credit) {
+                return Err(SessionError::Full);
             }
         }
         let free = self
             .paths
             .iter()
-            .position(|s| {
-                s.as_ref()
-                    .is_none_or(|s| s.path.state() == PathState::Closed)
-            })
+            .position(Option::is_none)
+            .or_else(|| self.paths.iter().position(closed))
             .ok_or(SessionError::Full)?;
+        self.free_slot(free);
+        let generation = self
+            .generations
+            .get(usize::from(path_id))
+            .copied()
+            .unwrap_or(0);
         let challenge = self.rng.bytes8();
         let path = Path::new(path_id, self.role, self.path_cfg.clone(), now, challenge);
+        let tx = path_key(&self.keys.tx, path_id, generation);
+        let rx = path_key(&self.keys.rx, path_id, generation);
         if let Some(s) = self.paths.get_mut(free) {
             *s = Some(Slot {
                 path,
@@ -405,11 +449,60 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     sends: if meta.backup { PREFERENCE_SENDS } else { 0 },
                     ..Preference::default()
                 },
+                generation,
+                tx,
+                rx,
+                retire_at: None,
+                credit_sent: false,
             });
         }
         self.flows.unpin_path(path_id);
         self.events.push(Some(Event::PathAdded(path_id)));
         Ok(())
+    }
+
+    /// Free a slot, if used: its path id moves to the next generation, so
+    /// nothing sent under the old one is accepted again (ADR 0015).
+    fn free_slot(&mut self, i: usize) {
+        let Some(slot) = self.paths.get_mut(i).and_then(Option::take) else {
+            return;
+        };
+        let id = slot.path.id();
+        if let Some(g) = self.generations.get_mut(usize::from(id)) {
+            *g = slot.generation.wrapping_add(1);
+        }
+        self.flows.unpin_path(id);
+        self.events.push(Some(Event::PathRetired(id)));
+    }
+
+    /// Delay before an abandoned path is retired: 3 × the largest smoothed
+    /// RTT of the paths in use, at least `retire_min`.
+    fn retire_delay(&self) -> Duration {
+        let largest = self
+            .paths
+            .iter()
+            .flatten()
+            .filter(|s| s.path.state() != PathState::Closed)
+            .map(|s| s.path.rtt().srtt())
+            .max()
+            .unwrap_or(Duration::ZERO);
+        (largest * 3).max(self.cfg.retire_min)
+    }
+
+    /// Free the abandoned paths nothing was heard of for one retirement
+    /// delay, once the peer was told.
+    fn retire(&mut self, now: Instant) {
+        for i in 0..P {
+            let due = self.paths.get(i).and_then(|s| s.as_ref()).is_some_and(|s| {
+                // Outcomes of its tagged payloads are polled first.
+                !matches!(s.abandon, Abandon::Telling { .. })
+                    && s.retire_at.is_some_and(|t| t <= now)
+                    && !s.path.has_outcomes()
+            });
+            if due {
+                self.free_slot(i);
+            }
+        }
     }
 
     /// Close a path at once: its interface went away. Its flows move at
@@ -442,6 +535,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             }
             _ => None,
         };
+        let at = now + self.retire_delay();
+        if let Some(Some(s)) = self.paths.get_mut(i) {
+            s.retire_at = Some(at);
+        }
         self.note(t);
         Ok(())
     }
@@ -892,7 +989,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let Some(datagram) = out.get_mut(..total) else {
             return false;
         };
-        if seal(&self.keys.tx, datagram).is_err() {
+        let Some(Some(slot)) = self.paths.get(i) else {
+            return false;
+        };
+        if seal(&slot.tx, datagram).is_err() {
             return false;
         }
         tx.transmit(path_id, datagram);
@@ -1241,6 +1341,18 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             if len == 0 {
                 continue;
             }
+            // Once per path: how many paths this end accepts (ADR 0015).
+            if !slot.credit_sent {
+                let credit = Frame::PathCredit {
+                    paths: u8::try_from(P).unwrap_or(u8::MAX),
+                };
+                if let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN)
+                    && let Ok(n) = encode_all(&[credit], dst)
+                {
+                    len += n;
+                    slot.credit_sent = true;
+                }
+            }
             let global_seq = self.global_seq;
             self.global_seq = self.global_seq.wrapping_add(1);
             self.emit(
@@ -1271,11 +1383,40 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         deliver: &mut impl Deliver,
     ) -> Result<u8, Dropped> {
         self.enter(now);
-        let pkt = authenticate(&self.keys.rx, bytes)?;
+        // The header key depends on the path and the generation of its id
+        // (ADR 0015).
+        let path_id = peek_path_id(bytes).map_err(Dropped::Malformed)?;
+        let current = self.slot_index(path_id);
+        let (generation, key) = match current
+            .and_then(|i| self.paths.get(i))
+            .and_then(|s| s.as_ref())
+        {
+            Some(s) => (s.generation, s.rx.clone()),
+            None => {
+                let g = self
+                    .generations
+                    .get(usize::from(path_id))
+                    .copied()
+                    .unwrap_or(0);
+                (g, path_key(&self.keys.rx, path_id, g))
+            }
+        };
+        let (pkt, reopened) = match authenticate(&key, bytes) {
+            Ok(p) => (p, false),
+            // The peer opened the id again under the next generation
+            // before this end retired it.
+            Err(Dropped::BadMac) if self.role == Role::Responder && current.is_some() => {
+                let next = path_key(&self.keys.rx, path_id, generation.wrapping_add(1));
+                (authenticate(&next, bytes)?, true)
+            }
+            Err(e) => return Err(e),
+        };
         if pkt.session_id() != self.id {
             return Err(Dropped::BadMac);
         }
-        let path_id = pkt.path_id();
+        if reopened && let Some(i) = current {
+            self.free_slot(i);
+        }
         if self.slot_index(path_id).is_none() {
             if self.role != Role::Responder {
                 return Err(Dropped::BadMac);
@@ -1290,6 +1431,13 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             return Err(Dropped::BadMac);
         };
         let (verdict, t) = slot.path.on_packet(now, &pkt);
+        if verdict == RxVerdict::Closed && slot.retire_at.is_some() {
+            // Still news of an abandoned path: its retirement waits.
+            let at = now + self.retire_delay();
+            if let Some(Some(s)) = self.paths.get_mut(i) {
+                s.retire_at = Some(at);
+            }
+        }
         self.note(t);
         match verdict {
             RxVerdict::Accept { .. } => {}
@@ -1356,6 +1504,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 self.note(t);
             }
             Frame::PathAbandon { path_id, code } => self.on_abandon(now, path_id, code),
+            Frame::PathCredit { paths } => self.peer_credit = Some(paths),
             Frame::PathPreference {
                 path_id,
                 status,
@@ -1384,9 +1533,12 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// The peer closed `path_id`. Close it here too and answer, so the
     /// peer stops telling; an answer to our own `PATH_ABANDON` ends ours.
     fn on_abandon(&mut self, now: Instant, path_id: u8, code: u16) {
+        let at = now + self.retire_delay();
         let Some(Some(s)) = self.slot_index(path_id).and_then(|i| self.paths.get_mut(i)) else {
             return;
         };
+        // Still news of the path: its retirement waits.
+        s.retire_at = Some(at);
         let t = s.path.close(now);
         s.abandon = match s.abandon {
             Abandon::Telling { .. } | Abandon::Told if t.is_none() => Abandon::Told,
@@ -1516,6 +1668,17 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
     }
 
+    /// Next retirement of an abandoned path, once its peer was told and its
+    /// outcomes polled.
+    fn retire_timeout(&self) -> Option<Instant> {
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| !matches!(s.abandon, Abandon::Telling { .. }) && !s.path.has_outcomes())
+            .filter_map(|s| s.retire_at)
+            .min()
+    }
+
     /// Next instant a `PATH_ABANDON` or `PATH_PREFERENCE` is due, if a
     /// path can carry it.
     fn announce_timeout(&self, now: Instant) -> Option<Instant> {
@@ -1578,12 +1741,14 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .chain(paced)
             .chain(self.regroup_until.filter(|&t| t > now))
             .chain(self.announce_timeout(now))
+            .chain(self.retire_timeout())
             .min()
     }
 
     /// Let time pass: update path states and send due control frames.
     pub fn on_timeout(&mut self, now: Instant, tx: &mut impl Transmit) {
         self.enter(now);
+        self.retire(now);
         self.tagged_waiting = false;
         for i in 0..P {
             let t = self

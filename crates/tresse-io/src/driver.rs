@@ -904,6 +904,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 Event::PathAbandoned { path_id, code } => {
                     tracing::info!(path = path_id, code, "path abandoned by the peer")
                 }
+                Event::PathRetired(id) => tracing::debug!(path = id, "path retired"),
             }
         }
         // Paths changed, a pace released, losses declared: streams move.
