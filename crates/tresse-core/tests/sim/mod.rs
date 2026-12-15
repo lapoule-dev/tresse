@@ -124,6 +124,8 @@ pub struct World {
     pub paused: [Option<(Instant, bool)>; 2],
     /// Datagrams dropped by a full bottleneck queue.
     pub tail_drops: u64,
+    /// The same per direction: towards the PoP, towards the client.
+    pub tail_drops_dir: [u64; 2],
     /// When set, every datagram sent towards the PoP is copied here, with
     /// its path (an observer on the links).
     pub capture: Option<Vec<(u8, Vec<u8>)>>,
@@ -193,6 +195,7 @@ impl World {
             taken: [0, 0],
             paused: [None, None],
             tail_drops: 0,
+            tail_drops_dir: [0; 2],
             capture: None,
             link_of: (0..=u8::MAX).collect(),
         }
@@ -242,6 +245,7 @@ impl World {
                 queued = start - self.now;
                 if queued > link.buffer {
                     self.tail_drops += 1;
+                    self.tail_drops_dir[dir] += 1;
                     continue; // tail drop
                 }
                 self.busy_until[i][dir] = start + Duration::from_micros(tx_us);
@@ -260,6 +264,12 @@ impl World {
                 bytes,
             ));
         }
+    }
+
+    /// Start the losses and jitter draws from `seed` instead of 0: the same
+    /// scenario on another draw.
+    pub fn seed(&mut self, seed: u64) {
+        self.loss_counter = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 
     /// Send a client payload of `class`; the payload carries a sequence number.
