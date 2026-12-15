@@ -59,7 +59,7 @@ const OUTBOX_HEADROOM: usize = 16;
 const GSO_SEGMENTS: usize = 32;
 /// Socket reads handled per wake-up, each of up to [`crate::RECV_BATCH`]
 /// datagrams.
-const RECV_ROUNDS: usize = 2;
+const RECV_ROUNDS: usize = 1;
 /// Deliveries one datagram may produce (one, in practice).
 const INBOX_ITEMS: usize = 8;
 /// Relayed datagrams queued each way: past this they are dropped, as a

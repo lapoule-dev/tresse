@@ -44,6 +44,25 @@ pub trait PacketDevice: Send + Sync + 'static {
     }
 }
 
+/// A shared device is a device (the shards of a PoP share one in tests).
+impl<D: PacketDevice> PacketDevice for std::sync::Arc<D> {
+    fn recv(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        (**self).recv(buf)
+    }
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        (**self).send(packet)
+    }
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        (**self).try_recv(buf)
+    }
+    fn send_many(
+        &self,
+        packets: &mut Vec<Vec<u8>>,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        (**self).send_many(packets)
+    }
+}
+
 /// In-memory device: the driver side. Bounded both ways.
 #[derive(Debug)]
 pub struct MemDevice {
@@ -131,8 +150,7 @@ mod tun {
         offload: offload::State,
     }
 
-    /// Create the interface and bring it up. Needs `CAP_NET_ADMIN` on Linux.
-    pub fn open_tun(spec: &TunSpec) -> io::Result<Tun> {
+    fn builder(spec: &TunSpec) -> tun_rs::DeviceBuilder {
         let mut b = tun_rs::DeviceBuilder::new()
             .ipv4(spec.ipv4.0, spec.ipv4.1, None)
             .mtu(spec.mtu);
@@ -146,12 +164,58 @@ mod tun {
         {
             b = b.offload(offload::wanted());
         }
-        let dev = b.build_async()?;
-        Ok(Tun {
-            #[cfg(target_os = "linux")]
-            offload: offload::State::new(&dev),
-            dev,
-        })
+        b
+    }
+
+    /// Create the interface and bring it up. Needs `CAP_NET_ADMIN` on Linux.
+    pub fn open_tun(spec: &TunSpec) -> io::Result<Tun> {
+        Tun::new(builder(spec).build_async()?)
+    }
+
+    /// One queue of a TUN interface, not tied to an async runtime yet:
+    /// [`TunQueue::into_tun`] it inside the runtime that reads it, so its
+    /// wake-ups stay on that thread.
+    pub struct TunQueue(tun_rs::SyncDevice);
+
+    impl std::fmt::Debug for TunQueue {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TunQueue").finish_non_exhaustive()
+        }
+    }
+
+    impl TunQueue {
+        /// Register the queue with the current runtime.
+        pub fn into_tun(self) -> io::Result<Tun> {
+            Tun::new(tun_rs::AsyncDevice::new(self.0)?)
+        }
+    }
+
+    /// Create the interface with `queues` queues (Linux multiqueue TUN; one
+    /// elsewhere). The kernel sends the packets of a flow to the queue its
+    /// last packet was written on, so a flow's replies come back to the
+    /// thread that serves it.
+    pub fn open_tun_queues(spec: &TunSpec, queues: usize) -> io::Result<Vec<TunQueue>> {
+        let queues = queues.max(1);
+        #[cfg(target_os = "linux")]
+        let b = builder(spec).multi_queue(queues > 1);
+        #[cfg(not(target_os = "linux"))]
+        let b = {
+            if queues > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "multiqueue TUN needs Linux",
+                ));
+            }
+            builder(spec)
+        };
+        let first = b.build_sync()?;
+        let mut out = Vec::with_capacity(queues);
+        #[cfg(target_os = "linux")]
+        for _ in 1..queues {
+            out.push(TunQueue(first.try_clone()?));
+        }
+        out.insert(0, TunQueue(first));
+        Ok(out)
     }
 
     impl std::fmt::Debug for Tun {
@@ -163,6 +227,14 @@ mod tun {
     }
 
     impl Tun {
+        fn new(dev: tun_rs::AsyncDevice) -> io::Result<Self> {
+            Ok(Self {
+                #[cfg(target_os = "linux")]
+                offload: offload::State::new(&dev),
+                dev,
+            })
+        }
+
         /// Name of the interface.
         pub fn name(&self) -> io::Result<String> {
             self.dev.name()
@@ -379,4 +451,4 @@ mod tun {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use tun::{Tun, TunSpec, open_tun};
+pub use tun::{Tun, TunQueue, TunSpec, open_tun, open_tun_queues};
