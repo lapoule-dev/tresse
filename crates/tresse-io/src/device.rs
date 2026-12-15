@@ -18,6 +18,30 @@ pub trait PacketDevice: Send + Sync + 'static {
     fn try_recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
         Err(io::ErrorKind::WouldBlock.into())
     }
+    /// Send every packet of `packets`, draining it; returns how many were
+    /// accepted. A device that can coalesce them (TUN with offload) writes
+    /// them in fewer, larger writes; the default sends one at a time.
+    fn send_many(
+        &self,
+        packets: &mut Vec<Vec<u8>>,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            let mut sent = 0;
+            let mut first_err = None;
+            for p in packets.drain(..) {
+                match self.send(&p).await {
+                    Ok(_) => sent += 1,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            match first_err {
+                Some(e) if sent == 0 => Err(e),
+                _ => Ok(sent),
+            }
+        }
+    }
 }
 
 /// In-memory device: the driver side. Bounded both ways.
@@ -96,8 +120,19 @@ mod tun {
         pub mtu: u16,
     }
 
+    /// A TUN interface. On Linux it is opened with offload (ADR 0019): the
+    /// kernel hands over TCP and UDP super-packets of up to 64 KiB, split
+    /// here into packets of the tunnel's MTU, and packets written in a batch
+    /// are coalesced back into super-packets. One read or write then moves
+    /// tens of packets, and the kernel's stack is crossed once for them.
+    pub struct Tun {
+        dev: tun_rs::AsyncDevice,
+        #[cfg(target_os = "linux")]
+        offload: offload::State,
+    }
+
     /// Create the interface and bring it up. Needs `CAP_NET_ADMIN` on Linux.
-    pub fn open_tun(spec: &TunSpec) -> io::Result<tun_rs::AsyncDevice> {
+    pub fn open_tun(spec: &TunSpec) -> io::Result<Tun> {
         let mut b = tun_rs::DeviceBuilder::new()
             .ipv4(spec.ipv4.0, spec.ipv4.1, None)
             .mtu(spec.mtu);
@@ -107,21 +142,238 @@ mod tun {
         if let Some(name) = &spec.name {
             b = b.name(name.clone());
         }
-        b.build_async()
+        #[cfg(target_os = "linux")]
+        {
+            b = b.offload(offload::wanted());
+        }
+        let dev = b.build_async()?;
+        Ok(Tun {
+            #[cfg(target_os = "linux")]
+            offload: offload::State::new(&dev),
+            dev,
+        })
     }
 
-    impl PacketDevice for tun_rs::AsyncDevice {
+    impl std::fmt::Debug for Tun {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Tun")
+                .field("offload", &self.offload())
+                .finish()
+        }
+    }
+
+    impl Tun {
+        /// Name of the interface.
+        pub fn name(&self) -> io::Result<String> {
+            self.dev.name()
+        }
+
+        /// Whether the kernel hands over and takes super-packets.
+        pub fn offload(&self) -> bool {
+            #[cfg(target_os = "linux")]
+            {
+                self.offload.on
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl PacketDevice for Tun {
         async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            tun_rs::AsyncDevice::recv(self, buf).await
+            self.dev.recv(buf).await
         }
         async fn send(&self, packet: &[u8]) -> io::Result<usize> {
-            tun_rs::AsyncDevice::send(self, packet).await
+            self.dev.send(packet).await
         }
         fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            tun_rs::AsyncDevice::try_recv(self, buf)
+            self.dev.try_recv(buf)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod offload {
+        use std::collections::VecDeque;
+        use std::io;
+        use std::sync::Mutex;
+
+        use tun_rs::{AsyncDevice, GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
+
+        use super::{PacketDevice, Tun};
+
+        /// Largest packet the kernel hands over: a 64 KiB super-packet and
+        /// its header.
+        const SUPER: usize = VIRTIO_NET_HDR_LEN + 65_535;
+        /// Room for one split packet. Larger than any tunnel MTU.
+        const SEGMENT: usize = 9_216;
+        /// Segments one super-packet can give: 64 KiB at the smallest MSS
+        /// the tunnel allows (IPv6 minimum MTU).
+        const SEGMENTS: usize = 65_535 / 1_220 + 1;
+
+        /// Offload unless `TRESSE_TUN_OFFLOAD=0` (to measure without it).
+        pub(super) fn wanted() -> bool {
+            std::env::var("TRESSE_TUN_OFFLOAD").map_or(true, |v| v != "0")
+        }
+
+        pub(super) struct State {
+            pub(super) on: bool,
+            rx: Mutex<Rx>,
+            tx: tokio::sync::Mutex<Tx>,
+        }
+
+        /// What one read gave and the caller has not taken yet.
+        struct Rx {
+            raw: Vec<u8>,
+            segments: Vec<Vec<u8>>,
+            sizes: Vec<usize>,
+            ready: VecDeque<(usize, usize)>,
+        }
+
+        struct Tx {
+            gro: GROTable,
+            bufs: Vec<Vec<u8>>,
+        }
+
+        impl State {
+            pub(super) fn new(dev: &AsyncDevice) -> Self {
+                let on = dev.tcp_gso();
+                let (raw, segments, sizes) = if on {
+                    (
+                        vec![0; SUPER],
+                        vec![vec![0; SEGMENT]; SEGMENTS],
+                        vec![0; SEGMENTS],
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
+                Self {
+                    on,
+                    rx: Mutex::new(Rx {
+                        raw,
+                        segments,
+                        sizes,
+                        ready: VecDeque::with_capacity(SEGMENTS),
+                    }),
+                    tx: tokio::sync::Mutex::new(Tx {
+                        gro: GROTable::new(),
+                        bufs: Vec::new(),
+                    }),
+                }
+            }
+        }
+
+        impl Rx {
+            /// Copy out the next packet of the last read; one larger than
+            /// `buf` is dropped.
+            fn take(&mut self, buf: &mut [u8]) -> Option<usize> {
+                while let Some((i, n)) = self.ready.pop_front() {
+                    let src = self.segments.get(i).and_then(|s| s.get(..n));
+                    if let (Some(src), Some(dst)) = (src, buf.get_mut(..n)) {
+                        dst.copy_from_slice(src);
+                        return Some(n);
+                    }
+                }
+                None
+            }
+
+            /// One read from the device, split into packets.
+            fn fill(&mut self, dev: &AsyncDevice) -> io::Result<()> {
+                let Rx {
+                    raw,
+                    segments,
+                    sizes,
+                    ready,
+                } = self;
+                let count = dev.try_recv_multiple(raw, segments, sizes, 0)?;
+                ready.extend(sizes.iter().take(count).copied().enumerate());
+                Ok(())
+            }
+        }
+
+        fn poisoned() -> io::Error {
+            io::Error::other("TUN state poisoned")
+        }
+
+        impl PacketDevice for Tun {
+            async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.offload.on {
+                    return self.dev.recv(buf).await;
+                }
+                loop {
+                    match self.try_recv(buf) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.dev.readable().await?;
+                        }
+                        r => return r,
+                    }
+                }
+            }
+
+            fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.offload.on {
+                    return self.dev.try_recv(buf);
+                }
+                let mut rx = self.offload.rx.lock().map_err(|_| poisoned())?;
+                loop {
+                    if let Some(n) = rx.take(buf) {
+                        return Ok(n);
+                    }
+                    match rx.fill(&self.dev) {
+                        // A read the kernel could not split (bad header):
+                        // skip it, as a NIC drops a bad frame.
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                        Err(e) => tracing::debug!(error = %e, "TUN read dropped"),
+                        Ok(()) => {}
+                    }
+                }
+            }
+
+            async fn send(&self, packet: &[u8]) -> io::Result<usize> {
+                if !self.offload.on {
+                    return self.dev.send(packet).await;
+                }
+                let mut one = vec![packet.to_vec()];
+                self.send_many(&mut one).await.map(|_| packet.len())
+            }
+
+            async fn send_many(&self, packets: &mut Vec<Vec<u8>>) -> io::Result<usize> {
+                if !self.offload.on {
+                    let mut sent = 0;
+                    for p in packets.drain(..) {
+                        if self.dev.send(&p).await.is_ok() {
+                            sent += 1;
+                        }
+                    }
+                    return Ok(sent);
+                }
+                let mut tx = self.offload.tx.lock().await;
+                let Tx { gro, bufs } = &mut *tx;
+                let mut sent = 0;
+                while !packets.is_empty() {
+                    let n = packets.len().min(IDEAL_BATCH_SIZE);
+                    if bufs.len() < n {
+                        bufs.resize_with(n, Vec::new);
+                    }
+                    for (b, p) in bufs.iter_mut().zip(packets.drain(..n)) {
+                        // The virtio header goes in front of each packet.
+                        b.clear();
+                        b.resize(VIRTIO_NET_HDR_LEN, 0);
+                        b.extend_from_slice(&p);
+                    }
+                    let batch = bufs.get_mut(..n).unwrap_or_default();
+                    match self.dev.send_multiple(gro, batch, VIRTIO_NET_HDR_LEN).await {
+                        Ok(_) => sent += n,
+                        Err(e) => tracing::debug!(error = %e, "TUN write failed"),
+                    }
+                }
+                Ok(sent)
+            }
         }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use tun::{TunSpec, open_tun};
+pub use tun::{Tun, TunSpec, open_tun};
