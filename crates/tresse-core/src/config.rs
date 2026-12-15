@@ -7,6 +7,10 @@ use core::time::Duration;
 pub struct PathConfig {
     /// Interval between `PATH_STATUS` frames while data flows (BRIEF: 10–20 ms).
     pub feedback_interval: Duration,
+    /// A `PATH_STATUS` also goes after this many data packets received
+    /// since the last one, so the sender's window drains under load
+    /// (ADR 0007).
+    pub ack_every: u32,
     /// Interval between `PATH_STATUS` frames on an idle path (ADR 0001).
     pub idle_feedback_interval: Duration,
     /// A path is active while data was sent or received on it this recently.
@@ -34,12 +38,34 @@ pub struct PathConfig {
     pub initial_rtt: Duration,
     /// Packets with a higher number acknowledged before a packet is declared lost.
     pub reorder_threshold: u32,
+    /// Floor of the per-path congestion window, bytes: also the window
+    /// before the first rate measurement.
+    pub min_cwnd: u32,
+    /// Congestion window over the estimated bandwidth-delay product, ×.
+    /// Above 1 so the sending rate can exceed the last measure and find
+    /// the link's capacity.
+    pub cwnd_gain: u32,
+    /// Window of the bandwidth estimate (maximum of the delivery rates the
+    /// peer reported).
+    pub bandwidth_window: Duration,
+    /// Window of the minimum RTT.
+    pub min_rtt_window: Duration,
+    /// Window gain during start-up, in percent (ADR 0007): high enough to
+    /// keep up with an inner TCP doubling its rate every RTT while the
+    /// delivery rate we measure lags by about two RTTs.
+    pub startup_gain_pct: u32,
+    /// Growth of the bandwidth estimate over one round, in percent, below
+    /// which the round counts towards the plateau.
+    pub startup_growth_pct: u32,
+    /// Window-limited rounds without that growth that end start-up.
+    pub startup_rounds: u8,
 }
 
 impl Default for PathConfig {
     fn default() -> Self {
         Self {
             feedback_interval: Duration::from_millis(20),
+            ack_every: 16,
             idle_feedback_interval: Duration::from_secs(1),
             active_window: Duration::from_secs(1),
             suspect_intervals: 3,
@@ -53,6 +79,13 @@ impl Default for PathConfig {
             warmup_rt: 5,
             initial_rtt: Duration::from_millis(100),
             reorder_threshold: 3,
+            min_cwnd: 256 * 1024,
+            cwnd_gain: 2,
+            bandwidth_window: Duration::from_secs(2),
+            min_rtt_window: Duration::from_secs(10),
+            startup_gain_pct: 400,
+            startup_growth_pct: 125,
+            startup_rounds: 3,
         }
     }
 }

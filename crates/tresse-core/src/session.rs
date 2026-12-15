@@ -34,6 +34,10 @@ use crate::time::{Instant, micros};
 /// Largest datagram the session builds, header included.
 pub const MAX_DATAGRAM: usize = 1500;
 
+/// Loss above which a bulk flow leaves its path for a clearly better one
+/// (10 %, in units of 1/[`LOSS_ONE`]).
+pub const LOSS_MOVE: u32 = LOSS_ONE / 10;
+
 /// Header MAC keys of a session, one per direction (ADR 0002).
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
@@ -111,6 +115,10 @@ pub enum SessionError {
     Full,
     /// The payload does not fit in one datagram.
     TooLarge,
+    /// Bulk only: the flow's path has no room in its congestion window.
+    /// The payload is dropped at the ingress, as a full router queue would;
+    /// the inner transport (TCP) slows down.
+    Congested,
 }
 
 /// Which paths one send used.
@@ -321,13 +329,45 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         let queued = s.path.bytes_in_flight().saturating_add(bytes as u64);
         // bits / (kbit/s) = ms; × 1000 = µs.
         let drain = queued.saturating_mul(8_000) / u64::from(rate.max(1));
+        // A lossy path delivers less of what it is given: 1 / (1 - loss).
+        let kept = u64::from(
+            LOSS_ONE
+                .saturating_sub(s.path.loss_q16())
+                .max(LOSS_ONE / 16),
+        );
+        let drain = drain.saturating_mul(u64::from(LOSS_ONE)) / kept;
         micros(s.path.rtt().srtt()) / 2 + drain
     }
 
+    /// Whether a bulk flow should leave `pinned` now, whatever the flowlet
+    /// gap: it loses more than [`LOSS_MOVE`] and another usable path loses
+    /// less than half as much. A lossy path is not silent, so the state
+    /// machine keeps it active; this is the rerouting on loss.
+    fn should_leave(&self, pinned: &Path<H, R>) -> bool {
+        let loss = pinned.loss_q16();
+        loss > LOSS_MOVE
+            && self.paths.iter().flatten().any(|s| {
+                s.path.id() != pinned.id()
+                    && s.path.usable_for(Class::Bulk)
+                    && s.path.loss_q16() < loss / 2
+            })
+    }
+
     fn pick_bulk(&mut self, now: Instant, flow_label: u16, bytes: usize) -> SendReport {
+        let none = SendReport {
+            first: None,
+            duplicate: None,
+        };
         if let Some((pinned, last)) = self.flows.get(flow_label) {
-            let usable = self.path(pinned).is_some_and(|p| p.usable_for(Class::Bulk));
-            if usable && now.saturating_since(last) < self.cfg.flowlet_gap {
+            let keep = self.path(pinned).is_some_and(|p| {
+                p.usable_for(Class::Bulk)
+                    && now.saturating_since(last) < self.cfg.flowlet_gap
+                    && !self.should_leave(p)
+            });
+            if keep {
+                if !self.path(pinned).is_some_and(|p| p.has_room(bytes)) {
+                    return none; // Congested: dropped, the flow stays.
+                }
                 self.flows.pin(flow_label, pinned, now);
                 return SendReport {
                     first: Some(pinned),
@@ -335,14 +375,29 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
                 };
             }
         }
+        let any_usable = self
+            .paths
+            .iter()
+            .flatten()
+            .any(|s| s.path.usable_for(Class::Bulk));
         let best = self
             .paths
             .iter()
             .flatten()
-            .filter(|s| s.path.usable_for(Class::Bulk))
+            .filter(|s| {
+                s.path.usable_for(Class::Bulk)
+                    && s.path.has_room(bytes)
+                    && !self.should_leave(&s.path)
+            })
             .min_by_key(|s| self.completion_us(s, bytes))
-            .map(|s| s.path.id())
-            .or_else(|| self.best_with_fallback(Class::Bulk));
+            .map(|s| s.path.id());
+        let best = match best {
+            Some(p) => Some(p),
+            // Usable paths, all full: congested.
+            None if any_usable => return none,
+            // No path fit for bulk: the degraded fallbacks, unpaced.
+            None => self.best_with_fallback(Class::Bulk),
+        };
         if let Some(p) = best {
             self.flows.pin(flow_label, p, now);
         }
@@ -487,7 +542,18 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             }
         }
         if report.first.is_none() {
-            return Err(SessionError::NoPath);
+            let congested = matches!(class, Class::Bulk | Class::Stripe)
+                && plan.first.is_none()
+                && self
+                    .paths
+                    .iter()
+                    .flatten()
+                    .any(|s| s.path.usable_for(Class::Bulk));
+            return Err(if congested {
+                SessionError::Congested
+            } else {
+                SessionError::NoPath
+            });
         }
         Ok(report)
     }
