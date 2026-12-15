@@ -5,7 +5,7 @@
 //! with jitter, with small or deep buffers, a healthy path must stay in
 //! service. Moving its load to the others would fill them in turn, and the
 //! paths would be declared suspect one after the other (a ping-pong seen
-//! in `tresse-sim`, `known_striped_flow_collapses_with_jitter`). A path
+//! in `tresse-sim`, `a_striped_flow_holds_with_jitter`). A path
 //! that really fails must still be found as fast.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

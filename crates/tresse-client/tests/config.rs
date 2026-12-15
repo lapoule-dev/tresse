@@ -100,6 +100,8 @@ fn status_lists_paths() {
             lost: 0,
             relative_delay_us: 0,
             in_flight: 0,
+            bandwidth_kbps: 0,
+            stripe_window: 0,
             remote: Some("203.0.113.10:51820".parse().unwrap()),
         }],
         ..Stats::default()

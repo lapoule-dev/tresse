@@ -103,10 +103,22 @@ fn an_idle_path_is_not_judged_on_what_it_was_given() {
         vec![capped(5, 4_000, 1), capped(25, 4_000, 2)],
         PathConfig::default(),
     );
-    // 6 Mbit/s: 1200 bytes five times every 8 ms.
+    // 6 Mbit/s: 1200 bytes five times every 8 ms, held in a sender queue
+    // while the paths' windows and pacing refuse them, as the relay's
+    // ingress queue does.
+    let backlog = core::cell::Cell::new(0u64);
     let send = |w: &mut World, i: u64| {
         if i % 8 < 5 {
+            backlog.set(backlog.get() + 1);
+        }
+        while backlog.get() > 0 {
+            let now = w.now;
+            w.client.set_stripe_backlog(backlog.get() * LEN as u64);
+            if !w.client.stripe_ready(now, LEN) {
+                break;
+            }
             w.client_send(Class::Stripe, 7, LEN);
+            backlog.set(backlog.get() - 1);
         }
     };
     w.run(Duration::from_secs(1), send);

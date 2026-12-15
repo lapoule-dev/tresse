@@ -27,6 +27,7 @@ use tresse_crypto::{CryptoError, CryptoModule, Opened, Sealed, StreamCipher};
 use tresse_proto::{Class, PayloadType};
 
 use crate::fec::FecFlows;
+use crate::fq_codel::{FqCodel, FqCodelConfig};
 use crate::{Datagram, MAX_FRAMES, MAX_PIECE};
 
 /// Largest inner packet or datagram handled.
@@ -180,6 +181,11 @@ pub struct Engine<C: CryptoModule> {
     /// Relayed datagrams are taken by the host (ADR 0014).
     relay: bool,
     fec: FecFlows,
+    /// Striped frames waiting for room in a path's window (ADR 0021).
+    ingress: FqCodel,
+    /// When to try the ingress queue again without an event: one feedback
+    /// interval, when room comes back.
+    ingress_retry: std::time::Duration,
     transmits: Transmits,
     inbox: Inbox,
     frames: Vec<Vec<u8>>,
@@ -200,6 +206,14 @@ impl<C: CryptoModule> fmt::Debug for Engine<C> {
 
 impl<C: CryptoModule> Engine<C> {
     pub fn new(cfg: EngineConfig, crypto: C) -> Self {
+        let ingress = FqCodel::new(FqCodelConfig {
+            target: cfg
+                .path
+                .feedback_interval
+                .max(std::time::Duration::from_millis(5)),
+            ..FqCodelConfig::default()
+        });
+        let ingress_retry = cfg.path.feedback_interval;
         let session = Box::new(
             Session::new(
                 cfg.role,
@@ -218,6 +232,8 @@ impl<C: CryptoModule> Engine<C> {
             cipher: None,
             relay: false,
             fec: FecFlows::default(),
+            ingress,
+            ingress_retry,
             transmits: Transmits::new(),
             inbox: Inbox {
                 buf: Vec::with_capacity(BUF),
@@ -255,6 +271,11 @@ impl<C: CryptoModule> Engine<C> {
 
     pub fn fec_stats(&self) -> crate::FecStats {
         self.fec.stats()
+    }
+
+    /// Counters of the ingress queue of striped frames (ADR 0021).
+    pub fn ingress_stats(&self) -> crate::FqCodelStats {
+        self.ingress.stats()
     }
 
     /// The session, the transmit queue and the stream cipher, for a stream
@@ -305,10 +326,17 @@ impl<C: CryptoModule> Engine<C> {
 
     /// When the engine must be called again at the latest.
     pub fn poll_timeout(&mut self, now: Instant) -> Option<Instant> {
+        let retry = (!self.ingress.is_empty()).then(|| {
+            let next = now + self.ingress_retry;
+            self.session
+                .stripe_release(now)
+                .map_or(next, |t| t.min(next))
+        });
         self.session
             .poll_timeout(now)
             .into_iter()
             .chain(self.fec.deadline())
+            .chain(retry)
             .min()
     }
 
@@ -353,6 +381,7 @@ impl<C: CryptoModule> Engine<C> {
             }
         }
         self.send_tail_repairs(now);
+        self.drain_ingress(now);
     }
 
     /// The crypto module's own timers (handshake retries, keepalives).
@@ -437,6 +466,8 @@ impl<C: CryptoModule> Engine<C> {
         buf.clear();
         self.inbox.items = items;
         self.inbox.buf = buf;
+        // Acknowledgements free room in the paths' windows.
+        self.drain_ingress(now);
         accepted
     }
 
@@ -537,9 +568,61 @@ impl<C: CryptoModule> Engine<C> {
         }
     }
 
+    /// Hand one relay or FEC frame of `flow` to the session, through the
+    /// ingress queue for striped frames (ADR 0021): a striped frame waits
+    /// there while other frames do, or while no path has room. Returns
+    /// whether it was sent or queued.
+    fn send_frame(&mut self, now: Instant, flow: u32, class: Class, bytes: &[u8]) -> bool {
+        if class == Class::Stripe {
+            if self.ingress.is_empty() {
+                self.session.set_stripe_backlog(0);
+                if self
+                    .session
+                    .stripe_ready(now, bytes.len() + FEC_SPARE_OVERHEAD)
+                {
+                    return self.send_frame_now(now, flow, class, bytes);
+                }
+            }
+            self.ingress.enqueue(now, flow, bytes.to_vec());
+            self.drain_ingress(now);
+            return true;
+        }
+        self.send_frame_now(now, flow, class, bytes)
+    }
+
+    /// Send what the ingress queue holds while the paths have room. ECF
+    /// may decide to wait for the fastest path (`Session::pick_stripe`).
+    /// With no path usable at all, nothing will carry it: the queue is
+    /// emptied.
+    fn drain_ingress(&mut self, now: Instant) {
+        while !self.ingress.is_empty() {
+            self.session.set_stripe_backlog(self.ingress.bytes() as u64);
+            if !self
+                .session
+                .stripe_ready(now, MAX_FRAMES + FEC_SPARE_OVERHEAD)
+            {
+                if !self
+                    .session
+                    .paths()
+                    .any(|p| p.usable_for(Class::Stripe) || p.usable_for(Class::Bulk))
+                {
+                    self.ingress.flush();
+                }
+                break;
+            }
+            let Some(item) = self.ingress.dequeue(now) else {
+                break;
+            };
+            if !self.send_frame_now(now, item.flow, Class::Stripe, &item.frame) {
+                self.stats.datagrams_dropped += 1;
+            }
+        }
+        self.session.set_stripe_backlog(self.ingress.bytes() as u64);
+    }
+
     /// Seal one relay or FEC frame of `flow` and hand it to the session.
     /// Returns whether the session took it.
-    fn send_frame(&mut self, now: Instant, flow: u32, class: Class, bytes: &[u8]) -> bool {
+    fn send_frame_now(&mut self, now: Instant, flow: u32, class: Class, bytes: &[u8]) -> bool {
         let Some(cipher) = self.cipher.as_mut() else {
             return false;
         };
