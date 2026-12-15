@@ -27,6 +27,7 @@
 //! max_paths = 4
 //!
 //! [proxy]                              # optional: split TCP proxy (ADR 0011)
+//! capture = "tproxy"                   # or "user": smoltcp on the TUN (ADR 0012)
 //! listen = ["0.0.0.0:7071", "[::]:7071"]  # TPROXY listeners
 //! ports = [443, 80]                    # empty: every port
 //! destinations = []                    # prefixes; empty: everywhere
@@ -122,9 +123,23 @@ impl UsbConfig {
     }
 }
 
+/// How the client takes TCP connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Capture {
+    /// The kernel terminates them (`scripts/client-tproxy.sh`).
+    #[default]
+    Tproxy,
+    /// A user-space stack terminates them on the TUN: the code path of
+    /// platforms without TPROXY.
+    User,
+}
+
 /// The split TCP proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ProxyConfig {
+    #[serde(default)]
+    pub capture: Capture,
     #[serde(default = "default_proxy_listen")]
     pub listen: Vec<SocketAddr>,
     #[serde(default)]

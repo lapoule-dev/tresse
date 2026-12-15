@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tresse_io::DriverHandle;
 
 use crate::policy::ProxyRules;
-use crate::{splice, to_addr};
+use crate::{splice_tcp, to_addr};
 
 /// A transparent listener: needs `CAP_NET_ADMIN`.
 pub fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -71,7 +71,7 @@ pub async fn run(
         tokio::spawn(async move {
             match driver.open_stream(to_addr(dst)).await {
                 Ok((tx, rx)) => {
-                    splice(tcp, tx, rx).await;
+                    splice_tcp(tcp, tx, rx).await;
                 }
                 Err(e) => {
                     // Stream table full, or the session is gone: the
