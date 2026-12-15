@@ -124,6 +124,12 @@ pub struct World {
     pub paused: [Option<(Instant, bool)>; 2],
     /// Datagrams dropped by a full bottleneck queue.
     pub tail_drops: u64,
+    /// When set, every datagram sent towards the PoP is copied here, with
+    /// its path (an observer on the links).
+    pub capture: Option<Vec<(u8, Vec<u8>)>>,
+    /// Link that carries each path id; by default the link of the same
+    /// index.
+    link_of: Vec<u8>,
 }
 
 impl World {
@@ -187,12 +193,33 @@ impl World {
             taken: [0, 0],
             paused: [None, None],
             tail_drops: 0,
+            capture: None,
+            link_of: (0..=u8::MAX).collect(),
         }
     }
 
+    /// Carry the path `path` over the link `link` from now on.
+    pub fn relink(&mut self, path: u8, link: u8) {
+        self.link_of[usize::from(path)] = link;
+    }
+
+    /// Deliver `bytes` to the PoP now, as an attacker on the path would.
+    pub fn inject_to_pop(&mut self, bytes: &[u8]) -> Result<u8, tresse_core::Dropped> {
+        let mut out = Out::default();
+        let r = self
+            .pop
+            .on_datagram(self.now, bytes, &mut out, &mut self.pop_in);
+        self.enqueue(false, out);
+        r
+    }
+
     fn enqueue(&mut self, to_pop: bool, out: Out) {
+        if to_pop && let Some(c) = self.capture.as_mut() {
+            c.extend(out.0.iter().map(|(p, b)| (*p, b.clone())));
+        }
         for (path, bytes) in out.0 {
-            let Some(link) = self.links.get(usize::from(path)) else {
+            let li = usize::from(self.link_of.get(usize::from(path)).copied().unwrap_or(path));
+            let Some(link) = self.links.get(li) else {
                 continue;
             };
             if !link.up {
@@ -206,7 +233,7 @@ impl World {
             }
             let mut queued = Duration::ZERO;
             if let Some(tx_us) = (bytes.len() as u64 * 8_000).checked_div(link.rate_kbps) {
-                let i = usize::from(path);
+                let i = li;
                 if self.busy_until.len() <= i {
                     self.busy_until.resize(i + 1, [self.now; 2]);
                 }

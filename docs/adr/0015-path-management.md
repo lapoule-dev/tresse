@@ -1,6 +1,6 @@
 # 0015 — Path management taken from Multipath QUIC
 
-Status: accepted (not implemented yet)
+Status: accepted; points 1 to 3 implemented, point 4 to be designed
 Date: 2026-12-15
 
 ## Context
@@ -97,14 +97,53 @@ changes only by new control frames until point 4.
   separate step, decided with the rotating identifiers of BRIEF section 4d
   before it is built.
 
+## Implementation notes (points 1 to 3)
+
+Where the implementation settles what the decision left open, or departs
+from it:
+
+- **End of the `PATH_ABANDON` repeats.** The receiver answers each
+  `PATH_ABANDON` with its own, as Multipath QUIC does, and the sender
+  stops at the first answer, or after 8 sends spaced by about two round
+  trips of the best path in service. The peer's `PATH_STATUS` could not
+  serve: statuses stop on a path that carries nothing, whether the
+  abandon arrived or not. An end that closed the path itself never
+  answers, so two ends that close at once do not answer each other.
+- **`PATH_PREFERENCE` is sent three times**, on the two best paths and
+  on the path it names, whose first packet opens it at the peer. The
+  local choice is `PathMeta::backup`, from `metered = true` in a client
+  `[[path]]`.
+- **Backup budget**: `SessionConfig::backup_probe_bytes`, 64 KiB a
+  minute, counts the data a backup path carries while an available path
+  is in service (probes, shadow copies, interactive duplicates).
+- **Generations** are a table of 256 `u32` in the session (1 KiB). Every
+  slot freed, retired or evicted when the table is full, moves its id to
+  the next generation. The header keys of a path are derived when it
+  opens, with SipHash-2-4 at 128 bits (`mac::path_key`); the receiver reads the
+  path id before the MAC check to pick the key.
+- **An abandoned id is reused only once retired**: until then
+  `add_path` refuses it, because a `PATH_ABANDON` still in flight would
+  close the new opening. A path closed by silence, which no
+  `PATH_ABANDON` names, can be opened again at once under the next
+  generation; the PoP accepts the next generation on an id it still holds
+  and frees the old slot.
+- **`PATH_CREDIT`** goes once with each path's first control packet. A
+  client counts the paths not closed against it.
+- **Measured** (simulation, `tests/{abandon,backup,reuse}.rs`): the PoP
+  closes a path 31 ms after the client for a surviving path of 30 ms one
+  way; a backup carries no bulk either way and takes over 100 ms after
+  the available path is cut; 1,000 hot-plug cycles use ids 0 to 3 only;
+  replayed packets of an earlier generation are refused.
+
 ## Consequences
 
 - Points 1 and 2 are new frames and scheduler rules. Old peers skip them:
   the parser returns unknown frame types as `Frame::Unknown` (ADR 0001).
   A peer that ignores `PATH_PREFERENCE` keeps using the path, so each end
   also applies its own choice locally.
-- Point 3 adds one key derivation per path opening and 16 bytes per path;
-  no change on the wire besides `PATH_CREDIT`.
+- Point 3 adds one key derivation per path opening and 32 bytes per path
+  (two keys), plus the 1 KiB generation table; no change on the wire
+  besides `PATH_CREDIT`.
 - Point 4 needs a format version bump and a lookup table at the PoP; it
   ends the linkability of a session's paths for observers on the path, not
   for the PoP, which knows them all.
