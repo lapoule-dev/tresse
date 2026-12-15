@@ -128,8 +128,19 @@ pub enum Need {
 enum Fate {
     #[default]
     InFlight,
+    /// Sent before the path became suspect: no longer counted in flight, so
+    /// probes can still go, but kept so a late acknowledgement resolves it.
+    /// Given back only when another path can carry it, or once the path's
+    /// own feedback declares it lost.
+    Suspended,
     Acked,
     Lost,
+}
+
+impl Fate {
+    fn pending(self) -> bool {
+        matches!(self, Fate::InFlight | Fate::Suspended)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -173,6 +184,9 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
 
     // Activity, for the feedback cadence.
     last_data: Option<Instant>,
+    /// Latest instant the session carried data on any path: a standby path
+    /// carries none itself, yet must probe fast while the session needs it.
+    session_data: Option<Instant>,
     active_since: Instant,
 
     // Transmit side.
@@ -229,6 +243,12 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     owd_var_us: u64,
     /// Since when the delay is shifted without a break (see `delay_rebase`).
     owd_shift_since: Option<Instant>,
+    /// The host resumed at this instant after a pause (`on_host_resume`):
+    /// packets that would have arrived before it waited in our own queue.
+    resumed_at: Option<Instant>,
+    /// The packet being processed waited in our queue during a host pause:
+    /// its delay, and the feedback it carries, measure us, not the path.
+    rx_backlog: bool,
     rx_window_bytes: u64,
     rx_window_start: Instant,
     rx_rate_kbps: u32,
@@ -256,6 +276,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             rx_bytes_unvalidated: 0,
             tx_bytes_unvalidated: 0,
             last_data: None,
+            session_data: None,
             active_since: now,
             next_seq: 0,
             sent: Ring::default(),
@@ -290,6 +311,8 @@ impl<const H: usize, const R: usize> Path<H, R> {
             owd_rel_us: 0,
             owd_var_us: 0,
             owd_shift_since: None,
+            resumed_at: None,
+            rx_backlog: false,
             rx_window_bytes: 0,
             rx_window_start: now,
             rx_rate_kbps: 0,
@@ -686,8 +709,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if tag.is_some() {
             self.pace(now, bytes32);
         }
-        if let Some(old) = evicted.filter(|p| p.fate == Fate::InFlight) {
-            self.in_flight = self.in_flight.saturating_sub(u64::from(old.bytes));
+        if let Some(old) = evicted.filter(|p| p.fate.pending()) {
+            if old.fate == Fate::InFlight {
+                self.in_flight = self.in_flight.saturating_sub(u64::from(old.bytes));
+            }
             // Only untagged sends can get here with a full history (tagged
             // ones check `has_tag_room`): report the record pushed out as
             // lost so its payload is sent again.
@@ -755,13 +780,29 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
         self.received = self.received.wrapping_add(1);
         self.last_rx = Some(now);
-        self.update_owd(now, ts_tx);
-        self.update_rx_rate(now, wire_len);
+        self.rx_backlog = self.waited_in_our_queue(now, ts_tx);
+        if !self.rx_backlog {
+            self.update_owd(now, ts_tx);
+            self.update_rx_rate(now, wire_len);
+        }
         if gap {
             self.gap_pending = true;
         }
         let transition = self.evaluate(now);
         (RxVerdict::Accept { path_seq, gap }, transition)
+    }
+
+    /// Whether a packet sent at `ts_tx` would have arrived, at its path's
+    /// minimum delay, before the host resumed from a pause: it then waited
+    /// in our own queue.
+    fn waited_in_our_queue(&self, now: Instant, ts_tx: u32) -> bool {
+        let (Some(resumed), Some(min)) = (self.resumed_at, self.owd_min) else {
+            return false;
+        };
+        let offset = i64::from(now.wire_us().wrapping_sub(ts_tx) as i32);
+        let rel = u64::try_from(offset.saturating_sub(min)).unwrap_or(0);
+        // Earliest arrival: `rel` before now.
+        micros(now.saturating_since(resumed)) < rel
     }
 
     fn update_owd(&mut self, now: Instant, ts_tx: u32) {
@@ -835,11 +876,15 @@ impl<const H: usize, const R: usize> Path<H, R> {
         // RTT from the echoed timestamp, minus the time the peer held it.
         let raw = i64::from(now.wire_us().wrapping_sub(s.echo_ts_us) as i32);
         let sample = raw.saturating_sub(i64::from(s.echo_delay_us));
-        if s.received > 0 && sample > 0 && sample < 60_000_000 {
-            self.rtt_sample(now, Duration::from_micros(sample as u64));
+        // A status that waited in our queue during a host pause carries an
+        // RTT inflated by the pause; its acknowledgements still count.
+        if !self.rx_backlog {
+            if s.received > 0 && sample > 0 && sample < 60_000_000 {
+                self.rtt_sample(now, Duration::from_micros(sample as u64));
+            }
+            self.peer_delivery_kbps = s.delivery_rate_kbps;
+            self.bandwidth_sample(now, s.delivery_rate_kbps);
         }
-        self.peer_delivery_kbps = s.delivery_rate_kbps;
-        self.bandwidth_sample(now, s.delivery_rate_kbps);
 
         let largest = s.acks.largest;
         let smallest = s.acks.smallest();
@@ -855,7 +900,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         let srtt = self.rtt.srtt();
         let reorder_time = srtt.saturating_add((srtt / 8).max(Duration::from_millis(1)));
         let (mut acked, mut lost_n, mut freed) = (0u32, 0u32, 0u64);
-        for p in self.sent.iter_mut().filter(|p| p.fate == Fate::InFlight) {
+        for p in self.sent.iter_mut().filter(|p| p.fate.pending()) {
             if seq::diff(largest, p.seq) < 0 {
                 continue; // sent after the largest acknowledged packet
             }
@@ -875,8 +920,8 @@ impl<const H: usize, const R: usize> Path<H, R> {
             } else {
                 continue;
             };
+            let counted = p.fate == Fate::InFlight;
             p.fate = if lost { Fate::Lost } else { Fate::Acked };
-            freed = freed.saturating_add(u64::from(p.bytes));
             if let Some(tag) = p.tag {
                 self.outcomes.push(Outcome {
                     tag,
@@ -884,6 +929,12 @@ impl<const H: usize, const R: usize> Path<H, R> {
                     acked: !lost,
                 });
             }
+            if !counted {
+                // Sent before the path became suspect: resolved, but says
+                // nothing of the path's congestion now.
+                continue;
+            }
+            freed = freed.saturating_add(u64::from(p.bytes));
             if lost {
                 lost_n += 1;
             } else {
@@ -900,9 +951,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
                     != (u64::from(i + 1) * u64::from(lost_n)) / u64::from(total);
             self.resolve(lost);
         }
-        while self.sent.front().is_some_and(|p| p.fate != Fate::InFlight) {
-            self.sent.pop();
-        }
+        self.trim_sent();
 
         if self.warmup < self.cfg.warmup_rt {
             self.warmup = if lost_n > 0 { 0 } else { self.warmup + 1 };
@@ -923,6 +972,13 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
     }
 
+    /// Whether the peer was heard on this path within half the silence
+    /// that makes it suspect: a path in service but already quiet may be
+    /// about to go suspect too, as when the peer itself paused.
+    pub fn heard_lately(&self, now: Instant) -> bool {
+        self.last_rx.is_some() && self.silence(now) <= self.suspect_after(now) / 2
+    }
+
     /// Silence threshold after which the path becomes suspect.
     fn suspect_after(&self, now: Instant) -> Duration {
         self.expected_interval(now)
@@ -937,7 +993,23 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if self.is_active(now) && self.active_since > since {
             since = self.active_since;
         }
+        // Our own pause is no silence of the peer: what it sent meanwhile
+        // may wait unread. It gets a full window from the resumption.
+        if let Some(r) = self.resumed_at
+            && r > since
+        {
+            since = r;
+        }
         now.saturating_since(since)
+    }
+
+    /// The host was paused from `since` and runs again at `now` (it called
+    /// back much later than asked). Silence is counted again from `now`,
+    /// and packets that would have arrived meanwhile neither move the
+    /// delay, the receive rate nor the RTT: they measure the pause.
+    pub fn on_host_resume(&mut self, since: Instant, now: Instant) {
+        let _ = since;
+        self.resumed_at = Some(now);
     }
 
     fn delay_threshold_us(&self) -> i64 {
@@ -990,19 +1062,21 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if !self.state.can_go_to(next) {
             return None; // unreachable by construction; never panic
         }
-        if self.state == Active || matches!(next, Standby | Closed) {
-            // Leaving service: what this path still carries is given back
-            // at once, to be sent on the others (reinjection), and nothing
-            // of it is counted in flight any more, copies included. Left
-            // counted, untagged copies would never resolve, and would fill
-            // the probe budget that lets the path be judged again. A
-            // suspect path may carry probes too: they are given back when
-            // it is given up.
+        if matches!(next, Standby | Closed) {
+            // Given up: what this path still carries is given back at once,
+            // to be sent on the others (reinjection), copies included.
             self.forget_in_flight();
+        } else if self.state == Active && next == Suspect {
+            // Perhaps only a pause, of the peer or of the link: what is in
+            // flight is set aside, not given back. It stops counting in
+            // flight, so probes can go and the path be judged again; a late
+            // acknowledgement still resolves it. The session gives it back
+            // as soon as another path can carry it (`give_back`).
+            self.suspend_in_flight();
         }
         match (self.state, next) {
             (_, Suspect) => self.suspect_since = now,
-            (Suspect | Standby, Active) => {
+            (Standby, Active) => {
                 // Back in service, perhaps a different link or cell: what
                 // was measured before says little. Measure again, from
                 // scratch, rather than carry a stale loss rate, bandwidth
@@ -1033,11 +1107,34 @@ impl<const H: usize, const R: usize> Path<H, R> {
     }
 
     fn status_interval(&self, now: Instant) -> Duration {
-        match (self.state, self.is_active(now)) {
-            (_, false) => self.cfg.idle_feedback_interval,
-            (PathState::Standby, true) => self.cfg.probe_interval,
-            (_, true) => self.cfg.feedback_interval,
+        if self.state == PathState::Standby {
+            return if self.session_busy(now) {
+                self.cfg.probe_interval
+            } else {
+                self.cfg.idle_feedback_interval
+            };
         }
+        if self.is_active(now) {
+            self.cfg.feedback_interval
+        } else {
+            self.cfg.idle_feedback_interval
+        }
+    }
+
+    fn session_busy(&self, now: Instant) -> bool {
+        self.session_data
+            .is_some_and(|t| now.saturating_since(t) <= self.cfg.active_window)
+    }
+
+    /// The session sent or received data, on whatever path. A standby path
+    /// then probes every `probe_interval` rather than at the idle cadence:
+    /// when every path in service fails, the one that comes back first is
+    /// found within that interval, not a second later.
+    pub fn note_session_data(&mut self, now: Instant) {
+        if self.state == PathState::Standby && !self.session_busy(now) {
+            self.next_status = self.next_status.min(now + self.cfg.probe_interval);
+        }
+        self.session_data = Some(now);
     }
 
     /// Next instant at which [`Path::on_timeout`] or [`Path::poll_transmit`]
@@ -1047,29 +1144,39 @@ impl<const H: usize, const R: usize> Path<H, R> {
             return None;
         }
         let tick = Duration::from_micros(1);
-        let mut t = if self.gap_pending || self.pending_response.is_some() {
-            now
-        } else {
-            self.next_status
-        };
+        // Every deadline below is one that `on_timeout` or `poll_transmit`
+        // acts on and moves; one left in the past would have the host call
+        // back at once, again and again, and spin.
         let base = self.last_rx.unwrap_or(self.created);
-        t = t.min(base + self.cfg.close_after + tick);
+        let mut t = base + self.cfg.close_after + tick;
+        // Control frames held back by the amplification cap wait for the
+        // next datagram received, not for a deadline.
+        let can_send = self.can_send(CONTROL_PACKET_BUDGET);
+        if can_send && self.pending_response.is_some() {
+            t = now;
+        } else if can_send && self.last_rx.is_some() {
+            // Statuses go only once the peer was heard.
+            t = t.min(if self.gap_pending {
+                now
+            } else {
+                self.next_status
+            });
+        }
         match self.state {
             PathState::Active => {
-                let from = if self.is_active(now) && self.active_since > base {
-                    self.active_since
-                } else {
-                    base
-                };
-                t = t.min(from + self.suspect_after(now) + tick);
+                let left = self.suspect_after(now).saturating_sub(self.silence(now));
+                t = t.min(now + left + tick);
             }
             PathState::Suspect => t = t.min(self.suspect_since + self.cfg.standby_after + tick),
             _ => {}
         }
-        if let Some(last) = self.last_data {
+        if let Some(last) = self.last_data
+            && last + self.cfg.active_window >= now
+        {
+            // The end of the active window changes the expected cadence.
             t = t.min(last + self.cfg.active_window + tick);
         }
-        if !self.validated {
+        if !self.validated && can_send {
             let at = self
                 .challenge_sent
                 .map_or(self.created, |s| s + self.cfg.challenge_interval);
@@ -1152,12 +1259,48 @@ impl<const H: usize, const R: usize> Path<H, R> {
     fn forget_in_flight(&mut self) {
         self.abandon_tagged();
         for p in self.sent.iter_mut() {
-            if p.fate == Fate::InFlight {
+            if p.fate.pending() {
                 p.fate = Fate::Lost;
             }
         }
         self.in_flight = 0;
-        while self.sent.front().is_some_and(|p| p.fate != Fate::InFlight) {
+        self.trim_sent();
+    }
+
+    /// Stop counting what is in flight, but keep it for a late
+    /// acknowledgement (see `Fate::Suspended`).
+    fn suspend_in_flight(&mut self) {
+        for p in self.sent.iter_mut() {
+            if p.fate == Fate::InFlight {
+                p.fate = Fate::Suspended;
+            }
+        }
+        self.in_flight = 0;
+    }
+
+    /// Give back the tagged payloads set aside when this path became
+    /// suspect, reported not delivered, to be sent on another path. Called
+    /// by the session once another path is in service. Untagged records are
+    /// dropped with them.
+    pub fn give_back(&mut self) {
+        for p in self.sent.iter_mut() {
+            if p.fate != Fate::Suspended {
+                continue;
+            }
+            p.fate = Fate::Lost;
+            if let Some(tag) = p.tag {
+                self.outcomes.push(Outcome {
+                    tag,
+                    path_id: self.id,
+                    acked: false,
+                });
+            }
+        }
+        self.trim_sent();
+    }
+
+    fn trim_sent(&mut self) {
+        while self.sent.front().is_some_and(|p| !p.fate.pending()) {
             self.sent.pop();
         }
     }
@@ -1165,12 +1308,14 @@ impl<const H: usize, const R: usize> Path<H, R> {
     fn abandon_tagged(&mut self) {
         let mut freed = 0u64;
         for p in self.sent.iter_mut() {
-            if p.fate != Fate::InFlight {
+            if !p.fate.pending() {
                 continue;
             }
             if let Some(tag) = p.tag {
+                if p.fate == Fate::InFlight {
+                    freed = freed.saturating_add(u64::from(p.bytes));
+                }
                 p.fate = Fate::Lost;
-                freed = freed.saturating_add(u64::from(p.bytes));
                 self.outcomes.push(Outcome {
                     tag,
                     path_id: self.id,

@@ -183,3 +183,44 @@ fn a_closed_path_is_left_at_once_and_its_id_reused() {
     w.run(ms(1000), voice);
     assert_eq!(w.client.path(2).unwrap().state(), PathState::Active);
 }
+
+/// A path in standby carries nothing itself, but while the session carries
+/// data it probes every `probe_interval`: when the path in service then
+/// fails, a standby path whose link came back is found within that interval
+/// and a round trip, not at the idle cadence (a second). The mobile matrix
+/// had a 936 ms stall this way.
+#[test]
+fn a_standby_path_is_found_fast_when_the_others_fail() {
+    let cfg = PathConfig::default();
+    let mut w = World::new(two_paths(), cfg.clone());
+    let bulk = |w: &mut World, i: u64| {
+        if i.is_multiple_of(2) {
+            w.client_send(Class::Bulk, 7, 1200);
+        }
+    };
+    w.run(ms(500), bulk);
+    // Path 1 goes to standby.
+    w.links[1].up = false;
+    // Idle, it is judged at the slow cadence: suspect after 3 s, standby
+    // 500 ms later.
+    w.run(ms(4500), bulk);
+    assert_eq!(w.client.path(1).unwrap().state(), PathState::Standby);
+    // Its link comes back as path 0 fails.
+    w.links[1].up = true;
+    w.links[0].up = false;
+    let cut = w.now;
+    let mut back = None;
+    w.run(ms(2000), |w, i| {
+        bulk(w, i);
+        if back.is_none() && w.client.path(1).unwrap().usable_for(Class::Bulk) {
+            back = Some(w.now);
+        }
+    });
+    let after = back.expect("path 1 never came back").saturating_since(cut);
+    println!("standby path usable {after:?} after the cut of path 0");
+    assert!(
+        after < ms(300),
+        "path 1 came back {after:?} after the cut (probe interval {:?})",
+        cfg.probe_interval
+    );
+}
