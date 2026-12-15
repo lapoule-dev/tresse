@@ -47,6 +47,27 @@ fn rejects_bad_configs() {
 }
 
 #[test]
+fn parses_the_udp_relay() {
+    let path = "[[path]]\nid = 0\npop = \"1.2.3.4:1\"\n";
+    let c = ClientConfig::from_toml(&format!(
+        "{BASE}{path}[udp]\nports = [443, 3478]\nexclude = [\"10.0.0.0/8\"]\n"
+    ))
+    .unwrap();
+    let rules = c.udp.unwrap().rules().unwrap();
+    assert!(rules.matches("142.250.1.1".parse().unwrap(), 3478));
+    assert!(!rules.matches("142.250.1.1".parse().unwrap(), 53));
+    assert!(!rules.matches("10.1.1.1".parse().unwrap(), 443));
+    let bad = format!("{BASE}{path}[udp]\ndestinations = [\"nope\"]\n");
+    assert!(ClientConfig::from_toml(&bad).is_err(), "bad prefix");
+    assert!(
+        ClientConfig::from_toml(&format!("{BASE}{path}"))
+            .unwrap()
+            .udp
+            .is_none()
+    );
+}
+
+#[test]
 fn status_lists_paths() {
     let s = Stats {
         paths: vec![PathInfo {

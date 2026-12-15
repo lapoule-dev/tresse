@@ -15,9 +15,10 @@ use tresse_core::{PathMeta, Role, SessionConfig};
 use tresse_crypto::StreamCipher;
 use tresse_crypto::{AnyModule, NullModule, StaticKeypair, WgEmbedded, from_hex, random};
 use tresse_io::{
-    BindSpec, ConnectOptions, Driver, DriverConfig, DriverHandle, Interface, PacketDevice,
-    PathBinding, StreamSetup, TunSpec, bind_udp, connect, open_tun,
+    BindSpec, ConnectOptions, Datagram, Driver, DriverConfig, DriverHandle, Interface,
+    PacketDevice, PathBinding, StreamSetup, TunSpec, bind_udp, connect, open_tun,
 };
+use tresse_proxy::{ProxyRules, UdpConfig, UdpSplit, UdpStats};
 use tresse_stream::Side;
 use tresse_usertcp::{Config as UserConfig, SplitDevice, Stack};
 
@@ -34,17 +35,62 @@ fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
+type Running = (
+    tokio::task::JoinHandle<io::Result<()>>,
+    DriverHandle,
+    Option<tokio::sync::mpsc::Receiver<Datagram>>,
+);
+
 /// Start the driver over `dev`; the device accepts no stream (the
-/// receiver is dropped, and the driver refuses any the PoP opens).
+/// receiver is dropped, and the driver refuses any the PoP opens). With
+/// `datagrams`, it relays UDP and returns the PoP's datagrams.
 fn start<T: PacketDevice>(
     dcfg: DriverConfig,
     dev: Arc<T>,
     crypto: AnyModule,
     streams: StreamSetup,
-) -> io::Result<(tokio::task::JoinHandle<io::Result<()>>, DriverHandle)> {
+    datagrams: bool,
+) -> io::Result<Running> {
     let (driver, handle) = Driver::new(dcfg, dev, crypto);
     let (driver, _) = driver.with_streams(streams)?;
-    Ok((tokio::spawn(driver.run()), handle))
+    let (driver, down) = match datagrams {
+        true => {
+            let (d, rx) = driver.with_datagrams()?;
+            (d, Some(rx))
+        }
+        false => (driver, None),
+    };
+    Ok((tokio::spawn(driver.run()), handle, down))
+}
+
+/// Start the driver over `dev`, with user-space TCP capture in front of it
+/// if `user` says so. `tun` is where the capture writes.
+#[allow(clippy::too_many_arguments)]
+fn start_capturing<T: PacketDevice, U: PacketDevice>(
+    dcfg: DriverConfig,
+    dev: Arc<T>,
+    tun: Arc<U>,
+    mtu: u16,
+    user: Option<ProxyRules>,
+    crypto: AnyModule,
+    streams: StreamSetup,
+    datagrams: bool,
+) -> io::Result<Running> {
+    let Some(rules) = user else {
+        return start(dcfg, dev, crypto, streams, datagrams);
+    };
+    let stack = Stack::new(UserConfig {
+        rules,
+        mtu: usize::from(mtu),
+        ..UserConfig::default()
+    });
+    let (new_tx, new_rx) = tokio::sync::mpsc::channel(64);
+    let split = SplitDevice::new(dev, stack.clone(), new_tx);
+    tokio::spawn(stack.run(tun));
+    let r = start(dcfg, Arc::new(split), crypto, streams, datagrams)?;
+    tokio::spawn(tresse_usertcp::serve(new_rx, r.1.clone()));
+    tracing::info!("TCP proxy in user space");
+    Ok(r)
 }
 
 /// Run the client until Ctrl-C or a fatal error.
@@ -167,21 +213,51 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         Some(p) if p.capture == Capture::User => Some(p.rules().map_err(bad)?),
         _ => None,
     };
-    let (driver, handle) = match user {
-        None => start(dcfg, tun, crypto, streams)?,
+    let udp = cfg
+        .udp
+        .as_ref()
+        .map(|u| u.rules())
+        .transpose()
+        .map_err(bad)?;
+    let mtu = cfg.tun.mtu;
+    let (driver, handle) = match udp {
+        None => {
+            let (d, h, _) = start_capturing(
+                dcfg,
+                Arc::clone(&tun),
+                tun,
+                mtu,
+                user,
+                crypto,
+                streams,
+                false,
+            )?;
+            (d, h)
+        }
         Some(rules) => {
-            let stack = Stack::new(UserConfig {
-                rules,
-                mtu: usize::from(cfg.tun.mtu),
-                ..UserConfig::default()
-            });
-            let (new_tx, new_rx) = tokio::sync::mpsc::channel(64);
-            let split = SplitDevice::new(Arc::clone(&tun), stack.clone(), new_tx);
-            tokio::spawn(stack.run(tun));
-            let (driver, handle) = start(dcfg, Arc::new(split), crypto, streams)?;
-            tokio::spawn(tresse_usertcp::serve(new_rx, handle.clone()));
-            tracing::info!("TCP proxy in user space");
-            (driver, handle)
+            let stats = Arc::new(UdpStats::default());
+            let (split, captured) = UdpSplit::new(Arc::clone(&tun), rules, Arc::clone(&stats));
+            let (d, h, down) = start_capturing(
+                dcfg,
+                Arc::new(split),
+                Arc::clone(&tun),
+                mtu,
+                user,
+                crypto,
+                streams,
+                true,
+            )?;
+            let down = down.ok_or_else(|| io::Error::other("no datagram queue"))?;
+            tokio::spawn(tresse_proxy::run_client(
+                UdpConfig::default(),
+                captured,
+                down,
+                h.clone(),
+                tun,
+                stats,
+            ));
+            tracing::info!("UDP relay on");
+            (d, h)
         }
     };
     for (p, s) in cfg.paths.iter().zip(sockets) {

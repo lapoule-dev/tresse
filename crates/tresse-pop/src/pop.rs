@@ -20,7 +20,7 @@ use tresse_crypto::{
 use tresse_io::{Driver, DriverConfig, DriverHandle, PacketDevice, Stats, StreamSetup};
 use tresse_proto::mac::MacKey;
 use tresse_proto::peek_session_id;
-use tresse_proxy::{Egress, EgressPolicy};
+use tresse_proxy::{Egress, EgressPolicy, UdpEgress};
 use tresse_stream::Side;
 
 use crate::config::{CryptoChoice, PopConfig};
@@ -323,13 +323,20 @@ impl<T: PacketDevice> Pop<T> {
         let (driver, handle) = Driver::new(cfg, device, crypto);
         let streams = StreamSetup::new(StreamCipher::new(&est.stream_keys), Side::Responder);
         let (driver, accepted) = driver.with_streams(streams)?;
-        if let Some(policy) = &self.egress {
-            let egress = Egress {
-                policy: Arc::clone(policy),
-                ..Egress::new(EgressPolicy::default())
-            };
-            tokio::spawn(egress.run(accepted));
-        }
+        let driver = match &self.egress {
+            Some(policy) => {
+                let egress = Egress {
+                    policy: Arc::clone(policy),
+                    ..Egress::new(EgressPolicy::default())
+                };
+                tokio::spawn(egress.run(accepted));
+                let (driver, datagrams) = driver.with_datagrams()?;
+                let udp = UdpEgress::new(Arc::clone(policy));
+                tokio::spawn(udp.run(datagrams, handle.clone()));
+                driver
+            }
+            None => driver,
+        };
         tokio::spawn(driver.run());
         let index = handle.add_shared_socket(Arc::clone(&self.socket)).await?;
         debug_assert_eq!(index, 0);
