@@ -125,18 +125,42 @@ chaotic, so a single row is not a trend.
 
 ## Mobile matrix (3 unstable links, 16 runs)
 
-`cargo test --release -p tresse-stream --test mobile reevaluation_matrix -- --ignored`, "all on" row:
+`cargo test --release -p tresse-stream --test mobile reevaluation_matrix -- --ignored`, "all on" row.
+`PER_RUN=1` prints each run; `SEED=n UPLOAD=0|1` runs one; `STALLS=1` and
+`TRACE=from,to,step` show where a stall happens.
 
 | | Efficiency (mean) | Longest stall | Stalls > 200 ms per run | Total stall time |
 |---|---|---|---|---|
 | before (PR 10b) | 76 % | 717 ms | 25.1 | 6 913 ms |
-| after | 75 % | 936 ms | 25.1 | 6 876 ms |
+| pause handling alone | 75 % | 936 ms | 25.1 | 6 876 ms |
+| + standby probing (below) | 76 % | 601 ms | 25.3 | 6 889 ms |
 
-Not met: the longest stall grew from 717 to 936 ms. It is the same with the
-set-aside turned off (888 ms), and with `regroup` at 0, so it comes from the
-other changes, most likely the deadlines that now wait instead of spinning.
-The mean and the number of stalls are unchanged. This needs a look at that
-one run before it is called noise.
+### The 936 ms stall
+
+Seed 8, upload, at 15.7–16.7 s. All three paths had left service. Link 1 came
+back at 15 700 ms, but path 1 was not seen again until 16 650 ms.
+
+A standby path was meant to probe every `probe_interval` (100 ms) "while it
+has traffic to carry". In practice it probed at the idle cadence (1 s) at
+both ends: activity was measured per path, and a standby path carries
+nothing itself. When the paths in service failed, finding the one that had
+come back took up to a second, depending on where the slow probe fell.
+
+Activity is now that of the session. Every data packet sent or delivered
+(at most once a millisecond) tells the paths (`Path::note_session_data`). A
+standby path then probes every 100 ms.
+
+Test `reroute.rs::a_standby_path_is_found_fast_when_the_others_fail`: the
+link of a standby path comes back as the path in service fails. The standby
+path is usable again 121 ms later; before the fix, 321 ms in this run, and
+up to about a second.
+
+The per-run stalls show how chaotic the matrix is. The same change moves
+single runs by ±200 ms in both directions, so only the mean, the total and
+an explained maximum are worth comparing.
+
+The number of stalls over 200 ms (about 25 per 40 s run) is unchanged. Their
+causes are not analysed here; that is the next item, the path state machine.
 
 ## Not covered
 
