@@ -1,0 +1,46 @@
+name: ios
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The portable crates are built for every Apple target the app ships on,
+  # and tested on the macOS host (same OS family, same libc).
+  rust:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Test on the macOS host
+        run: cargo test --workspace --all-targets
+      - name: Build for device and simulators
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            cargo build --release --target "$target" --workspace
+          done
+
+  # The Xcode project arrives with PR 12; until then the build step is a no-op.
+  app:
+    runs-on: macos-15
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Build the app and the tunnel extension for the simulator
+        run: |
+          if [ ! -d apps/ios/Tresse.xcodeproj ]; then echo "no Xcode project yet"; exit 0; fi
+          xcodebuild -project apps/ios/Tresse.xcodeproj -scheme Tresse \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build
