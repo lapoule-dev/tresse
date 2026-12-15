@@ -120,6 +120,29 @@ noisy, so this matrix also counts the stalls of more than 200 ms.
 - stale in-flight records are dropped when a path returns, and a path back
   in service always gets its probe.
 
+## Stall after a cut (found with the proxy, PR 10c)
+
+On real sockets, a proxied transfer stopped for good after one link was
+cut under full load. The sender's other path had become suspect too: the
+moved load raised its delay. Two defects kept it there:
+
+- **A lasting delay rise was never accepted.** The minimum one-way delay
+  only fell, so a path whose delay rose for good (a deeper queue, another
+  cell) stayed suspect, flapping through standby, and carried almost
+  nothing. Now a shift that lasts `delay_rebase` (2 s) while packets keep
+  arriving becomes the path's new minimum.
+- **Nothing was sent when no path was in service.** With every path
+  suspect, no tagged payload left, so no fresh measurement could come back.
+  Now a suspect path carries a probe of real data (`probe_bytes`) when no
+  path is in service. Payloads a suspect path carries are given back when
+  it goes to standby; before, only leaving service gave them back, and one
+  payload in 20,000 was never accounted for.
+
+Simulated (`tests/tagged.rs`): a cut with a 150 ms delay rise on the other
+path delivered 3148 of 20000 payloads in 20 s; now all of them. The
+re-evaluation matrix is unchanged within its noise: efficiency 76 %, stalls
+over 200 ms 6330 ms per run (6176 before).
+
 ## Not met, or not yet measured
 
 - **Efficiency is 70–77 %, not 90 %.** Two causes:

@@ -445,7 +445,8 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             // service carry a small probe of real data, so they are
             // re-evaluated at once, whatever the others do.
             let room = (usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now))
-                || s.path.can_probe(bytes);
+                || s.path.can_probe(bytes)
+                || (!any_usable && s.path.can_rescue(bytes));
             room && s.path.has_tag_room()
         });
         if let Some(best) = candidates
@@ -454,7 +455,11 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
         {
             return Ok(best);
         }
-        let warming = self.paths.iter().flatten().any(|s| s.path.can_probe(0));
+        let warming = self
+            .paths
+            .iter()
+            .flatten()
+            .any(|s| s.path.can_probe(0) || (!any_usable && s.path.can_rescue(0)));
         if any_usable || warming {
             Err(SessionError::Congested)
         } else {

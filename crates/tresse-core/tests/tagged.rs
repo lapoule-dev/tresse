@@ -195,3 +195,63 @@ fn urgent_payload_is_copied_on_a_second_path() {
     assert_eq!(delivered(true, 0), 1);
     assert_eq!(delivered(true, 1), 1);
 }
+
+/// A cut while the other path's delay rises (a deep queue filling with the
+/// moved load, a handover): that path becomes suspect too. With no path in service,
+/// nothing was sent, so no fresh measurement came back, and the sender
+/// stalled for good (the proxy's stall under a full 2 MiB window).
+#[test]
+fn a_cut_onto_a_deep_queue_does_not_stall() {
+    let mut b = capped(25, 15_000, 2);
+    b.buffer = ms(400);
+    let mut w = World::new(vec![capped(15, 30_000, 1), b], PathConfig::default());
+    let mut s = Sender::new();
+    let total = 20_000;
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, Some(total)));
+    w.links[0].up = false;
+    w.links[1].delay += ms(150);
+    w.run(Duration::from_secs(20), |w, _| s.pump(w, Some(total)));
+    s.collect(&mut w);
+    let states: Vec<_> = w
+        .client
+        .paths()
+        .map(|p| (p.id(), p.state(), p.relative_delay_us()))
+        .collect();
+    assert_eq!(
+        s.acked.len(),
+        total as usize,
+        "stalled: {} of {total} acknowledged, paths {states:?}",
+        s.acked.len()
+    );
+}
+
+/// As above, but the rise is brief (a queue that drains once the sender
+/// stops): the last measurement stays high only if nothing is sent to
+/// refresh it.
+#[test]
+fn a_cut_onto_a_brief_delay_peak_does_not_stall() {
+    let mut w = World::new(
+        vec![capped(15, 30_000, 1), capped(25, 15_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    let total = 20_000;
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, Some(total)));
+    w.links[0].up = false;
+    w.links[1].delay += ms(150);
+    w.run(ms(300), |w, _| s.pump(w, Some(total)));
+    w.links[1].delay -= ms(150);
+    w.run(Duration::from_secs(15), |w, _| s.pump(w, Some(total)));
+    s.collect(&mut w);
+    let states: Vec<_> = w
+        .client
+        .paths()
+        .map(|p| (p.id(), p.state(), p.relative_delay_us()))
+        .collect();
+    assert_eq!(
+        s.acked.len(),
+        total as usize,
+        "stalled: {} of {total} acknowledged, paths {states:?}",
+        s.acked.len()
+    );
+}
