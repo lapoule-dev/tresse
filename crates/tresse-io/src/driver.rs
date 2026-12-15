@@ -107,6 +107,10 @@ pub struct PathInfo {
     /// what keeps a path suspect or full.
     pub relative_delay_us: i64,
     pub in_flight: u64,
+    /// Estimated bandwidth, kbit/s, and the window striped traffic may
+    /// fill (ADR 0021), bytes.
+    pub bandwidth_kbps: u32,
+    pub stripe_window: u64,
     pub remote: Option<SocketAddr>,
 }
 
@@ -786,6 +790,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 lost: p.counters().1,
                 relative_delay_us: p.relative_delay_us(),
                 in_flight: p.bytes_in_flight(),
+                bandwidth_kbps: p.bandwidth_kbps(),
+                stripe_window: p.stripe_window(),
                 remote: self
                     .bindings
                     .get(usize::from(p.id()))

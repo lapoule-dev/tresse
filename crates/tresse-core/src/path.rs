@@ -200,6 +200,9 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     acked_total: u64,
     loss_q16: u32,
     peer_delivery_kbps: u32,
+    /// One-way delay above its floor that the peer measured on this path,
+    /// µs: our own queue towards it, as it sees it.
+    peer_rel_delay_us: i64,
     /// Windowed maximum of the delivery rates the peer reported, and when it
     /// was set.
     bandwidth_kbps: u32,
@@ -228,6 +231,10 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     /// Bytes in flight reached half the window this round: the inner
     /// sender, not its own demand, was what limited the rate.
     round_full: bool,
+    /// The sender was held by this path (window, pace or ingress drop)
+    /// since the last bandwidth sample: the next sample measures the link,
+    /// not the sender's demand (BBRv3, draft-ietf-ccwg-bbr §4.1.2, §5.5.4).
+    limited_since_sample: bool,
     rtt: RttEstimator,
     /// Fates of tagged payloads not yet collected by the session. Together
     /// with the tagged records in `sent`, never more than `H` (see
@@ -291,6 +298,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             acked_total: 0,
             loss_q16: 0,
             peer_delivery_kbps: 0,
+            peer_rel_delay_us: 0,
             bandwidth_kbps: 0,
             bandwidth_at: now,
             min_rtt_us: 0,
@@ -305,6 +313,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             cycle_phase: 0,
             cycle_start: now,
             round_full: false,
+            limited_since_sample: false,
             rtt: RttEstimator::new(cfg.initial_rtt),
             outcomes: Ring::default(),
             replay: ReplayWindow::default(),
@@ -423,6 +432,49 @@ impl<const H: usize, const R: usize> Path<H, R> {
         (bdp.saturating_mul(u64::from(gain_pct)) / 100).max(floor)
     }
 
+    /// Window for striped payloads, bytes (ADR 0021). Before any measure,
+    /// `min_cwnd`. Then one bandwidth-delay product, plus the window gain's
+    /// excess capped at half the delay paths are judged by at the measured
+    /// rate: a queue that cannot alone make the path look failing. At
+    /// least `stripe_min_window`, so losses not yet detected, which stay in
+    /// flight, do not close it on a slow, lossy path. What does not fit
+    /// waits in the relay's ingress queue (FQ-CoDel), not in the path's.
+    pub fn stripe_window(&self) -> u64 {
+        if self.bandwidth_kbps == 0 || self.min_rtt_us == 0 {
+            return u64::from(self.cfg.min_cwnd);
+        }
+        let budget_us = self.delay_threshold_us() / 2;
+        let span = self
+            .min_rtt_us
+            .saturating_add(micros(self.cfg.feedback_interval));
+        let bdp = u64::from(self.bandwidth_kbps).saturating_mul(span) / 8_000;
+        let gain_pct = if self.startup {
+            self.cfg.startup_gain_pct
+        } else {
+            self.cfg.cwnd_gain.saturating_mul(100)
+        };
+        let excess = bdp.saturating_mul(u64::from(gain_pct.saturating_sub(100))) / 100;
+        let budget = u64::try_from(budget_us).unwrap_or(0);
+        let cap = u64::from(self.bandwidth_kbps).saturating_mul(budget) / 8_000;
+        bdp.saturating_add(excess.min(cap))
+            .max(u64::from(self.cfg.stripe_min_window))
+    }
+
+    /// Whether a striped payload of `bytes` fits the path now: within
+    /// [`Path::stripe_window`], and while the queue the peer measures
+    /// towards it stays within the budget. The window rests on the minimum
+    /// RTT, which the reverse direction's queue can inflate for its whole
+    /// span; the peer's measure is the queue itself.
+    pub fn has_stripe_room(&self, bytes: usize) -> bool {
+        self.bytes_in_flight().saturating_add(bytes as u64) <= self.stripe_window()
+            && self.peer_rel_delay_us <= self.delay_threshold_us() / 2
+    }
+
+    /// Account a striped payload in the pace (tagged ones are on their own).
+    pub(crate) fn pace_stripe(&mut self, now: Instant, bytes: usize) {
+        self.pace(now, u32::try_from(bytes).unwrap_or(u32::MAX));
+    }
+
     /// Whether the path is in start-up (ADR 0007).
     pub fn in_startup(&self) -> bool {
         self.startup
@@ -520,6 +572,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
     /// follow tell what the link can carry (see `end_round`).
     pub fn note_limited(&mut self) {
         self.round_full = true;
+        self.limited_since_sample = true;
     }
 
     /// Account a tagged payload of `bytes` in the pace, and move the phases.
@@ -623,6 +676,14 @@ impl<const H: usize, const R: usize> Path<H, R> {
             && queued
             && kbps > 0
             && kbps < self.bandwidth_kbps;
+        // An application-limited sample measures the sender, not the link:
+        // it may raise the estimate, never replace it once the window
+        // expired (BBRv3 §5.5.4: the filter advances only on samples that
+        // are not application-limited). A flow that sends little on a path
+        // keeps the capacity last measured there, which it needs the moment
+        // another path fails.
+        let app_limited = !core::mem::take(&mut self.limited_since_sample);
+        let expired = expired && !app_limited;
         if kbps >= self.bandwidth_kbps || expired {
             self.bandwidth_kbps = kbps;
             self.bandwidth_at = now;
@@ -753,8 +814,9 @@ impl<const H: usize, const R: usize> Path<H, R> {
             }
         }
         self.in_flight = self.in_flight.saturating_add(u64::from(bytes32));
-        if data && self.in_flight.saturating_mul(2) >= self.cwnd() {
+        if data && self.in_flight.saturating_mul(2) >= self.cwnd().min(self.stripe_window()) {
             self.round_full = true;
+            self.limited_since_sample = true;
         }
         Ok(seq)
     }
@@ -913,6 +975,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 self.rtt_sample(now, Duration::from_micros(sample as u64));
             }
             self.peer_delivery_kbps = s.delivery_rate_kbps;
+            self.peer_rel_delay_us = i64::from(s.relative_delay_us);
             self.bandwidth_sample(now, s.delivery_rate_kbps);
         }
 
@@ -1042,7 +1105,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         self.resumed_at = Some(now);
     }
 
-    fn delay_threshold_us(&self) -> i64 {
+    pub fn delay_threshold_us(&self) -> i64 {
         let threshold = micros(self.cfg.delay_shift).max(self.owd_var_us.saturating_mul(4));
         i64::try_from(threshold).unwrap_or(i64::MAX)
     }

@@ -46,6 +46,13 @@ pub struct PathConfig {
     /// Floor of the per-path congestion window, bytes: also the window
     /// before the first rate measurement.
     pub min_cwnd: u32,
+    /// Floor of the window that holds striped payloads once the path's
+    /// rate is measured, bytes. `min_cwnd` is sized for a fast link before
+    /// any measure; on a slow one it is far more than its buffer, and a
+    /// striped flow held only by it fills the queue until the path looks
+    /// failing (ADR 0021). 16 KiB starved a 2.4 Mbit/s flow on paths with
+    /// 8 % loss; 32 KiB does not.
+    pub stripe_min_window: u32,
     /// Congestion window over the estimated bandwidth-delay product, ×.
     /// Above 1 so the sending rate can exceed the last measure and find
     /// the link's capacity.
@@ -102,6 +109,7 @@ impl Default for PathConfig {
             initial_rtt: Duration::from_millis(100),
             reorder_threshold: 3,
             min_cwnd: 256 * 1024,
+            stripe_min_window: 32 * 1024,
             cwnd_gain: 2,
             bandwidth_window: Duration::from_secs(1),
             min_rtt_window: Duration::from_secs(10),
