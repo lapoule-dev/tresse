@@ -300,6 +300,36 @@ fn a_lost_tail_is_declared_lost() {
     );
 }
 
+/// As [`a_lost_tail_is_declared_lost`], with no traffic at all from the
+/// peer afterwards: the sender has nothing more to send (its peer's credit
+/// is used up) and the peer has nothing to say. Only feedback may resolve
+/// the tail (the user-space TCP test stalled this way under CPU load).
+#[test]
+fn a_lost_tail_is_declared_lost_without_return_traffic() {
+    let mut w = World::new(vec![capped(15, 30_000, 1)], PathConfig::default());
+    let mut s = Sender::new();
+    w.run(Duration::from_secs(1), |w, _| s.pump(w, Some(2_000)));
+    let sent = s.next;
+    w.links[0].loss_permille = 1000;
+    let tail = sent + 4;
+    w.run(ms(5), |w, _| s.pump(w, Some(tail)));
+    w.links[0].loss_permille = 0;
+    w.run(Duration::from_secs(3), |w, _| s.collect(w));
+    let lost_tail = s.resend.iter().filter(|&&t| t >= sent).count();
+    let paths: Vec<_> = w
+        .client
+        .paths()
+        .map(|p| (p.state(), p.bytes_in_flight()))
+        .collect();
+    assert!(s.next > sent, "the tail was not sent");
+    assert_eq!(
+        lost_tail,
+        (s.next - sent) as usize,
+        "tail of {} payloads, {lost_tail} declared lost, paths {paths:?}",
+        s.next - sent
+    );
+}
+
 /// A queue that keeps the delay of a path hovering at the threshold of a
 /// delay shift (60 ms above its floor) must not take the path in and out of
 /// service at every report: each exit gives back what is in flight, the
