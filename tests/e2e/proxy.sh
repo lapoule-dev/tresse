@@ -8,9 +8,12 @@
 # The PoP neither forwards nor NATs: a TCP connection from tc to ti works
 # only if the client proxy terminates it and the PoP opens it again.
 #
-# Usage: tests/e2e/proxy.sh <bin-dir> [null|wireguard]
+# Capture: tproxy (kernel TCP, ADR 0011) or user (smoltcp on the TUN,
+# ADR 0012: the code path of iOS).
+#
+# Usage: tests/e2e/proxy.sh <bin-dir> [null|wireguard] [tproxy|user]
 set -euo pipefail
-BIN="$(cd "$1" && pwd)"; CRYPTO="${2:-wireguard}"
+BIN="$(cd "$1" && pwd)"; CRYPTO="${2:-wireguard}"; CAPTURE="${3:-tproxy}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"; NS="tc tp ti"
 REPORT="$WORK/report.md"
@@ -94,6 +97,7 @@ interface = "vb0"
 pop = "10.2.0.2:51820"
 carrier = 208010
 [proxy]
+capture = "$CAPTURE"
 listen = ["0.0.0.0:7071"]
 TOML
 
@@ -102,7 +106,7 @@ ip netns exec tp "$BIN/tresse-pop" run -c "$WORK/pop.toml" > "$WORK/pop.log" 2>&
 sleep 0.5
 ip netns exec ti iperf3 -s -D --logfile "$WORK/iperf-server.log"
 ip netns exec tc "$BIN/tresse-client" run -c "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
-ip netns exec tc "$HERE/../../scripts/client-tproxy.sh" 7071 all
+if [ "$CAPTURE" = tproxy ]; then ip netns exec tc "$HERE/../../scripts/client-tproxy.sh" 7071 all; fi
 
 ctl() { ip netns exec tc "$BIN/tresse-ctl" -s "$WORK/client.sock" status; }
 for _ in $(seq 1 50); do
@@ -113,7 +117,7 @@ done
 sleep 0.3
 
 {
-  echo "## tresse split TCP proxy ($CRYPTO)"
+  echo "## tresse split TCP proxy ($CRYPTO, capture $CAPTURE)"
   echo
   echo "$LINKS The PoP does not forward IP: TCP works only through the proxy."
   echo

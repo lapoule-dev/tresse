@@ -1,0 +1,27 @@
+[package]
+name = "tresse-usertcp"
+description = "tresse user-space TCP termination (smoltcp): TCP connections taken from a packet device and carried in tresse streams, for platforms without TPROXY."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresse-io = { path = "../tresse-io" }
+tresse-proxy = { path = "../tresse-proxy" }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "async"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tresse-core = { path = "../tresse-core" }
+tresse-adapt = { path = "../tresse-adapt" }
+tresse-crypto = { path = "../tresse-crypto" }
+tresse-proto = { path = "../tresse-proto" }
+tresse-stream = { path = "../tresse-stream" }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt", "rt-multi-thread", "net", "io-util"] }
+
+[lints]
+workspace = true

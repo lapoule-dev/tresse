@@ -15,6 +15,7 @@ tresse-adapt = { path = "../tresse-adapt" }
 tresse-crypto = { path = "../tresse-crypto" }
 tresse-io = { path = "../tresse-io" }
 tresse-proxy = { path = "../tresse-proxy" }
+tresse-usertcp = { path = "../tresse-usertcp" }
 tresse-stream = { path = "../tresse-stream" }
 tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt", "rt-multi-thread", "signal", "io-util", "process"] }
 serde = { version = "1", features = ["derive"] }

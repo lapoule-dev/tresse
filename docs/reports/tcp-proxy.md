@@ -7,7 +7,7 @@ client, a tresse stream per connection, kernel TCP from the PoP.
 
 ```
 cargo test -p tresse-proxy                                  # loopback, two drivers
-sudo tests/e2e/proxy.sh target/release wireguard           # namespaces
+sudo tests/e2e/proxy.sh target/release wireguard [tproxy|user]   # namespaces
 sudo MODES="tresse-wg proxy-wg wg-only" bench/run.sh target/release out   # bench
 ```
 
@@ -34,6 +34,18 @@ the same test hangs (checked). Links without added delay or rate.
 | Download across the cut of link A at 2 s (1 s intervals) | 512, 462, 824, 767, 693, 668 Mbit/s | 893, 919, 830, 725, 664, 655 Mbit/s |
 
 No interval is empty across the cut: the connection is not interrupted.
+
+With the user-space capture (smoltcp on the TUN, ADR 0012):
+
+| Measure | null module | embedded WireGuard |
+|---|---|---|
+| Upload, one connection | 803 Mbit/s | 776 Mbit/s |
+| Download, one connection | 915 Mbit/s | 948 Mbit/s |
+| Denied destination: reset after | 3 ms | 4 ms |
+| Download across the cut (1 s intervals) | 480, 298, 901, 701, 636, 653 Mbit/s | 880, 548, 897, 811, 693, 680 Mbit/s |
+
+The user-space stack costs about a fifth of the upload here; the download
+is unchanged.
 
 ## Bench under netem (CI)
 
