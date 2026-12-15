@@ -1042,7 +1042,7 @@ impl<const P: usize, const H: usize, const R: usize> Session<P, H, R> {
             .flatten()
             .filter_map(|s| s.path.poll_timeout(now))
             .chain(paced)
-            .chain(self.regroup_until)
+            .chain(self.regroup_until.filter(|&t| t > now))
             .min()
     }
 
