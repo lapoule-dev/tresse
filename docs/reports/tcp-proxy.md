@@ -78,6 +78,28 @@ Run of commit dc7689a (stream window 512 KiB):
 - **Aggregation stays not met** (28.8 against 30 Mbit/s). The window is not
   the lever; next to examine is the split between paths under a capped
   queue, and the silence threshold (60 ms) on slow, loaded hosts.
+
+Run of commit 03170ac (512 KiB; flapping at the delay threshold fixed;
+paths evaluated after reading; a stream's end kept for a late reader):
+
+| Scenario | proxy-wg | tresse-wg | wg-only |
+|---|---|---|---|
+| `cap` | **34.0** Mbit/s | 13.1 | 27.0 |
+| `cap-cut-a` | 19.1 | 11.0 | 0 |
+| `loss-both` | **29.4** | 3.2 | 1.6 |
+| `loss-ramp` | **31.7** | 13.5 | 12.2 |
+
+- **Aggregation: met on this run.** 34.0 Mbit/s is above the best single
+  link (30).
+- **Not yet established.** It is one run, and runs vary widely:
+  - `tresse-wg` on `cap` gave 26.3 before and 13.1 here, with nothing
+    changed on its path;
+  - `loss-both` gave 34.1 before and 29.4 here.
+
+  The claim needs several runs per commit, which the bench does not do
+  yet.
+- **Under loss: still met.** The proxied flow carries 9 times plain TCP's
+  throughput with 3 % and 1 % loss, and 2.3 times on the ramp.
 - **Cut under load:** 16.5 against 12.1 Mbit/s, with one empty second
   after the cut (the in-flight data of the dead path is repaired on B).
   The interactive probe crossed the cut with a 43 ms perceived outage.
