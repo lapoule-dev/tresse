@@ -1,0 +1,173 @@
+# tresse
+
+**The network stack for travellers and unstable networks.**
+
+`tresse` (French for *braid*) weaves every link a device has — cellular,
+tethered phones, public Wi-Fi, Ethernet — into one connection that holds:
+traffic is spread over all of them, moved off a failing link within
+milliseconds, and sessions survive outages. A device talks to a **PoP**
+(point of presence) on a server; the PoP is the fixed end of the braid and
+the exit to the Internet.
+
+It is meant for the train, the car, the conference hall and the places
+where networks fail: a video call should not notice a tunnel, a download
+should use every link at once.
+
+> Status: in development. The core, the Linux client and the Linux PoP
+> work end to end; the iOS client is next, then Android. See
+> [ROADMAP.md](ROADMAP.md).
+
+## How it works
+
+```
+ device                                                   PoP (Linux server)
+┌──────────────────────────────┐                        ┌──────────────────────────┐
+│ apps                         │   UDP, one socket per  │                          │
+│  │ TCP   → split proxy ─┐    │   link, IPv4 or IPv6   │  streams → kernel TCP ─┐ │
+│  │ UDP   → relay ───────┤    │ ═══ cellular ════════► │  datagrams → UDP ──────┤ │
+│  │ other → tunnel ──────┤    │ ═══ Wi-Fi ═══════════► │  packets → TUN ────────┼─► Internet
+│                    tresse    │ ═══ tethered phone ══► │                tresse  │ │
+│                    session   │                        │                session ┘ │
+└──────────────────────────────┘                        └──────────────────────────┘
+```
+
+- **One session, many paths.** Every link is a path of one session. A
+  sans-I/O core measures each path (delay, loss, rate) and schedules each
+  packet by its class: control and real-time packets duplicated on the two
+  best uncorrelated paths, bulk spread by flowlets, a single flow striped
+  over every path with a reorder buffer at the other end.
+- **Fast rerouting.** A path is suspected after about three feedback
+  intervals of silence; what was in flight on it is sent again on a path
+  still in service (reinjection). Rerouting takes under 50 ms.
+- **TCP replaced on the unstable segment.** Application TCP is terminated
+  on the device (TPROXY on Linux, a user-space stack on iOS) and carried in
+  `tresse` streams, built for links that fail; the PoP opens the real TCP
+  connection towards the server.
+- **UDP and interactive flows.** UDP (calls, video, games, QUIC) is relayed
+  as unreliable datagrams; flows found interactive — by marking, port or
+  behaviour, whatever their protocol — are protected by a sliding-window
+  forward error correction code whose rate follows the loss.
+- **Cryptography off the data path.** Payloads are opaque to the
+  transport: a replaceable module seals them (WireGuard's, embedded, or
+  none for tests). Headers are authenticated before any state changes.
+- **Embeddable core.** `tresse-proto` and `tresse-core` are `no_std`,
+  allocate nothing, use no floating point and have no panicking path: the
+  same core can run in an app extension, a router or a kernel.
+- **Fast on Linux.** TUN and UDP segmentation offloads, batched system
+  calls, and a PoP sharded per core with the kernel steering each session's
+  datagrams to its core.
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `tresse-proto` | Wire format: header, control frames. `no_std`, no I/O |
+| `tresse-core` | Paths, sessions, scheduling, rerouting, rate control. `no_std`, no I/O |
+| `tresse-adapt` | Classification, flow labels, forward error correction. `no_std`, no I/O |
+| `tresse-crypto` | Crypto modules and session establishment (Noise IK) |
+| `tresse-stream` | Reliable multiplexed streams over a session |
+| `tresse-io` | Sockets bound to interfaces, TUN, the event loop driving the core |
+| `tresse-proxy` | Split TCP proxy and UDP relay |
+| `tresse-usertcp` | User-space TCP termination (smoltcp), for platforms without TPROXY |
+| `tresse-client` | Linux client daemon and `tresse-ctl` |
+| `tresse-pop` | PoP daemon |
+| `tresse-bench` | Test bench: scenarios, probes, micro-benchmarks |
+
+Everything is Rust. Swift and Kotlin are used only where iOS or Android
+leave no choice (the tunnel entry point, a few platform APIs, thin UI).
+
+## Measured
+
+On one 4-vCPU machine, client and PoP in network namespaces joined by two
+virtual links, WireGuard encryption (`tests/e2e/netns.sh`):
+
+| | Before offloads | Now |
+|---|---|---|
+| TCP through the tunnel, both links | 0.81 Gbit/s | 3.2 Gbit/s |
+| CPU per Gbit carried, client / PoP | 0.87 s / 1.60 s | 0.25 s / 0.31 s |
+
+Other results, each with its method and its misses, are in
+[docs/reports](docs/reports): rerouting (`gate-a.md`, `gate-b.md`),
+aggregation of one TCP flow and of one UDP flow (`tcp-proxy.md`,
+`udp-stripe.md`), error correction of calls (`interactive-fec.md`),
+offloads (`offloads.md`).
+
+## Build and test
+
+Rust 1.97 (pinned in `rust-toolchain.toml`).
+
+```sh
+cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check
+```
+
+End-to-end tests run as root in network namespaces (Linux):
+
+```sh
+sudo tests/e2e/netns.sh target/release wireguard   # tunnel, link cut, throughput
+sudo tests/e2e/proxy.sh target/release wireguard   # split TCP proxy
+sudo tests/e2e/probes.sh target/release wireguard tproxy  # ping, traceroute, UDP, IPv6
+```
+
+## Running it
+
+```sh
+tresse-pop keygen        # on the server, and tresse-client keygen on the device
+tresse-pop run -c pop.toml
+tresse-client run -c client.toml
+tresse-ctl -s /run/tresse.sock status
+```
+
+```toml
+# pop.toml
+listen = "0.0.0.0:51820"
+private_key = "…"
+crypto = "wireguard"
+[tun]
+name = "tresse0"
+address = "10.77.0.1"
+prefix = 24
+[[device]]
+name = "laptop"
+public_key = "…"
+address = "10.77.0.2"
+```
+
+```toml
+# client.toml
+private_key = "…"
+pop_public_key = "…"
+crypto = "wireguard"
+control = "/run/tresse.sock"
+routes = ["0.0.0.0/0"]
+[tun]
+name = "tresse0"
+address = "10.77.0.2"
+prefix = 24
+[[path]]
+id = 0
+interface = "wlan0"
+pop = "203.0.113.10:51820"
+[[path]]
+id = 1
+interface = "wwan0"
+pop = "203.0.113.10:51820"
+```
+
+NAT at the PoP is the host's: `scripts/pop-nat.sh`. Capture of TCP and UDP
+for the proxy and relay: `scripts/client-tproxy.sh`.
+
+## Documents
+
+- [BRIEF.md](BRIEF.md): the specification — the promise, principles,
+  targets.
+- [ROADMAP.md](ROADMAP.md): the sequence of pull requests.
+- [docs/adr](docs/adr): one record per architecture decision.
+- [docs/reports](docs/reports): one report per measurement.
+- [CLAUDE.md](CLAUDE.md): working rules for contributors.
+
+## License
+
+MIT or Apache-2.0, at your option.
