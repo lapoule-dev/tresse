@@ -51,7 +51,11 @@ const BUF: usize = 2048;
 /// Datagrams injected for shared sockets, queued for the loop.
 const INBOUND_QUEUE: usize = 1024;
 /// Datagrams one core call may produce before the outbox drops.
-const OUTBOX_ITEMS: usize = 64;
+const OUTBOX_ITEMS: usize = 128;
+/// Room kept in the outbox for one more core call (duplicates on every path).
+const OUTBOX_HEADROOM: usize = 16;
+/// Most datagrams in one offloaded send (the kernel takes up to 64).
+const GSO_SEGMENTS: usize = 32;
 /// Deliveries one datagram may produce (one, in practice).
 const INBOX_ITEMS: usize = 8;
 /// Relayed datagrams queued each way: past this they are dropped, as a
@@ -114,6 +118,8 @@ pub struct Stats {
     pub device_tx: u64,
     pub udp_rx: u64,
     pub udp_tx: u64,
+    /// Offloaded sends: each carried several of `udp_tx`.
+    pub udp_gso: u64,
     /// Datagrams the session rejected (bad MAC, replay, malformed).
     pub rejected: u64,
     /// Inner packets dropped: no usable path, too large, crypto refusal.
@@ -383,6 +389,8 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     inbound_rx: mpsc::Receiver<Inbound>,
     commands: mpsc::Receiver<Command>,
     outbox: Outbox,
+    /// Datagrams of one offloaded send, end to end.
+    gather: Vec<u8>,
     inbox: Inbox,
     stats: Stats,
     /// Streams, if enabled; their applications' messages, and their wake-up.
@@ -396,11 +404,48 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     fec: FecFlows,
 }
 
-#[derive(Debug)]
 struct SocketSlot {
     socket: Arc<UdpSocket>,
     /// Whether the loop reads it; a shared socket is fed by injection.
     read: bool,
+    /// Segmentation offload: several datagrams to one remote in one call.
+    gso: Option<quinn_udp::UdpSocketState>,
+}
+
+impl std::fmt::Debug for SocketSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocketSlot")
+            .field("socket", &self.socket)
+            .field("read", &self.read)
+            .field(
+                "gso",
+                &self
+                    .gso
+                    .as_ref()
+                    .map(quinn_udp::UdpSocketState::max_gso_segments),
+            )
+            .finish()
+    }
+}
+
+/// The offload state for a socket of `family`, or `None` where the kernel
+/// cannot segment UDP.
+///
+/// Made on a throwaway socket: making it on the path socket would switch
+/// that socket to `IP_PMTUDISC_PROBE`, and datagrams larger than a link's
+/// MTU would then be dropped on the way instead of fragmented here (ADR 0019).
+/// The state only records what the kernel supports.
+fn gso_state(local: SocketAddr) -> Option<quinn_udp::UdpSocketState> {
+    if std::env::var("TRESSE_UDP_GSO").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let any: SocketAddr = match local {
+        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let probe = std::net::UdpSocket::bind(any).ok()?;
+    let state = quinn_udp::UdpSocketState::new((&probe).into()).ok()?;
+    (state.max_gso_segments() > 1).then_some(state)
 }
 
 /// Wait until one of the sockets the loop reads has a datagram, read it
@@ -490,6 +535,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             inbound_rx,
             commands,
             outbox: Outbox::new(),
+            gather: Vec::with_capacity(GSO_SEGMENTS * 2048),
             inbox: Inbox {
                 buf: Vec::with_capacity(BUF),
                 items: Vec::new(),
@@ -603,7 +649,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 }
             }
         }
-        self.flush_outbox();
+        self.flush_if_full();
     }
 
     /// Repairs of the protected flows that stopped sending with frames not
@@ -636,7 +682,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 }
             }
         }
-        self.flush_outbox();
+        self.flush_if_full();
     }
 
     /// Seal one relay or FEC frame of `flow` and hand it to the session;
@@ -711,7 +757,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 let mut sealed = [0u8; 64];
                 if let Some(r) = out.get(..n) {
                     self.send_frame(f.flow, Class::Rt, r, &mut sealed);
-                    self.flush_outbox();
+                    self.flush_if_full();
                 }
             }
         }
@@ -790,7 +836,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 self.session
                     .send_tagged(now, 0, ptype, payload, t.tag, &mut self.outbox)
             };
-            self.flush_outbox();
+            self.flush_if_full();
             if let Err(e) = r {
                 tracing::debug!(error = ?e, tag = t.tag, "tagged send refused");
                 host.stats.send_refused += 1;
@@ -818,7 +864,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             .iter()
             .position(Option::is_none)
             .unwrap_or(self.sockets.len());
-        let slot = Some(SocketSlot { socket, read });
+        let gso = socket.local_addr().ok().and_then(gso_state);
+        let slot = Some(SocketSlot { socket, read, gso });
         match self.sockets.get_mut(index) {
             Some(s) => *s = slot,
             None => self.sockets.push(slot),
@@ -847,31 +894,114 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         }
     }
 
-    /// Send everything the last core call produced.
+    /// Send what the core produced if the outbox is close to full; the
+    /// rest goes at the end of the loop's turn, in batches.
+    fn flush_if_full(&mut self) {
+        if self.outbox.items.len() + OUTBOX_HEADROOM > OUTBOX_ITEMS {
+            self.flush_outbox();
+        }
+    }
+
+    /// Send everything the core produced since the last flush. Datagrams to
+    /// the same remote through the same socket go in one call where the
+    /// kernel segments them (UDP GSO): equal sizes, the last one may be
+    /// shorter. Order is kept per remote, which is all a path sees.
     fn flush_outbox(&mut self) {
-        for &(path_id, start, len) in &self.outbox.items {
-            let Some(binding) = self.bindings.get(usize::from(path_id)).copied().flatten() else {
+        let n = self.outbox.items.len();
+        let mut done = 0u128;
+        for i in 0..n {
+            if done & (1u128 << i) != 0 {
+                continue;
+            }
+            let Some(&(path_id, _, len)) = self.outbox.items.get(i) else {
+                break;
+            };
+            let Some((sock, remote)) = self.route(path_id) else {
+                done |= 1u128 << i;
                 self.stats.udp_dropped += 1;
                 continue;
             };
-            let (Some(Some(SocketSlot { socket, .. })), Some(remote)) =
-                (self.sockets.get(binding.socket), binding.remote)
-            else {
-                self.stats.udp_dropped += 1;
+            let Some(Some(slot)) = self.sockets.get(sock) else {
                 continue;
             };
-            let Some(bytes) = self.outbox.buf.get(start..start + len) else {
-                continue;
+            let max = slot
+                .gso
+                .as_ref()
+                .map_or(1, quinn_udp::UdpSocketState::max_gso_segments)
+                .min(GSO_SEGMENTS);
+            // Gather this remote's run, from item i on.
+            self.gather.clear();
+            let mut count = 0usize;
+            for j in i..n {
+                if count >= max || done & (1u128 << j) != 0 {
+                    continue;
+                }
+                let Some(&(pj, sj, lj)) = self.outbox.items.get(j) else {
+                    break;
+                };
+                if pj != path_id
+                    && self
+                        .bindings
+                        .get(usize::from(pj))
+                        .copied()
+                        .flatten()
+                        .is_none_or(|b| b.socket != sock || b.remote != Some(remote))
+                {
+                    continue;
+                }
+                if count > 0 && lj > len {
+                    break;
+                }
+                let Some(bytes) = self.outbox.buf.get(sj..sj + lj) else {
+                    break;
+                };
+                self.gather.extend_from_slice(bytes);
+                done |= 1u128 << j;
+                count += 1;
+                if lj < len {
+                    break;
+                }
+            }
+            let sent = match (&slot.gso, count) {
+                (Some(state), 2..) => state
+                    .try_send(
+                        (&*slot.socket).into(),
+                        &quinn_udp::Transmit {
+                            destination: remote,
+                            ecn: None,
+                            contents: &self.gather,
+                            segment_size: Some(len),
+                            src_ip: None,
+                        },
+                    )
+                    .is_ok(),
+                _ => false,
             };
-            match socket.try_send_to(bytes, remote) {
-                Ok(_) => self.stats.udp_tx += 1,
-                Err(_) => self.stats.udp_dropped += 1,
+            if sent {
+                self.stats.udp_tx += count as u64;
+                self.stats.udp_gso += 1;
+                continue;
+            }
+            // One by one: a single datagram, no offload, or the kernel
+            // refused the batch (it then stops offering offload).
+            for chunk in self.gather.chunks(len) {
+                match slot.socket.try_send_to(chunk, remote) {
+                    Ok(_) => self.stats.udp_tx += 1,
+                    Err(_) => self.stats.udp_dropped += 1,
+                }
             }
         }
         self.stats.udp_dropped += self.outbox.dropped;
         self.outbox.buf.clear();
         self.outbox.items.clear();
         self.outbox.dropped = 0;
+    }
+
+    /// The socket and remote a path sends through.
+    fn route(&self, path_id: u8) -> Option<(usize, SocketAddr)> {
+        let b = self.bindings.get(usize::from(path_id)).copied().flatten()?;
+        let remote = b.remote?;
+        matches!(self.sockets.get(b.socket), Some(Some(_))).then_some((b.socket, remote))
     }
 
     /// Hand a sealed payload to the session.
@@ -889,7 +1019,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 self.stats.send_dropped += 1;
             }
         }
-        self.flush_outbox();
+        self.flush_if_full();
     }
 
     fn handle_sealed(
@@ -963,7 +1093,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 self.stats.rejected += 1;
             }
         }
-        self.flush_outbox();
+        self.flush_if_full();
 
         let items = std::mem::take(&mut self.inbox.items);
         let buf = std::mem::take(&mut self.inbox.buf);
@@ -1030,7 +1160,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         self.stats.timer_runs += 1;
         let now = self.now();
         self.session.on_timeout(now, &mut self.outbox);
-        self.flush_outbox();
+        self.flush_if_full();
         while let Some(e) = self.session.poll_event() {
             match e {
                 Event::PathAdded(id) => tracing::debug!(path = id, "path added"),
@@ -1258,6 +1388,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             if self.session.poll_timeout(now).is_some_and(|t| t <= now) {
                 self.on_timer();
             }
+            self.flush_outbox();
         };
         self.sockets.clear();
         result
