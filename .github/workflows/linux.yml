@@ -44,6 +44,33 @@ jobs:
       - name: Simulator (release, sweeps)
         run: cargo test --release -p tresse-sim -- --include-ignored --skip known_ --nocapture
 
+  # Debian packages of the PoP and of the client, and the PoP's image.
+  package:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/build-deb.sh pop
+      - run: packaging/build-deb.sh client
+      - name: Install both and run them
+        run: |
+          sudo apt-get install -y ./target/deb/tresse-pop_*.deb ./target/deb/tresse-client_*.deb
+          tresse-pop keygen > /dev/null
+          tresse-client keygen > /dev/null
+          systemctl cat tresse-pop tresse-client > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.os }}
+          path: target/deb/*.deb
+      - name: PoP image
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          docker build -f packaging/docker/Dockerfile.pop -t tresse-pop .
+          docker run --rm tresse-pop keygen > /dev/null
+
   # The embeddable crates must build with no operating system (ADR 0003).
   no-std:
     runs-on: ubuntu-latest

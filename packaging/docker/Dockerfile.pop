@@ -1,0 +1,24 @@
+# tresse PoP. Build from the repository root:
+#   docker build -f packaging/docker/Dockerfile.pop -t tresse-pop .
+# Run (the container sets up its own NAT, so it needs the capability, the
+# TUN device and forwarding):
+#   docker run -d --name tresse-pop --restart unless-stopped \
+#     --cap-add NET_ADMIN --device /dev/net/tun \
+#     --sysctl net.ipv4.ip_forward=1 \
+#     -p 51820:51820/udp \
+#     -v /etc/tresse/pop.toml:/etc/tresse/pop.toml:ro tresse-pop
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p tresse-pop
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nftables iproute2 procps \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/tresse-pop /usr/bin/tresse-pop
+COPY scripts/pop-nat.sh packaging/pop/pop-post-start.sh /usr/share/tresse/
+COPY packaging/docker/pop-entrypoint.sh /usr/bin/pop-entrypoint.sh
+EXPOSE 51820/udp
+ENTRYPOINT ["/usr/bin/pop-entrypoint.sh"]
+CMD ["run", "--config", "/etc/tresse/pop.toml"]

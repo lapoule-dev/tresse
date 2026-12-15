@@ -1,0 +1,14 @@
+[Unit]
+Description=tresse client
+Documentation=https://github.com/valdo404/tresse
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/tresse-client run --config /etc/tresse/client.toml
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=tresse
+
+[Install]
+WantedBy=multi-user.target
