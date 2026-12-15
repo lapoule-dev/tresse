@@ -227,6 +227,8 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     owd_min: Option<i64>,
     owd_rel_us: i64,
     owd_var_us: u64,
+    /// Since when the delay is shifted without a break (see `delay_rebase`).
+    owd_shift_since: Option<Instant>,
     rx_window_bytes: u64,
     rx_window_start: Instant,
     rx_rate_kbps: u32,
@@ -287,6 +289,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             owd_min: None,
             owd_rel_us: 0,
             owd_var_us: 0,
+            owd_shift_since: None,
             rx_window_bytes: 0,
             rx_window_start: now,
             rx_rate_kbps: 0,
@@ -517,6 +520,17 @@ impl<const H: usize, const R: usize> Path<H, R> {
     pub fn can_probe(&self, bytes: usize) -> bool {
         self.state == PathState::Active
             && self.warmup < self.cfg.warmup_bulk
+            && self.validated
+            && self.bytes_in_flight().saturating_add(bytes as u64)
+                <= u64::from(self.cfg.probe_bytes)
+    }
+
+    /// Whether this suspect path may carry `bytes` more of tagged data as a
+    /// probe when no path is in service: something must be sent for fresh
+    /// feedback to come back, or a session whose paths are all suspect
+    /// would wait for good. Bounded like any probe.
+    pub fn can_rescue(&self, bytes: usize) -> bool {
+        self.state == PathState::Suspect
             && self.validated
             && self.bytes_in_flight().saturating_add(bytes as u64)
                 <= u64::from(self.cfg.probe_bytes)
@@ -759,6 +773,18 @@ impl<const H: usize, const R: usize> Path<H, R> {
         let step = rel.abs_diff(self.owd_rel_us);
         self.owd_var_us = self.owd_var_us.saturating_mul(7).saturating_add(step) / 8;
         self.owd_rel_us = rel;
+        if !self.delay_shifted() {
+            self.owd_shift_since = None;
+        } else if let Some(since) = self.owd_shift_since {
+            if now.saturating_since(since) > self.cfg.delay_rebase {
+                // A lasting shift is the new normal: measure from here.
+                self.owd_min = Some(offset);
+                self.owd_rel_us = 0;
+                self.owd_shift_since = None;
+            }
+        } else {
+            self.owd_shift_since = Some(now);
+        }
     }
 
     fn update_rx_rate(&mut self, now: Instant, bytes: u64) {
@@ -950,9 +976,11 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if !self.state.can_go_to(next) {
             return None; // unreachable by construction; never panic
         }
-        if self.state == Active {
+        if self.state == Active || matches!(next, Standby | Closed) {
             // Leaving service: what this path still carries is given back
-            // at once, to be sent on the others (reinjection).
+            // at once, to be sent on the others (reinjection). A suspect
+            // path may carry probes too: they are given back when it is
+            // given up.
             self.abandon_tagged();
         }
         match (self.state, next) {

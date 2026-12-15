@@ -22,6 +22,11 @@ pub struct PathConfig {
     /// Rise of one-way delay above its minimum that makes a path suspect,
     /// unless four times the delay variation is larger.
     pub delay_shift: Duration,
+    /// A delay shift that lasts this long while packets keep arriving is
+    /// the path's new normal (another cell, a slower route): its minimum is
+    /// reset to the current delay. Without it, a lasting rise would keep
+    /// the path suspect for good.
+    pub delay_rebase: Duration,
     /// Time in `Suspect` after which the path goes to standby.
     pub standby_after: Duration,
     /// Silence after which a path is closed.
@@ -87,6 +92,7 @@ impl Default for PathConfig {
             suspect_intervals: 3,
             suspect_floor: Duration::from_millis(15),
             delay_shift: Duration::from_millis(60),
+            delay_rebase: Duration::from_secs(2),
             standby_after: Duration::from_millis(500),
             close_after: Duration::from_secs(30),
             probe_interval: Duration::from_millis(100),
