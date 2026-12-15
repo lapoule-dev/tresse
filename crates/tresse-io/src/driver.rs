@@ -825,13 +825,6 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
 
         let result = loop {
             let now = self.now();
-            // Due timers run first: the select below is biased towards
-            // packets and commands, and under a steady flow of them its
-            // timer branch would never be polled (no path evaluation, no
-            // loss detection: a stalled session).
-            if self.session.poll_timeout(now).is_some_and(|t| t <= now) {
-                self.on_timer();
-            }
             let wake = self
                 .session
                 .poll_timeout(now)
@@ -919,6 +912,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                     }
                     self.on_timer();
                 }
+            }
+            // Due timers run after the branch, not before it: the select is
+            // biased towards packets and commands, and under a steady flow
+            // its timer branch would never be polled (no path evaluation, no
+            // loss detection). Evaluating before reading would instead judge
+            // paths on a silence whose feedback already waits in the socket:
+            // each such spurious exit gives back everything in flight.
+            let now = self.now();
+            if self.session.poll_timeout(now).is_some_and(|t| t <= now) {
+                self.on_timer();
             }
         };
         self.sockets.clear();
