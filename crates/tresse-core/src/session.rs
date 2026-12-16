@@ -37,6 +37,7 @@ use crate::ring::Ring;
 use crate::rng::SeededRng;
 use crate::stash::{Meta, NoStash, Stash, StashBuf};
 use crate::time::{Instant, micros};
+use crate::trace::{NO_PATH, Record, Trace, flags, kind, refuse};
 
 /// Largest datagram the session builds, header included.
 pub const MAX_DATAGRAM: usize = 1500;
@@ -49,6 +50,11 @@ pub const LOSS_MOVE: u32 = LOSS_ONE / 10;
 /// Queueing delay above which a path has no spare room for repairs
 /// (ADR 0018), microseconds.
 pub const SPARE_QUEUE_US: i64 = 10_000;
+
+/// Records the session's trace holds until the caller drains it (4 KiB).
+pub const TRACE_RECORDS: usize = 256;
+/// Period of the per-path samples of the trace.
+pub const TRACE_SAMPLE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
@@ -325,6 +331,18 @@ pub struct Session<
     stripe_backlog: u64,
     /// ECF's hysteresis: the last decision was to wait for the fast path.
     ecf_waiting: bool,
+    /// What the session decided and measured, for whoever asks (ADR 0025).
+    trace: Trace<TRACE_RECORDS>,
+    /// Latest periodic samples and latest refusal recorded.
+    trace_sampled: Option<Instant>,
+    trace_refused: Option<Instant>,
+    trace_waited: Option<Instant>,
+}
+
+/// A signed quantity of microseconds in the 32 bits of a trace record
+/// (two's complement, saturating).
+fn clamp_i64(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Session<P, H, R, S> {
@@ -365,6 +383,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             has_backup: false,
             stripe_backlog: 0,
             ecf_waiting: false,
+            trace: Trace::default(),
+            trace_sampled: None,
+            trace_refused: None,
+            trace_waited: None,
             announcing: false,
         }
     }
@@ -589,6 +611,86 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     }
 
     /// Next event, if any.
+    /// Record the trace kinds whose bit is set in `mask`
+    /// ([`crate::trace::kind::bit`]); 0, the default, records nothing.
+    pub fn set_trace_mask(&mut self, mask: u32) {
+        self.trace.set_mask(mask);
+    }
+
+    /// The oldest trace record not yet taken.
+    pub fn poll_trace(&mut self) -> Option<Record> {
+        self.trace.pop()
+    }
+
+    /// Trace records lost because the caller did not take them in time.
+    pub fn trace_overwritten(&self) -> u64 {
+        self.trace.overwritten()
+    }
+
+    /// The periodic records of every path, when they are due.
+    fn trace_samples(&mut self, now: Instant) {
+        if !self.trace.wants_any(kind::SAMPLES)
+            || self
+                .trace_sampled
+                .is_some_and(|t| now.saturating_since(t) < TRACE_SAMPLE)
+        {
+            return;
+        }
+        self.trace_sampled = Some(now);
+        for i in 0..P {
+            let Some(s) = self.paths.get(i).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let p = &s.path;
+            let mut a = (p.state() as u16) << flags::STATE_SHIFT;
+            for (on, bit) in [
+                (p.in_startup(), flags::STARTUP),
+                (self.in_service(s, Class::Stripe), flags::IN_SERVICE),
+                (
+                    p.bytes_in_flight().saturating_add(MAX_DATAGRAM as u64) <= p.stripe_window(),
+                    flags::WINDOW,
+                ),
+                (p.stripe_queue_clear(now), flags::QUEUE_CLEAR),
+                (p.pacing_ready(now), flags::PACE_READY),
+            ] {
+                if on {
+                    a |= bit;
+                }
+            }
+            let id = p.id();
+            let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+            let records = [
+                (
+                    kind::PATH_SAMPLE,
+                    a,
+                    p.bandwidth_kbps(),
+                    sat(p.bytes_in_flight()),
+                ),
+                (
+                    kind::PATH_RTT,
+                    (p.loss_q16() >> 4).min(u32::from(u16::MAX)) as u16,
+                    sat(micros(p.rtt().srtt())),
+                    sat(micros(p.rtt().rttvar())),
+                ),
+                (
+                    kind::PATH_DELAY,
+                    0,
+                    clamp_i64(p.queue_delay_us()) as u32,
+                    clamp_i64(p.relative_delay_us()) as u32,
+                ),
+                (
+                    kind::PATH_PACE,
+                    0,
+                    sat(p.stripe_window()),
+                    p.pacing_rate_kbps(),
+                ),
+            ];
+            for (k, a, b, c) in records {
+                self.trace.push(now, k, id, a, b, c);
+            }
+        }
+    }
+
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop().flatten()
     }
@@ -597,6 +699,20 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         if let Some(t) = t {
             if t.to != PathState::Active {
                 self.flows.unpin_path(t.path_id);
+            }
+            if self.trace.wants(kind::PATH_STATE) {
+                let (queue, threshold) = self
+                    .path(t.path_id)
+                    .map_or((0, 0), |p| (p.queue_delay_us(), p.delay_threshold_us()));
+                let a = t.from as u16 | (t.to as u16) << 4;
+                self.trace.push(
+                    t.at,
+                    kind::PATH_STATE,
+                    t.path_id,
+                    a,
+                    clamp_i64(queue) as u32,
+                    clamp_i64(threshold) as u32,
+                );
             }
             self.events.push(Some(Event::Path(t)));
         }
@@ -861,7 +977,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .min_by_key(|s| self.stripe_cost_us(s, bytes))
             .map(|s| s.path.id());
         let best = match best {
-            Some(id) if self.stripe_backlog > 0 => self.ecf(id),
+            Some(id) if self.stripe_backlog > 0 => self.ecf(now, id),
             other => other,
         };
         let first = match best {
@@ -878,7 +994,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// ECF's decision for the path `slow` the scheduler would use (see
     /// [`Session::pick_stripe`]): `slow`, or nothing to wait for the
     /// fastest path.
-    fn ecf(&mut self, slow: u8) -> Option<u8> {
+    fn ecf(&mut self, now: Instant, slow: u8) -> Option<u8> {
         let fast = self
             .paths
             .iter()
@@ -914,6 +1030,24 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .saturating_mul(w_s);
             if wait {
                 self.ecf_waiting = true;
+                let (fast, backlog) = (u16::from(fast.id()), k);
+                // At most one record a millisecond, as for refusals: the
+                // caller asks again for every payload of its queue.
+                if self
+                    .trace_waited
+                    .is_some_and(|t| now.saturating_since(t) < Duration::from_millis(1))
+                {
+                    return None;
+                }
+                self.trace_waited = Some(now);
+                self.trace.push(
+                    now,
+                    kind::ECF_WAIT,
+                    slow,
+                    fast,
+                    u32::try_from(backlog).unwrap_or(u32::MAX),
+                    u32::try_from(rtt_s.saturating_sub(rtt_f)).unwrap_or(u32::MAX),
+                );
                 return None;
             }
             return Some(slow);
@@ -1382,10 +1516,42 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// what the scheduler gave it: its sample measures that choice, not
     /// its link.
     fn note_stripe_held(&mut self, now: Instant, len: usize) {
-        for s in self.paths.iter_mut().flatten() {
-            if !(s.path.has_stripe_room(now, len) && s.path.pacing_ready(now)) {
+        let record = self.trace.wants(kind::SCHED_REFUSE)
+            && self
+                .trace_refused
+                .is_none_or(|t| now.saturating_since(t) >= Duration::from_millis(1));
+        let mut why = 0u32;
+        for i in 0..P {
+            let Some(s) = self.paths.get(i).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let p = &s.path;
+            let window = p.bytes_in_flight().saturating_add(len as u64) <= p.stripe_window();
+            let reason = if !self.in_service(s, Class::Stripe) {
+                refuse::NOT_IN_SERVICE
+            } else if !window {
+                refuse::WINDOW
+            } else if !p.stripe_queue_clear(now) {
+                refuse::QUEUE_GUARD
+            } else if !p.pacing_ready(now) {
+                refuse::PACE
+            } else {
+                refuse::ECF_WAIT
+            };
+            if i < 8 {
+                why |= reason << (4 * i);
+            }
+            let held = !(p.has_stripe_room(now, len) && p.pacing_ready(now));
+            if held && let Some(s) = self.paths.get_mut(i).and_then(|s| s.as_mut()) {
                 s.path.note_limited();
             }
+        }
+        if record {
+            self.trace_refused = Some(now);
+            let backlog = u16::try_from(self.stripe_backlog >> 10).unwrap_or(u16::MAX);
+            let len = u32::try_from(len).unwrap_or(u32::MAX);
+            self.trace
+                .push(now, kind::SCHED_REFUSE, NO_PATH, backlog, why, len);
         }
     }
 
@@ -1923,7 +2089,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             for s in self.paths.iter_mut().flatten() {
                 s.path.on_host_resume(due, now);
             }
+            let pause = u32::try_from(micros(now.saturating_since(due))).unwrap_or(u32::MAX);
+            self.trace.push(now, kind::HOST_PAUSE, NO_PATH, 0, pause, 0);
         }
+        self.trace_samples(now);
         self.last_entry = Some(self.last_entry.map_or(now, |p| p.max(now)));
     }
 

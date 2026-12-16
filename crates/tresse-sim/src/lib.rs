@@ -28,6 +28,7 @@ use std::time::Duration;
 use tresse_adapt::Policy;
 use tresse_adapt::reorder::{Reorder, ReorderStats, WaitBounds};
 use tresse_adapt::udp::Mode;
+use tresse_core::trace::Record;
 use tresse_core::{Instant, PathConfig, PathMeta, Role, SessionConfig, SessionError, SessionKeys};
 use tresse_crypto::{NullModule, StreamCipher, StreamKeys};
 use tresse_proto::mac::MacKey;
@@ -369,6 +370,8 @@ pub struct World {
     queue: BinaryHeap<Arrival>,
     order: u64,
     receivers: [Receiver; 2],
+    /// What each host's session recorded (see [`World::trace`]).
+    traces: [Vec<Record>; 2],
     echo: bool,
     bounds: WaitBounds,
     skew_ppm: i64,
@@ -436,6 +439,7 @@ impl World {
             queue: BinaryHeap::new(),
             order: 0,
             receivers: [Receiver::default(), Receiver::default()],
+            traces: [Vec::new(), Vec::new()],
             echo: cfg.echo,
             bounds: cfg.reorder,
             skew_ppm: cfg.skew_ppm,
@@ -494,6 +498,18 @@ impl World {
         &self.hosts[host]
     }
 
+    /// Have `host`'s session record the trace kinds of `mask`
+    /// (`tresse_core::trace::kind`).
+    pub fn trace(&mut self, host: usize, mask: u32) {
+        self.hosts[host].set_trace_mask(mask);
+    }
+
+    /// What `host`'s session recorded so far, oldest first, and how many
+    /// records were lost for not being taken in time.
+    pub fn traced(&self, host: usize) -> (&[Record], u64) {
+        (&self.traces[host], self.hosts[host].trace_overwritten())
+    }
+
     pub fn link_stats(&self, path: usize, from: usize) -> LinkStats {
         self.links
             .get(path)
@@ -526,6 +542,9 @@ impl World {
     /// Put what `host` produced on its links, and hand on what it
     /// delivered.
     fn carry(&mut self, host: usize) {
+        while let Some(r) = self.hosts[host].poll_trace() {
+            self.traces[host].push(r);
+        }
         let since = self.elapsed();
         let mut out = Vec::new();
         for (path, bytes) in self.hosts[host].transmits().iter() {
