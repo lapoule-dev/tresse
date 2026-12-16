@@ -1,7 +1,7 @@
 name: release
 
 # A tag v<version> publishes a GitHub release with the Debian packages
-# (amd64, arm64) and the iOS library. The tag must match the workspace
+# (amd64, arm64), the iOS library and the macOS installer. The tag must match the workspace
 # version. Can also be run by hand for an existing tag.
 on:
   push:
@@ -66,3 +66,16 @@ jobs:
       - run: scripts/build-xcframework.sh
       - run: cd target/xcframework && zip -qry Tresse.xcframework.zip Tresse.xcframework
       - run: gh release upload "$TAG" target/xcframework/Tresse.xcframework.zip --clobber
+
+  macos:
+    needs: release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: scripts/build-macos-pkg.sh
+      - run: gh release upload "$TAG" target/macos/Tresse-*.pkg --clobber

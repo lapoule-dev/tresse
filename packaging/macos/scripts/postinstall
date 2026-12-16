@@ -1,0 +1,6 @@
+#!/bin/sh
+# launchd refuses a job that root and wheel do not own.
+chown root:wheel /Library/LaunchDaemons/dev.tresse.client.plist
+chmod 644 /Library/LaunchDaemons/dev.tresse.client.plist
+mkdir -p /usr/local/etc/tresse
+exit 0
