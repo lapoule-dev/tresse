@@ -1,0 +1,9 @@
+#!/bin/sh
+# launchd refuses a job that root and wheel do not own. The PoP is not
+# started: it needs a configuration with a private key first.
+chown root:wheel /Library/LaunchDaemons/dev.tresse.pop.plist
+chmod 644 /Library/LaunchDaemons/dev.tresse.pop.plist
+chmod 755 /usr/local/libexec/tresse/tresse-pop-run /usr/local/libexec/tresse/pop-nat-macos.sh
+mkdir -p /usr/local/etc/tresse
+[ -f /usr/local/etc/tresse/pop.toml ] || cp /usr/local/share/tresse/pop.toml.example /usr/local/etc/tresse/pop.toml.example
+exit 0

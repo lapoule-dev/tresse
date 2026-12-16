@@ -1,0 +1,39 @@
+#!/bin/sh
+# Run the PoP under launchd on macOS: start tresse-pop, set up forwarding and
+# NAT once its tunnel is up, and take them down when it stops.
+# Settings (all optional) come from /usr/local/etc/tresse/pop.env:
+#   TRESSE_NAT=no          leave forwarding and NAT to the administrator
+#   TRESSE_EGRESS=en0      the interface to the Internet (default: the default route)
+#   TRESSE_SUBNET=10.77.0.0/24   TRESSE_SUBNET6=fd77::/64
+set -eu
+ETC=/usr/local/etc/tresse
+CONF="$ETC/pop.toml"
+# shellcheck source=/dev/null
+[ -f "$ETC/pop.env" ] && . "$ETC/pop.env"
+[ -f "$CONF" ] || { echo "tresse-pop: $CONF is missing (see pop.toml.example)" >&2; exit 78; }
+
+NAT=/usr/local/libexec/tresse/pop-nat-macos.sh
+# The PoP's own tunnel address: the first `address = ` of the file ([tun]).
+ADDR="$(sed -n 's/^address = "\([0-9.]*\)".*/\1/p' "$CONF" | head -1)"
+PREFIX="$(sed -n 's/^prefix = \([0-9]*\).*/\1/p' "$CONF" | head -1)"
+SUBNET="${TRESSE_SUBNET:-${ADDR%.*}.0/${PREFIX:-24}}"
+
+/usr/local/bin/tresse-pop run -c "$CONF" &
+POP=$!
+cleanup() {
+    [ "${TRESSE_NAT:-yes}" = yes ] && "$NAT" down || true
+    kill "$POP" 2>/dev/null || true
+}
+trap cleanup INT TERM EXIT
+
+if [ "${TRESSE_NAT:-yes}" = yes ] && [ -n "$ADDR" ]; then
+    i=0
+    until ifconfig 2>/dev/null | grep -q "inet $ADDR "; do
+        i=$((i + 1))
+        kill -0 "$POP" 2>/dev/null || { echo "tresse-pop: stopped before its tunnel came up" >&2; exit 1; }
+        [ "$i" -le 100 ] || { echo "tresse-pop: no interface with $ADDR after 20 s" >&2; exit 1; }
+        sleep 0.2
+    done
+    "$NAT" up "$ADDR" "$SUBNET" "${TRESSE_SUBNET6:-}"
+fi
+wait "$POP"
