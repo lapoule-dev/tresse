@@ -115,6 +115,7 @@ async fn up<E: Endpoint>(sh: Arc<Shared<E>>, mut tx: StreamTx) -> u64 {
             () = sh.wake.notified() => None,
         };
         if sh.aborted() {
+            tracing::debug!(moved, "splice up: aborted by the other direction");
             tx.reset(codes::TCP_RESET);
             return moved;
         }
@@ -128,11 +129,13 @@ async fn up<E: Endpoint>(sh: Arc<Shared<E>>, mut tx: StreamTx) -> u64 {
                 moved += n as u64;
                 let chunk = buf.get(..n).unwrap_or_default().to_vec();
                 if tx.send(chunk).await.is_err() {
+                    tracing::debug!(moved, "splice up: stream closed under the writer");
                     sh.abort();
                     return moved;
                 }
             }
-            Some(Err(_)) => {
+            Some(Err(e)) => {
+                tracing::debug!(moved, error = %e, "splice up: read error on the connection");
                 sh.abort();
                 tx.reset(codes::TCP_RESET);
                 return moved;
@@ -157,7 +160,8 @@ async fn down<E: Endpoint>(sh: Arc<Shared<E>>, mut rx: StreamRx) -> u64 {
     loop {
         match rx.recv().await {
             Some(FromStream::Data(d)) => {
-                if write_all(&sh.ep, &d).await.is_err() {
+                if let Err(e) = write_all(&sh.ep, &d).await {
+                    tracing::debug!(moved, error = %e, "splice down: write error on the connection");
                     sh.abort();
                     return moved;
                 }
@@ -167,7 +171,8 @@ async fn down<E: Endpoint>(sh: Arc<Shared<E>>, mut rx: StreamRx) -> u64 {
                 sh.ep.shutdown_write();
                 return moved;
             }
-            Some(FromStream::Reset(_)) | None => {
+            r @ (Some(FromStream::Reset(_)) | None) => {
+                tracing::debug!(moved, reset = ?r.is_some(), "splice down: stream reset or dropped");
                 sh.abort();
                 return moved;
             }

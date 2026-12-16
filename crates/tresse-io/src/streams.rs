@@ -388,6 +388,7 @@ impl StreamHost {
                 Err(mpsc::error::TrySendError::Closed(())) => {
                     // Nobody reads any more: abort the stream.
                     if !p.end_sent {
+                        tracing::debug!(id, "stream: reader gone, aborting");
                         p.end_sent = true;
                         p.pending.clear();
                         let _ = self.table.reset(id, ABORTED);
@@ -462,6 +463,7 @@ impl StreamHost {
                     self.service_read(id);
                 }
                 Event::Reset { stream, code } => {
+                    tracing::debug!(stream, code, "stream: reset by the peer");
                     if let Some(p) = self.pumps.get_mut(&stream) {
                         p.pending.clear();
                         p.end = Some(FromStream::Reset(code));
