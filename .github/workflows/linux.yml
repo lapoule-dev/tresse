@@ -38,6 +38,8 @@ jobs:
       - run: cargo test --workspace --all-targets
       # The C interface (ADR 0022): a C program linked through the header.
       - run: scripts/ffi-smoke.sh
+      # Cost per packet on aarch64 as on x86-64 (ADR 0030).
+      - run: cargo run --release -p tresse-bench -- micro --budget-ms 500 | tee -a "$GITHUB_STEP_SUMMARY"
       # Quality in simulated time (ADR 0020): the load scenario and the
       # seed sweeps, too slow in debug. The same numbers on every runner.
       - name: Simulator (release, sweeps)
