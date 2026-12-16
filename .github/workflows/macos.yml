@@ -1,0 +1,73 @@
+name: macos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The macOS-only code (tresse-netdb, the client's macOS paths, the batched
+  # UDP calls) is not compiled by the Linux jobs: lint and test it here, for
+  # both architectures the installer ships.
+  rust:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build --release --target x86_64-apple-darwin -p tresse-client -p tresse-pop
+      - run: cargo build --release --examples -p tresse-client
+      # The batched UDP calls (sendmsg_x, recvmsg_x) are private API: they
+      # are for macOS only. An iOS build must not pick the feature up.
+      - name: The iOS library does not use private Apple calls
+        run: |
+          if cargo tree --target aarch64-apple-ios -p tresse-ffi -e features | grep -q fast-apple-datapath; then
+            echo "fast-apple-datapath reaches the iOS build"; exit 1
+          fi
+      - name: Scripts
+        run: |
+          brew install shellcheck
+          shellcheck -s sh packaging/macos/pop/pop-nat-macos.sh packaging/macos/pop/tresse-pop-run \
+            packaging/macos/pop/scripts/postinstall packaging/macos/scripts/postinstall \
+            scripts/build-macos-pkg.sh scripts/build-macos-pop-pkg.sh
+          plutil -lint packaging/macos/dev.tresse.client.plist packaging/macos/pop/dev.tresse.pop.plist
+      # User-space throughput of the engine on a macOS runner: smoltcp as the
+      # application over the real session against a PoP started here, no TUN,
+      # no root. Printed, not gated: shared runners are too noisy for a limit.
+      - name: Tunnel throughput, user space
+        run: scripts/macos-loopback-bench.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The installers, built as the release builds them, and what is inside.
+  installers:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: scripts/build-macos-pkg.sh
+      - run: scripts/build-macos-pop-pkg.sh
+      - name: What the packages install
+        run: |
+          for pkg in target/macos/Tresse-*.pkg target/macos-pop/Tresse-PoP-*.pkg; do
+            echo "== $pkg"
+            pkgutil --expand-full "$pkg" "target/expanded-$(basename "$pkg" .pkg)"
+            find "target/expanded-$(basename "$pkg" .pkg)/Payload" -type f | sed 's|.*/Payload||'
+          done
+          lipo -archs target/expanded-Tresse-PoP-*/Payload/usr/local/bin/tresse-pop | grep -q "x86_64 arm64\|arm64 x86_64"
+          test -x target/expanded-Tresse-0*/Payload/Applications/Tresse.app/Contents/MacOS/Tresse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installers
+          path: |
+            target/macos/Tresse-*.pkg
+            target/macos-pop/Tresse-PoP-*.pkg
