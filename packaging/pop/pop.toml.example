@@ -11,7 +11,9 @@ private_key = "<64 hex digits>"
 name = "tresse0"
 address = "10.77.0.1"
 prefix = 24
-mtu = 1380
+# 1340, not 1380: with WireGuard crypto a 1380-byte packet plus the headers
+# does not fit one datagram and is sent as two (twice the packets).
+mtu = 1340
 
 # One table per device: its public key (`tresse-client keygen` on Linux)
 # and the tunnel address it gets.

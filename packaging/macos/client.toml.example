@@ -12,3 +12,6 @@ routes = ["0.0.0.0/1", "128.0.0.0/1"]
 [tun]
 address = "10.77.0.2"
 prefix = 24
+# With WireGuard crypto a full-size packet plus the tresse header exceeds
+# the 1452-byte datagram ceiling at 1380 and is cut in two: 1340 fits.
+mtu = 1340

@@ -38,7 +38,7 @@ struct Settings: Codable, Equatable {
         if routeAll {
             t += "routes = [\"0.0.0.0/1\", \"128.0.0.0/1\", \"::/1\", \"8000::/1\"]\n"
         }
-        t += "\n[tun]\naddress = \"\(tunnelAddress)\"\nprefix = 24\n"
+        t += "\n[tun]\naddress = \"\(tunnelAddress)\"\nprefix = 24\nmtu = 1340\n"
         t += "address6 = \"\(tunnelAddress6)\"\nprefix6 = 64\n"
         return t
     }
