@@ -1,14 +1,34 @@
 // Why this file is Swift: it asks macOS for administrator rights
-// (NSAppleScript), which has no C interface. It runs `launchctl` and
-// `tresse-ctl`, nothing else; the tunnel is the Rust daemon.
+// (NSAppleScript), which has no C interface. It runs `launchctl`,
+// `tresse-client keygen` and `tresse-ctl`, nothing else; the tunnel is the
+// Rust daemon.
 
 import Foundation
 
+/// One uplink, as `tresse-ctl paths` describes it.
 struct Link: Identifiable, Equatable {
-    let name: String
+    let name: String        // en0
+    let kind: String        // wifi, ethernet, phone, cellular, usb, unknown
+    let label: String       // "Wi-Fi", "iPhone USB"
+    let address: String
+    let router: String
     let on: Bool
-    let path: String
+    let path: String        // path id, or "-"
+    let state: String       // Active, Probing, Suspect, Closed, or "-"
+    let rttMs: Double
+    let lossPct: Int
+    let kbps: Int
+    let note: String        // "", "unplugged", "retrying"
     var id: String { name }
+
+    init?(line: Substring) {
+        let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 12 else { return nil }
+        name = f[0]; kind = f[1]; label = f[2]; address = f[3]; router = f[4]
+        on = f[5] == "on"; path = f[6]; state = f[7]
+        rttMs = Double(f[8]) ?? 0; lossPct = Int(f[9]) ?? 0; kbps = Int(f[10]) ?? 0
+        note = f[11]
+    }
 }
 
 @MainActor
@@ -17,66 +37,76 @@ final class DaemonController: ObservableObject {
     private static let label = "dev.tresse.client"
     private static let plist = "/Library/LaunchDaemons/dev.tresse.client.plist"
     private static let socket = "/var/run/tresse-client.sock"
+    private static let ctl = "/usr/local/bin/tresse-ctl"
 
-    @Published var config: String
+    @Published var settings = Settings()
     @Published var running = false
     @Published var busy = false
-    @Published var status = ""
-    /// The uplinks tresse knows, from `tresse-ctl paths`: name, switched on, path id.
     @Published var links: [Link] = []
     @Published var error: String?
 
-    private let userConfig: URL
+    private let dir: URL
     private var timer: Timer?
 
     init() {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Tresse")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        userConfig = dir.appendingPathComponent("client.toml")
-        config = (try? String(contentsOf: userConfig)) ?? ""
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("settings.json")),
+           let s = try? JSONDecoder().decode(Settings.self, from: data) {
+            settings = s
+        } else if let old = try? String(contentsOf: dir.appendingPathComponent("client.toml")) {
+            settings = Settings.from(toml: old)   // a configuration from before this form
+        }
+        if settings.privateKey.isEmpty { generateKeys() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
         refresh()
     }
 
-    func refresh() {
-        let out = Self.run("/usr/local/bin/tresse-ctl", ["-s", Self.socket, "status"])
-        running = out.code == 0 && !out.text.isEmpty
-        status = running ? out.text : ""
-        links = running
-            ? Self.run("/usr/local/bin/tresse-ctl", ["-s", Self.socket, "paths"]).text
-                .split(separator: "\n")
-                .compactMap { line -> Link? in
-                    let f = line.split(separator: " ")
-                    guard f.count == 3 else { return nil }
-                    return Link(name: String(f[0]), on: f[1] == "on", path: String(f[2]))
-                }
-            : []
+    /// A new key pair for this Mac (`tresse-client keygen`).
+    func generateKeys() {
+        let out = Self.run("/usr/local/bin/tresse-client", ["keygen"]).text
+        func field(_ k: String) -> String {
+            out.split(separator: "\n").compactMap { l -> String? in
+                let p = l.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                return p.count == 2 && p[0] == k ? p[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"")) : nil
+            }.first ?? ""
+        }
+        settings.privateKey = field("private_key")
+        settings.publicKey = field("public_key")
+        save()
     }
 
-    /// Pool or release one uplink; the daemon applies it within a second and
-    /// remembers it, also when the uplink is unplugged and plugged again.
-    func setLink(_ name: String, on: Bool) {
-        _ = Self.run("/usr/local/bin/tresse-ctl", ["-s", Self.socket, on ? "enable" : "disable", name])
-        refresh()
+    func save() {
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        let url = dir.appendingPathComponent("settings.json")
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func refresh() {
+        let out = Self.run(Self.ctl, ["-s", Self.socket, "paths"])
+        running = out.code == 0
+        links = running ? out.text.split(separator: "\n").compactMap(Link.init) : []
     }
 
     func start() {
         busy = true
         error = nil
-        do { try config.write(to: userConfig, atomically: true, encoding: .utf8) } catch {
+        save()
+        let file = dir.appendingPathComponent("client.toml")
+        do { try settings.toml.write(to: file, atomically: true, encoding: .utf8) } catch {
             self.error = "\(error)"; busy = false; return
         }
-        let script = """
+        privileged("""
         mkdir -p /usr/local/etc/tresse && \
-        install -m 600 \(quoted(userConfig.path)) \(Self.systemConfig) && \
+        install -m 600 \(quoted(file.path)) \(Self.systemConfig) && \
         (launchctl bootout system/\(Self.label) 2>/dev/null; true) && \
         launchctl bootstrap system \(Self.plist) && \
         launchctl kickstart -k system/\(Self.label)
-        """
-        privileged(script)
+        """)
     }
 
     func stop() {
@@ -85,8 +115,16 @@ final class DaemonController: ObservableObject {
         privileged("launchctl bootout system/\(Self.label)")
     }
 
+    /// Pool or release one uplink; the daemon applies it within a second and
+    /// remembers it, also when the uplink is unplugged and plugged again.
+    func setLink(_ name: String, on: Bool) {
+        _ = Self.run(Self.ctl, ["-s", Self.socket, on ? "enable" : "disable", name])
+        refresh()
+    }
+
     private func privileged(_ shell: String) {
-        let source = "do shell script \"\(shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+        let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script \"\(escaped)\" with administrator privileges"
         DispatchQueue.global().async {
             var info: NSDictionary?
             NSAppleScript(source: source)?.executeAndReturnError(&info)
