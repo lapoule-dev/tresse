@@ -1,0 +1,9 @@
+# Settings of the tresse-pop service's NAT (pop-post-start.sh). They must
+# agree with [tun] in /etc/tresse/pop.toml.
+#TRESSE_TUN=tresse0
+#TRESSE_SUBNET=10.77.0.0/24
+#TRESSE_SUBNET6=fd77::/64
+# Interface towards the Internet; default: the one of the default route.
+#TRESSE_EGRESS=eth0
+# "no": leave forwarding and NAT to the administrator.
+#TRESSE_NAT=yes

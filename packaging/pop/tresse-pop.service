@@ -1,0 +1,19 @@
+[Unit]
+Description=tresse PoP
+Documentation=https://github.com/valdo404/tresse
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-/etc/default/tresse-pop
+ExecStart=/usr/bin/tresse-pop run --config /etc/tresse/pop.toml
+# NAT from the tunnel to the Internet, once the tunnel interface exists.
+ExecStartPost=/usr/share/tresse/pop-post-start.sh
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+# The configuration holds the PoP's private key.
+ConfigurationDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
