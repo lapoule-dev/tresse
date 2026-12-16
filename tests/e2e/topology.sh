@@ -28,6 +28,11 @@ cleanup() {
 trap cleanup EXIT
 fail() {
   echo "FAIL: $*"
+  # The client's own view: path states, and every counter that moved.
+  local ctl="$BIN/tresse-ctl -s $WORK/client.sock"
+  echo "== client status"; ip netns exec tc $ctl status 2>&1 || true
+  echo "== client metrics (non-zero)"
+  ip netns exec tc $ctl metrics 2>&1 | grep -v '^#' | awk '$NF != 0' || true
   for f in "$WORK"/*.log; do echo "== $f"; tail -40 "$f"; done; exit 1; }
 
 for n in $NS; do
