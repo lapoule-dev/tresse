@@ -1,4 +1,4 @@
-//! `tresse-client`: the Linux client daemon.
+//! `tresse-client`: the Linux and macOS client daemon.
 
 use std::path::PathBuf;
 
@@ -53,13 +53,15 @@ async fn real_main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run(cfg: ClientConfig) -> std::io::Result<()> {
     tresse_client::run(cfg).await
 }
 
-/// The Linux client; other platforms have their own (`apps/`).
-#[cfg(not(target_os = "linux"))]
+/// Other platforms have their own client (`apps/`).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn run(_cfg: ClientConfig) -> std::io::Result<()> {
-    Err(std::io::Error::other("tresse-client runs on Linux"))
+    Err(std::io::Error::other(
+        "tresse-client runs on Linux and macOS",
+    ))
 }

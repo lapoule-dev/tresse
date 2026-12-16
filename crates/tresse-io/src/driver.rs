@@ -785,7 +785,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             for chunk in self.gather.chunks(len) {
                 match slot.socket.try_send_to(chunk, remote) {
                     Ok(_) => self.stats.udp_tx += 1,
-                    Err(_) => self.stats.udp_dropped += 1,
+                    Err(e) => {
+                        self.stats.udp_dropped += 1;
+                        // Say why, at powers of two so a dead path is not a flood.
+                        if self.stats.udp_dropped.is_power_of_two() {
+                            tracing::warn!(error = %e, %remote, dropped = self.stats.udp_dropped, "UDP send failed");
+                        }
+                    }
                 }
             }
         }

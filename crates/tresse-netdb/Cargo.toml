@@ -1,0 +1,24 @@
+[package]
+name = "tresse-netdb"
+description = "What the operating system knows of its network interfaces (macOS: SystemConfiguration)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.8"
+
+# A platform adapter: the only `unsafe` is in `src/macos.rs`, where a
+# property list is read as the dictionary it was checked to be.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

@@ -138,3 +138,41 @@ fn the_packaged_example_is_a_valid_configuration() {
     assert_eq!(cfg.paths.len(), 1);
     assert!(cfg.usb.is_some() && cfg.udp.is_some());
 }
+
+const KEYS: &str = r#"
+private_key = "00"
+pop_public_key = "00"
+"#;
+
+#[test]
+fn a_path_takes_the_top_level_pop() {
+    let c = ClientConfig::from_toml(&format!(
+        "{KEYS}pop = \"203.0.113.10:51820\"\n[tun]\naddress = \"10.77.0.2\"\nprefix = 24\n\
+         [[path]]\nid = 0\ninterface = \"en0\"\n\
+         [[path]]\nid = 1\ninterface = \"en5\"\npop = \"198.51.100.1:51820\"\n"
+    ))
+    .unwrap();
+    assert_eq!(c.paths[0].pop.to_string(), "203.0.113.10:51820");
+    assert_eq!(c.paths[1].pop.to_string(), "198.51.100.1:51820");
+}
+
+#[test]
+fn a_path_without_any_pop_is_refused() {
+    let e = ClientConfig::from_toml(&format!(
+        "{KEYS}[tun]\naddress = \"10.77.0.2\"\nprefix = 24\n[[path]]\nid = 0\ninterface = \"en0\"\n"
+    ))
+    .unwrap_err();
+    assert!(e.contains("no pop"), "{e}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pools_its_interfaces_when_no_path_is_given() {
+    let c = ClientConfig::from_toml(&format!(
+        "{KEYS}pop = \"203.0.113.10:51820\"\n[tun]\naddress = \"10.77.0.2\"\nprefix = 24\n"
+    ))
+    .unwrap();
+    let u = c.usb.unwrap();
+    assert!(u.names.is_empty());
+    assert_eq!(u.pop.unwrap().to_string(), "203.0.113.10:51820");
+}
