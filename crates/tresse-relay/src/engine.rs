@@ -265,6 +265,24 @@ impl<C: CryptoModule> Engine<C> {
         &self.session
     }
 
+    /// Record the trace kinds of `mask` (`tresse_core::trace::kind`); 0
+    /// stops recording.
+    pub fn set_trace_mask(&mut self, mask: u32) {
+        self.session.set_trace_mask(mask);
+    }
+
+    /// The oldest trace record not yet taken. The session keeps
+    /// `tresse_core::session::TRACE_RECORDS` of them: drain after each
+    /// call that feeds the engine.
+    pub fn poll_trace(&mut self) -> Option<tresse_core::trace::Record> {
+        self.session.poll_trace()
+    }
+
+    /// Trace records overwritten before they were taken.
+    pub fn trace_overwritten(&self) -> u64 {
+        self.session.trace_overwritten()
+    }
+
     pub fn stats(&self) -> &EngineStats {
         &self.stats
     }
