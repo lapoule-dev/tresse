@@ -17,6 +17,10 @@ pub mod config;
 pub mod control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod links;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod tunnel;
 pub mod usb;
 

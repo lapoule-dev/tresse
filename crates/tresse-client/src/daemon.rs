@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::net::UnixListener;
-use tresse_core::PathMeta;
+use tresse_core::{PathMeta, PathState};
 use tresse_io::{DriverHandle, Interface, TunSpec, open_tun};
 
 #[cfg(target_os = "linux")]
@@ -18,20 +19,35 @@ use crate::config::Capture;
 use crate::config::{ClientConfig, UsbConfig};
 use crate::control::{format_metrics, format_status};
 use crate::tunnel::{add_path, bad, bind_interface, bind_path, handshake, keys, start_session};
-use crate::usb::{IdPool, Rule, scan};
+#[cfg(target_os = "linux")]
+use crate::usb::scan;
+use crate::usb::{IdPool, Rule};
 
+#[cfg(target_os = "linux")]
 const SYS_NET: &str = "/sys/class/net";
 
 /// Pooled interfaces and their path ids, shared with the control socket.
 type Pooled = Arc<Mutex<BTreeMap<String, u8>>>;
 
+use crate::links::Switches;
+
+/// How long a link whose path never answered is left alone.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+type Control = Arc<Mutex<Switches>>;
+
+fn switches(c: &Control) -> std::sync::MutexGuard<'_, Switches> {
+    c.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Run the client until Ctrl-C or a fatal error.
 pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let (keypair, pop_public) = keys(&cfg)?;
+    let ctl: Control = Arc::new(Mutex::new(Switches::load(cfg.state.clone())));
     #[cfg(not(target_os = "linux"))]
-    if cfg.usb.is_some() || cfg.proxy.is_some() {
+    if cfg.proxy.is_some() {
         return Err(bad(
-            "[usb] and [proxy] need Linux (sysfs, TPROXY): remove them on this platform",
+            "[proxy] needs Linux (TPROXY): remove it on this platform",
         ));
     }
 
@@ -79,7 +95,10 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         let pop = u.pop(&cfg.paths).ok_or_else(|| bad("[usb] pop"))?;
         tracing::info!("no configured path answered: waiting for a tethered phone");
         'wait: loop {
-            for name in usable(rule).await {
+            for (name, id) in usable(rule, pop).await {
+                if switches(&ctl).is_off(&id) {
+                    continue;
+                }
                 let Ok(socket) = bind_to(Some(name.clone()), pop).map(Arc::new) else {
                     continue;
                 };
@@ -109,7 +128,17 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let tun_name = tun.name()?;
     // Before the tunnel takes the default routes: keep the PoP reachable.
     #[cfg(not(target_os = "linux"))]
-    let pinned = pin_pop_routes(&cfg).await;
+    let mut pinned = pin_pop_routes(&cfg).await;
+    #[cfg(not(target_os = "linux"))]
+    if let Some((name, _, _)) = &first_usb
+        && let Some(pop) = cfg.usb.as_ref().and_then(|u| u.pop(&cfg.paths))
+        && pin_one(pop.ip(), Some(name)).await
+    {
+        pinned.push(Pinned {
+            pop: pop.ip(),
+            interface: Some(name.clone()),
+        });
+    }
     for r in &cfg.routes {
         add_route(r, &tun_name).await?;
     }
@@ -141,6 +170,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
                 ids,
                 handle.clone(),
                 Arc::clone(&pooled),
+                Arc::clone(&ctl),
             )))
         }
         None => None,
@@ -151,6 +181,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         est.session_id,
         handle.clone(),
         Arc::clone(&pooled),
+        Arc::clone(&ctl),
     ));
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut proxies: Vec<tokio::task::JoinHandle<io::Result<()>>> = Vec::new();
@@ -185,6 +216,13 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let _ = std::fs::remove_file(&cfg.control);
     #[cfg(not(target_os = "linux"))]
     unpin_pop_routes(&pinned).await;
+    #[cfg(not(target_os = "linux"))]
+    if let Some(pop) = cfg.usb.as_ref().and_then(|u| u.pop(&cfg.paths)) {
+        let names: Vec<String> = lock(&pooled).keys().cloned().collect();
+        for n in names {
+            unpin_one(pop.ip(), Some(&n)).await;
+        }
+    }
     r
 }
 
@@ -209,29 +247,55 @@ async fn pin_pop_routes(cfg: &ClientConfig) -> Vec<Pinned> {
             tracing::warn!(%ip, "IPv6 PoP: no host route added");
             continue;
         }
-        let mut get = vec!["-n", "get", "default"];
-        if let Some(i) = &p.interface {
-            get.extend(["-ifscope", i]);
-        }
-        let Some(gateway) = route_output(&get).await.and_then(|o| gateway_of(&o)) else {
-            tracing::warn!(%ip, "no gateway found: PoP route not pinned");
-            continue;
-        };
-        let ip_s = ip.to_string();
-        let mut add = vec!["-n", "add", "-host", ip_s.as_str(), gateway.as_str()];
-        if let Some(i) = &p.interface {
-            add.extend(["-ifscope", i]);
-        }
-        let _ = route_output(&["-n", "delete", "-host", ip_s.as_str()]).await;
-        match route_output(&add).await {
-            Some(_) => out.push(Pinned {
+        if pin_one(ip, p.interface.as_deref()).await {
+            out.push(Pinned {
                 pop: ip,
                 interface: p.interface.clone(),
-            }),
-            None => tracing::warn!(%ip, "PoP host route refused"),
+            });
         }
     }
     out
+}
+
+/// The host route of one PoP through the gateway of `interface`.
+#[cfg(not(target_os = "linux"))]
+async fn pin_one(ip: std::net::IpAddr, interface: Option<&str>) -> bool {
+    if ip.is_ipv6() {
+        return false;
+    }
+    let mut get = vec!["-n", "get", "default"];
+    if let Some(i) = interface {
+        get.extend(["-ifscope", i]);
+    }
+    let Some(gateway) = route_output(&get).await.and_then(|o| gateway_of(&o)) else {
+        tracing::warn!(%ip, ?interface, "no gateway found: PoP route not pinned");
+        return false;
+    };
+    let ip_s = ip.to_string();
+    let mut add = vec!["-n", "add", "-host", ip_s.as_str(), gateway.as_str()];
+    if let Some(i) = interface {
+        add.extend(["-ifscope", i]);
+    }
+    let mut del = vec!["-n", "delete", "-host", ip_s.as_str()];
+    if let Some(i) = interface {
+        del.extend(["-ifscope", i]);
+    }
+    let _ = route_output(&del).await;
+    let ok = route_output(&add).await.is_some();
+    if !ok {
+        tracing::warn!(%ip, ?interface, "PoP host route refused");
+    }
+    ok
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn unpin_one(ip: std::net::IpAddr, interface: Option<&str>) {
+    let ip_s = ip.to_string();
+    let mut args = vec!["-n", "delete", "-host", ip_s.as_str()];
+    if let Some(i) = interface {
+        args.extend(["-ifscope", i]);
+    }
+    let _ = route_output(&args).await;
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -285,16 +349,26 @@ fn lock(p: &Pooled) -> std::sync::MutexGuard<'_, BTreeMap<String, u8>> {
 }
 
 /// Tethered interfaces that are up and have an IPv4 address.
-async fn usable(rule: &Rule) -> Vec<String> {
+#[cfg(target_os = "linux")]
+async fn usable(rule: &Rule, _pop: SocketAddr) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for name in scan(Path::new(SYS_NET), rule) {
         if has_ipv4(&name).await {
-            out.push(name);
+            let id = std::fs::read_to_string(Path::new(SYS_NET).join(&name).join("address"))
+                .map_or_else(|_| name.clone(), |a| a.trim().to_owned());
+            out.push((name, id));
         }
     }
     out
 }
 
+/// Uplinks of this Mac that can reach the PoP (see `macos`).
+#[cfg(target_os = "macos")]
+async fn usable(rule: &Rule, pop: SocketAddr) -> Vec<(String, String)> {
+    crate::macos::uplinks(pop, &rule.name_prefixes, &rule.exclude).await
+}
+
+#[cfg(target_os = "linux")]
 async fn has_ipv4(name: &str) -> bool {
     tokio::process::Command::new("ip")
         .args(["-4", "-o", "addr", "show", "dev", name])
@@ -327,11 +401,51 @@ async fn watch(
     mut ids: IdPool,
     handle: DriverHandle,
     pooled: Pooled,
+    ctl: Control,
 ) -> io::Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(cfg.scan_ms));
     loop {
         tick.tick().await;
-        let now = usable(&rule).await;
+        let seen = usable(&rule, pop).await;
+        {
+            let mut sw = switches(&ctl);
+            sw.seen = seen.iter().cloned().collect();
+            sw.rename_off();
+        }
+        // A path that stayed closed does not reach the PoP: release it, try later.
+        if let Ok(stats) = handle.stats().await {
+            let dead: Vec<(String, u8)> = lock(&pooled)
+                .iter()
+                .filter(|(_, id)| {
+                    stats
+                        .paths
+                        .iter()
+                        .any(|p| p.path_id == **id && p.state == PathState::Closed)
+                })
+                .map(|(n, id)| (n.clone(), *id))
+                .collect();
+            for (name, id) in dead {
+                tracing::warn!(interface = %name, path = id, "no answer from the PoP: path released");
+                handle.remove_path(id).await?;
+                lock(&pooled).remove(&name);
+                {
+                    let mut sw = switches(&ctl);
+                    let id = sw.seen.get(&name).cloned().unwrap_or_else(|| name.clone());
+                    sw.retry.insert(id, std::time::Instant::now() + RETRY_AFTER);
+                }
+                #[cfg(not(target_os = "linux"))]
+                unpin_one(pop.ip(), Some(&name)).await;
+            }
+        }
+        let now: Vec<String> = {
+            let mut sw = switches(&ctl);
+            let t = std::time::Instant::now();
+            sw.retry.retain(|_, at| *at > t);
+            seen.into_iter()
+                .filter(|(_, id)| !sw.is_off(id) && !sw.retry.contains_key(id))
+                .map(|(name, _)| name)
+                .collect()
+        };
         let gone: Vec<(String, u8)> = lock(&pooled)
             .iter()
             .filter(|(name, _)| !now.contains(name))
@@ -341,6 +455,8 @@ async fn watch(
             tracing::info!(interface = %name, path = id, "tethered interface gone");
             handle.remove_path(id).await?;
             lock(&pooled).remove(&name);
+            #[cfg(not(target_os = "linux"))]
+            unpin_one(pop.ip(), Some(&name)).await;
         }
         for name in now {
             let (known, count, in_use) = {
@@ -364,6 +480,8 @@ async fn watch(
             let Some(id) = ids.take(&in_use) else {
                 continue;
             };
+            #[cfg(not(target_os = "linux"))]
+            pin_one(pop.ip(), Some(&name)).await;
             if add_bound(&handle, id, socket, pop).await? {
                 tracing::info!(interface = %name, path = id, "tethered interface pooled");
                 lock(&pooled).insert(name, id);
@@ -414,6 +532,7 @@ async fn serve_control(
     session_id: u32,
     handle: DriverHandle,
     pooled: Pooled,
+    ctl: Control,
 ) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -424,13 +543,24 @@ async fn serve_control(
         let (stream, _) = listener.accept().await?;
         let handle = handle.clone();
         let pooled = Arc::clone(&pooled);
+        let ctl = Arc::clone(&ctl);
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
             let mut line = String::new();
             if BufReader::new(r).read_line(&mut line).await.is_err() {
                 return;
             }
-            let answer = match line.trim() {
+            let line = line.trim();
+            let answer = match line {
+                "paths" => switches(&ctl).list(&lock(&pooled)),
+                l if l.starts_with("enable ") || l.starts_with("disable ") => {
+                    let (verb, name) = l.split_once(' ').unwrap_or_default();
+                    if switches(&ctl).set(name.trim(), verb == "enable") {
+                        "ok\n".to_owned()
+                    } else {
+                        format!("error: no link {}\n", name.trim())
+                    }
+                }
                 "status" => match handle.stats().await {
                     Ok(s) => {
                         let mut out = format_status(session_id, &s);

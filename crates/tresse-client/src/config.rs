@@ -5,6 +5,8 @@
 //! pop_public_key = "<64 hex digits>"
 //! crypto = "wireguard"                 # or "null"
 //! control = "/run/tresse/client.sock"
+//! pop = "203.0.113.10:51820"           # the PoP, for every path and [usb]
+//! state = "/usr/local/var/tresse/links-off"   # links switched off (default shown: macOS)
 //! routes = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
 //!
 //! [tun]
@@ -19,7 +21,7 @@
 //! [[path]]
 //! id = 0
 //! interface = "wlan0"                 # "en0", "pdp_ip0" on an iPhone
-//! pop = "203.0.113.10:51820"
+//! pop = "203.0.113.10:51820"           # optional: the top-level `pop` by default
 //! carrier = 0                          # MCC*1000+MNC of a cellular path
 //! metered = false                      # true: backup only (ADR 0015)
 //!
@@ -46,6 +48,10 @@
 //! ```
 //!
 //! With `[usb]`, `[[path]]` may be empty: the client waits for a phone.
+//! On macOS, with neither `[[path]]` nor `[usb]`, every active `en*`
+//! interface (Wi-Fi, Ethernet, a phone tethered over USB-C) becomes a path
+//! while it is up, and ceases to be one when it goes: nothing to configure
+//! but `pop`.
 //! With `[proxy]`, the TCP connections that `scripts/client-tproxy.sh`
 //! redirects are terminated locally and carried in tresse streams; the PoP
 //! opens the real connections. With `[udp]`, the UDP datagrams it selects
@@ -92,6 +98,14 @@ fn default_mtu() -> u16 {
     1380
 }
 
+fn default_state() -> PathBuf {
+    PathBuf::from(if cfg!(target_os = "macos") {
+        "/usr/local/var/tresse/links-off"
+    } else {
+        "/var/lib/tresse/links-off"
+    })
+}
+
 fn default_control() -> PathBuf {
     PathBuf::from("/run/tresse/client.sock")
 }
@@ -107,6 +121,8 @@ pub struct PathConfig {
     /// (`IP_BOUND_IF`); the shell resolves it (`if_nametoindex`).
     #[serde(default)]
     pub interface_index: Option<u32>,
+    /// The PoP reached through this path; absent: the top-level `pop`.
+    #[serde(default = "unset_pop")]
     pub pop: SocketAddr,
     /// Mobile network (MCC × 1000 + MNC), 0 if not cellular or unknown.
     #[serde(default)]
@@ -117,10 +133,19 @@ pub struct PathConfig {
     pub metered: bool,
 }
 
+/// Stands for "no `pop` in this table" until the top-level one is applied.
+fn unset_pop() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+}
+
 impl PathConfig {
-    /// One path from the body of a `[[path]]` table.
+    /// One path from the body of a `[[path]]` table, which names its PoP.
     pub fn from_toml(s: &str) -> Result<Self, String> {
-        toml::from_str(s).map_err(|e| e.to_string())
+        let p: Self = toml::from_str(s).map_err(|e| e.to_string())?;
+        if p.pop == unset_pop() {
+            return Err("path: pop is needed".into());
+        }
+        Ok(p)
     }
 }
 
@@ -159,6 +184,17 @@ fn default_max_paths() -> usize {
 }
 
 impl UsbConfig {
+    /// Every uplink that reaches the top-level PoP (macOS).
+    pub fn automatic() -> Self {
+        Self {
+            pop: None,
+            drivers: Vec::new(),
+            names: Vec::new(),
+            scan_ms: default_scan_ms(),
+            max_paths: default_max_paths(),
+        }
+    }
+
     /// The PoP address for pooled paths.
     pub fn pop(&self, paths: &[PathConfig]) -> Option<SocketAddr> {
         self.pop.or_else(|| paths.first().map(|p| p.pop))
@@ -260,6 +296,12 @@ pub struct ClientConfig {
     #[serde(default)]
     pub routes: Vec<String>,
     pub tun: TunConfig,
+    /// Where the daemon remembers the links the user switched off.
+    #[serde(default = "default_state")]
+    pub state: PathBuf,
+    /// The PoP, for every path that does not name its own and for `[usb]`.
+    #[serde(default)]
+    pub pop: Option<SocketAddr>,
     #[serde(rename = "path", default)]
     pub paths: Vec<PathConfig>,
     pub usb: Option<UsbConfig>,
@@ -269,7 +311,24 @@ pub struct ClientConfig {
 
 impl ClientConfig {
     pub fn from_toml(s: &str) -> Result<Self, String> {
-        let c: Self = toml::from_str(s).map_err(|e| e.to_string())?;
+        let mut c: Self = toml::from_str(s).map_err(|e| e.to_string())?;
+        for p in &mut c.paths {
+            if p.pop == unset_pop() {
+                p.pop = c
+                    .pop
+                    .ok_or_else(|| format!("path {}: no pop, and no top-level pop", p.id))?;
+            }
+        }
+        // macOS pools its interfaces by itself unless told which to use.
+        #[cfg(target_os = "macos")]
+        if c.paths.is_empty() && c.usb.is_none() && c.pop.is_some() {
+            c.usb = Some(UsbConfig::automatic());
+        }
+        if let Some(u) = &mut c.usb
+            && u.pop.is_none()
+        {
+            u.pop = c.pop.or_else(|| c.paths.first().map(|p| p.pop));
+        }
         match &c.usb {
             None if c.paths.is_empty() => {
                 return Err("at least one [[path]] or a [usb] section is needed".into());

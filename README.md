@@ -164,7 +164,10 @@ pop = "203.0.113.10:51820"
 
 On macOS the same daemon runs (`sudo tresse-client run -c client.toml`): utun
 for the tunnel, paths bound by interface index, routes through `/sbin/route`.
-`[usb]` and `[proxy]` need Linux.
+With no `[[path]]` and a top-level `pop`, the Mac pools its uplinks by itself:
+physical interfaces with a default route of their own, as they appear (Wi-Fi,
+Ethernet, a phone tethered over USB-C); `tresse-ctl paths|enable|disable`.
+`[proxy]` needs Linux.
 
 NAT at the PoP is the host's: `scripts/pop-nat.sh`. Capture of TCP and UDP
 for the proxy and relay: `scripts/client-tproxy.sh`.
