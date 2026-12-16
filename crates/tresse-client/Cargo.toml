@@ -24,5 +24,8 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tresse-netdb = { path = "../tresse-netdb" }
+
 [lints]
 workspace = true

@@ -1,59 +1,67 @@
-//! Which interfaces of a Mac are uplinks (macOS only).
+//! Which interfaces of a Mac are uplinks, from the Mac's own network
+//! database (`tresse-netdb`).
 //!
-//! An uplink is a physical interface (Wi-Fi, Ethernet, a phone tethered over
-//! USB-C, a Thunderbolt or USB adapter) that can carry traffic to the PoP:
-//! it has an address of the PoP's family and a default route of its own,
-//! with a gateway. Virtual interfaces (`utun`, `bridge`, `awdl`, `llw`, VMs)
-//! and links that only reach their own segment are not. Whether the PoP then
-//! answers on one is the path's business: a path that never answers is
-//! dropped by the daemon and tried again later.
+//! An uplink is a physical interface of a kind that carries traffic out
+//! (Wi-Fi, Ethernet, a phone tethered over USB, cellular) whose network
+//! service is up with an address of the PoP's family and a router of its
+//! own. Bridges, VLANs, VPNs and VMs are not. Whether the PoP then answers
+//! on one is the path's business: a path that never answers is dropped by
+//! the daemon and tried again later.
 
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use tokio::process::Command;
+use tresse_netdb::{Interface, Kind, Service};
 
-/// Devices macOS lists as hardware ports, minus its bridges.
-async fn physical() -> BTreeSet<String> {
-    let Ok(o) = Command::new("/usr/sbin/networksetup")
-        .arg("-listallhardwareports")
-        .output()
-        .await
-    else {
-        return BTreeSet::new();
-    };
-    hardware_devices(&String::from_utf8_lossy(&o.stdout))
-}
+use crate::links::Uplink;
 
-/// The `Device:` lines of `networksetup -listallhardwareports`.
-pub(crate) fn hardware_devices(listing: &str) -> BTreeSet<String> {
-    listing
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("Device:"))
-        .map(|d| d.trim().to_owned())
-        .filter(|d| !d.is_empty() && !d.starts_with("bridge"))
-        .collect()
-}
-
-/// An active link with an address of the right family: IPv4 not link-local
-/// (169.254/16 is what a link without DHCP gets), or IPv6 global (not
-/// `fe80::`, not unique-local-less loopback).
-pub(crate) fn has_address(ifconfig: &str, v6: bool) -> bool {
-    if ifconfig.contains("status: inactive") {
-        return false;
+/// What the menu shows an uplink as: a phone is told from an adapter by the
+/// name of its service ("iPhone USB").
+fn kind_name(kind: Kind, service: &str) -> &'static str {
+    let s = service.to_lowercase();
+    match kind {
+        Kind::Wifi => "wifi",
+        Kind::Cellular => "cellular",
+        Kind::Ethernet if ["iphone", "ipad", "android"].iter().any(|p| s.contains(p)) => "phone",
+        Kind::Ethernet => "ethernet",
+        Kind::Other => "other",
     }
-    ifconfig.lines().any(|l| {
-        let l = l.trim();
-        if v6 {
-            l.strip_prefix("inet6 ")
-                .and_then(|r| r.split_whitespace().next())
-                .is_some_and(|a| !a.starts_with("fe80") && a != "::1")
-        } else {
-            l.strip_prefix("inet ")
-                .and_then(|r| r.split_whitespace().next())
-                .is_some_and(|a| !a.starts_with("169.254."))
+}
+
+/// The uplinks among `interfaces`, given the services that are up.
+fn pick(
+    interfaces: &[Interface],
+    services: &[Service],
+    prefixes: &[String],
+    exclude: &[String],
+) -> Vec<Uplink> {
+    let mut out = Vec::new();
+    for i in interfaces {
+        if i.kind == Kind::Other
+            || exclude.contains(&i.name)
+            || (!prefixes.is_empty() && !prefixes.iter().any(|p| i.name.starts_with(p.as_str())))
+        {
+            continue;
         }
-    })
+        let Some(s) = services.iter().find(|s| s.interface == i.name) else {
+            continue;
+        };
+        let label = if s.name.is_empty() {
+            &i.display
+        } else {
+            &s.name
+        };
+        out.push(Uplink {
+            kind: kind_name(i.kind, label).to_owned(),
+            id: i.name.clone(),
+            name: i.name.clone(),
+            label: label.clone(),
+            address: s.address.clone(),
+            router: s.router.clone(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// The `ether` line of `ifconfig <name>`.
@@ -65,46 +73,26 @@ pub(crate) fn ether(ifconfig: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether the interface has a default route of its own, with a gateway.
-async fn has_default_route(name: &str, v6: bool) -> bool {
-    let mut args = vec!["-n", "get"];
-    if v6 {
-        args.push("-inet6");
-    }
-    args.extend(["default", "-ifscope", name]);
-    Command::new("/sbin/route")
-        .args(&args)
-        .output()
-        .await
-        .is_ok_and(|o| {
-            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("gateway:")
-        })
-}
-
 /// The uplinks, sorted by name. `prefixes`, when not empty, narrows them
 /// to interfaces whose name starts with one of them; `exclude` are the
-/// interfaces of configured paths.
+/// interfaces of configured paths. Each is given its hardware address as
+/// identity, which survives a change of name.
 pub(crate) async fn uplinks(
     pop: SocketAddr,
     prefixes: &[String],
     exclude: &[String],
-) -> Vec<(String, String)> {
-    let v6 = pop.is_ipv6();
-    let mut out = Vec::new();
-    for name in physical().await {
-        if exclude.contains(&name)
-            || (!prefixes.is_empty() && !prefixes.iter().any(|p| name.starts_with(p.as_str())))
+) -> Vec<Uplink> {
+    let mut out = pick(
+        &tresse_netdb::interfaces(),
+        &tresse_netdb::services(pop.is_ipv6()),
+        prefixes,
+        exclude,
+    );
+    for u in &mut out {
+        if let Ok(o) = Command::new("/sbin/ifconfig").arg(&u.name).output().await
+            && let Some(mac) = ether(&String::from_utf8_lossy(&o.stdout))
         {
-            continue;
-        }
-        let Ok(o) = Command::new("/sbin/ifconfig").arg(&name).output().await else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&o.stdout);
-        if has_address(&text, v6) && has_default_route(&name, v6).await {
-            // The hardware address names the link when its name changes.
-            let id = ether(&text).unwrap_or_else(|| name.clone());
-            out.push((name, id));
+            u.id = mac;
         }
     }
     out
@@ -112,7 +100,26 @@ pub(crate) async fn uplinks(
 
 #[cfg(test)]
 mod tests {
-    use super::{ether, hardware_devices, has_address};
+    use tresse_netdb::{Interface, Kind, Service};
+
+    use super::{ether, kind_name, pick};
+
+    fn iface(name: &str, kind: Kind, display: &str) -> Interface {
+        Interface {
+            name: name.into(),
+            kind,
+            display: display.into(),
+        }
+    }
+
+    fn up(interface: &str, name: &str) -> Service {
+        Service {
+            interface: interface.into(),
+            name: name.into(),
+            address: "192.168.1.5".into(),
+            router: "192.168.1.1".into(),
+        }
+    }
 
     #[test]
     fn the_hardware_address_is_read() {
@@ -124,27 +131,34 @@ mod tests {
     }
 
     #[test]
-    fn only_physical_non_bridge_devices_are_listed() {
-        let listing = "Hardware Port: Wi-Fi\nDevice: en0\nEthernet Address: aa\n\n\
-            Hardware Port: Thunderbolt Bridge\nDevice: bridge0\n\n\
-            Hardware Port: iPhone USB\nDevice: en5\n";
-        let d = hardware_devices(listing);
-        assert_eq!(d.into_iter().collect::<Vec<_>>(), ["en0", "en5"]);
+    fn a_tethered_phone_is_told_from_an_adapter() {
+        assert_eq!(kind_name(Kind::Ethernet, "iPhone USB"), "phone");
+        assert_eq!(kind_name(Kind::Ethernet, "USB 10/100/1000 LAN"), "ethernet");
+        assert_eq!(kind_name(Kind::Wifi, "Wi-Fi"), "wifi");
     }
 
     #[test]
-    fn the_address_must_be_of_the_pops_family_and_the_link_active() {
-        let v4 = "en5:\n\tinet 172.20.10.2 netmask 0xfffffff0\n\tstatus: active\n";
-        let ll = "en5:\n\tinet 169.254.9.9 netmask 0xffff0000\n\tstatus: active\n";
-        let v6 = "en0:\n\tinet6 fe80::1%en0 prefixlen 64\n\tinet6 2001:db8::2 prefixlen 64\n\tstatus: active\n";
-        let v6ll = "en0:\n\tinet6 fe80::1%en0 prefixlen 64\n\tstatus: active\n";
-        assert!(has_address(v4, false) && !has_address(v4, true));
-        assert!(!has_address(ll, false));
-        assert!(has_address(v6, true) && !has_address(v6, false));
-        assert!(!has_address(v6ll, true));
-        assert!(!has_address(
-            "en1:\n\tinet 10.0.0.2 netmask 0xff000000\n\tstatus: inactive\n",
-            false
-        ));
+    fn only_physical_links_with_a_service_up_are_uplinks() {
+        let ifs = [
+            iface("en0", Kind::Wifi, "Wi-Fi"),
+            iface("en1", Kind::Ethernet, "Thunderbolt 1"),
+            iface("en5", Kind::Ethernet, "iPhone USB"),
+            iface("bridge0", Kind::Other, "Thunderbolt Bridge"),
+        ];
+        // en1 has no service up, bridge0 is not a physical link.
+        let svc = [
+            up("en0", "Wi-Fi"),
+            up("en5", "iPhone USB"),
+            up("bridge0", "Bridge"),
+        ];
+        let got = pick(&ifs, &svc, &[], &[]);
+        let names: Vec<_> = got
+            .iter()
+            .map(|u| (u.name.as_str(), u.kind.as_str()))
+            .collect();
+        assert_eq!(names, [("en0", "wifi"), ("en5", "phone")]);
+        // A configured path's interface is left to it.
+        let got = pick(&ifs, &svc, &[], &["en0".to_owned()]);
+        assert_eq!(got.len(), 1);
     }
 }

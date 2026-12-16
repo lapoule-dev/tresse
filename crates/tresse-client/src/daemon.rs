@@ -29,7 +29,7 @@ const SYS_NET: &str = "/sys/class/net";
 /// Pooled interfaces and their path ids, shared with the control socket.
 type Pooled = Arc<Mutex<BTreeMap<String, u8>>>;
 
-use crate::links::Switches;
+use crate::links::{Live, Switches, Uplink};
 
 /// How long a link whose path never answered is left alone.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -95,7 +95,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         let pop = u.pop(&cfg.paths).ok_or_else(|| bad("[usb] pop"))?;
         tracing::info!("no configured path answered: waiting for a tethered phone");
         'wait: loop {
-            for (name, id) in usable(rule, pop).await {
+            for Uplink { name, id, .. } in usable(rule, pop).await {
                 if switches(&ctl).is_off(&id) {
                     continue;
                 }
@@ -350,13 +350,19 @@ fn lock(p: &Pooled) -> std::sync::MutexGuard<'_, BTreeMap<String, u8>> {
 
 /// Tethered interfaces that are up and have an IPv4 address.
 #[cfg(target_os = "linux")]
-async fn usable(rule: &Rule, _pop: SocketAddr) -> Vec<(String, String)> {
+async fn usable(rule: &Rule, _pop: SocketAddr) -> Vec<Uplink> {
     let mut out = Vec::new();
     for name in scan(Path::new(SYS_NET), rule) {
         if has_ipv4(&name).await {
             let id = std::fs::read_to_string(Path::new(SYS_NET).join(&name).join("address"))
                 .map_or_else(|_| name.clone(), |a| a.trim().to_owned());
-            out.push((name, id));
+            out.push(Uplink {
+                kind: "usb".to_owned(),
+                label: name.clone(),
+                name,
+                id,
+                ..Uplink::default()
+            });
         }
     }
     out
@@ -364,7 +370,7 @@ async fn usable(rule: &Rule, _pop: SocketAddr) -> Vec<(String, String)> {
 
 /// Uplinks of this Mac that can reach the PoP (see `macos`).
 #[cfg(target_os = "macos")]
-async fn usable(rule: &Rule, pop: SocketAddr) -> Vec<(String, String)> {
+async fn usable(rule: &Rule, pop: SocketAddr) -> Vec<Uplink> {
     crate::macos::uplinks(pop, &rule.name_prefixes, &rule.exclude).await
 }
 
@@ -409,7 +415,7 @@ async fn watch(
         let seen = usable(&rule, pop).await;
         {
             let mut sw = switches(&ctl);
-            sw.seen = seen.iter().cloned().collect();
+            sw.seen = seen.iter().map(|u| (u.name.clone(), u.clone())).collect();
             sw.rename_off();
         }
         // A path that stayed closed does not reach the PoP: release it, try later.
@@ -430,7 +436,10 @@ async fn watch(
                 lock(&pooled).remove(&name);
                 {
                     let mut sw = switches(&ctl);
-                    let id = sw.seen.get(&name).cloned().unwrap_or_else(|| name.clone());
+                    let id = sw
+                        .seen
+                        .get(&name)
+                        .map_or_else(|| name.clone(), |u| u.id.clone());
                     sw.retry.insert(id, std::time::Instant::now() + RETRY_AFTER);
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -442,8 +451,8 @@ async fn watch(
             let t = std::time::Instant::now();
             sw.retry.retain(|_, at| *at > t);
             seen.into_iter()
-                .filter(|(_, id)| !sw.is_off(id) && !sw.retry.contains_key(id))
-                .map(|(name, _)| name)
+                .filter(|u| !sw.is_off(&u.id) && !sw.retry.contains_key(&u.id))
+                .map(|u| u.name)
                 .collect()
         };
         let gone: Vec<(String, u8)> = lock(&pooled)
@@ -552,7 +561,18 @@ async fn serve_control(
             }
             let line = line.trim();
             let answer = match line {
-                "paths" => switches(&ctl).list(&lock(&pooled)),
+                "paths" => {
+                    let infos = handle.stats().await.map(|s| s.paths).unwrap_or_default();
+                    let lookup = |id: u8| {
+                        infos.iter().find(|p| p.path_id == id).map(|p| Live {
+                            state: format!("{:?}", p.state),
+                            rtt_ms: p.srtt.as_micros() as f64 / 1000.0,
+                            loss_pct: p.loss_q16.saturating_mul(100) >> 16,
+                            kbps: p.bandwidth_kbps,
+                        })
+                    };
+                    switches(&ctl).list(&lock(&pooled), &lookup)
+                }
                 l if l.starts_with("enable ") || l.starts_with("disable ") => {
                     let (verb, name) = l.split_once(' ').unwrap_or_default();
                     if switches(&ctl).set(name.trim(), verb == "enable") {
