@@ -29,7 +29,7 @@ crypto = \"wireguard\"
 name = \"tresse0\"
 address = \"10.77.0.1\"
 prefix = 24
-mtu = 1380
+mtu = 1340
 [[device]]
 name = \"mac\"
 public_key = \"$dev_pub\"
