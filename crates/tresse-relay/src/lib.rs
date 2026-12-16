@@ -19,6 +19,7 @@ use tresse_adapt::udp::{FRAME_OVERHEAD, Mode, Part};
 pub mod engine;
 pub mod fec;
 pub mod fq_codel;
+pub mod pcap;
 
 pub use engine::{Engine, EngineConfig, EngineStats, HostSession, Transmits};
 pub use fec::{FecFlows, FecStats};

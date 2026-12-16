@@ -153,6 +153,10 @@ jobs:
         run: |
           sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard tproxy
           sudo -E REQUIRE_IPV6=1 tests/e2e/probes.sh target/release wireguard user
+      - name: Wireshark dissector against a simulated capture
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q tshark
+          scripts/wireshark-check.sh
       - name: Applications (DNS, HTTP, HTTPS, RTP video and audio, QUIC, sizes)
         env:
           REQUIRE_IPV6: 1
