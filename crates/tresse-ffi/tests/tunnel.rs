@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::{sleep, timeout};
+use tresse_core::trace::{Record, kind};
 use tresse_crypto::{StaticKeypair, to_hex};
 use tresse_ffi::{
     TresseTunnel, tresse_config_json, tresse_interface_changed, tresse_packet_in, tresse_path_down,
-    tresse_path_up, tresse_start, tresse_status, tresse_stop, tresse_version,
+    tresse_path_up, tresse_start, tresse_status, tresse_stop, tresse_trace, tresse_trace_drain,
+    tresse_version,
 };
 use tresse_io::{BindSpec, MemDevice, MemPeer, bind_udp};
 use tresse_pop::{Pop, PopConfig};
@@ -163,6 +165,9 @@ pop = "{addr}"
             err.len(),
         )
     });
+    // Asked before the session exists: kept, and set when it comes up.
+    // SAFETY: a live handle.
+    unsafe { tresse_trace(shell.0, u32::MAX) };
     assert!(!shell.0.is_null());
     shell.wait_for("\"state\":\"Active\"").await;
 
@@ -225,11 +230,51 @@ pop = "{addr}"
         )
     );
 
+    // The trace asked for at the start: whole records, among them the
+    // paths' changes of state and their periodic samples.
+    let mut records = vec![0u8; 4096 * Record::LEN + 7];
+    let mut lost = u64::MAX;
+    let shell = tokio::task::spawn_blocking(move || {
+        // SAFETY: a live handle, a buffer of the stated size, one u64.
+        let n = unsafe {
+            tresse_trace_drain(shell.0, records.as_mut_ptr(), records.len(), &raw mut lost)
+        };
+        records.truncate(n);
+        (shell, records, lost)
+    })
+    .await
+    .unwrap();
+    let (shell, records, lost) = shell;
+    assert_eq!(records.len() % Record::LEN, 0);
+    assert_eq!(lost, 0);
+    let kinds: Vec<u8> = records
+        .chunks_exact(Record::LEN)
+        .map(|c| Record::from_bytes(c.try_into().unwrap()).kind)
+        .collect();
+    assert!(kinds.contains(&kind::PATH_STATE), "{kinds:?}");
+    assert!(kinds.contains(&kind::PATH_SAMPLE), "{kinds:?}");
+    // A buffer too small for one record takes none and says what it lost.
+    let mut small = [0u8; 8];
+    sleep(Duration::from_millis(250)).await;
+    let shell = tokio::task::spawn_blocking(move || {
+        let mut lost = 0u64;
+        // SAFETY: as above.
+        let n =
+            unsafe { tresse_trace_drain(shell.0, small.as_mut_ptr(), small.len(), &raw mut lost) };
+        assert_eq!(n, 0);
+        assert!(lost > 0);
+        shell
+    })
+    .await
+    .unwrap();
+
     let status = shell.status();
     assert!(
         status.starts_with("{\"state\":\"up\",\"session\":\""),
         "{status}"
     );
+    assert!(status.contains("\"pacing_kbps\":"), "{status}");
+    assert!(status.contains("\"rttvar_us\":"), "{status}");
 
     tokio::task::spawn_blocking(move || shell.stop())
         .await

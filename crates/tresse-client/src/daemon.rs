@@ -14,7 +14,7 @@ use tresse_core::PathMeta;
 use tresse_io::{DriverHandle, Interface, TunSpec, open_tun};
 
 use crate::config::{Capture, ClientConfig, UsbConfig};
-use crate::control::format_status;
+use crate::control::{format_metrics, format_status};
 use crate::tunnel::{add_path, bad, bind_interface, handshake, keys, start_session};
 use crate::usb::{IdPool, Rule, scan};
 
@@ -313,6 +313,10 @@ async fn serve_control(
                         }
                         out
                     }
+                    Err(e) => format!("error: {e}\n"),
+                },
+                "metrics" => match handle.stats().await {
+                    Ok(s) => format_metrics(session_id, &s),
                     Err(e) => format!("error: {e}\n"),
                 },
                 other => format!("unknown command: {other}\n"),
