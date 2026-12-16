@@ -946,9 +946,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     pub fn stripe_ready(&mut self, now: Instant, len: usize) -> bool {
         let ready = self.pick_stripe(now, len).first.is_some();
         if !ready {
-            for s in self.paths.iter_mut().flatten() {
-                s.path.note_limited();
-            }
+            self.note_stripe_held(now, len);
         }
         ready
     }
@@ -1160,10 +1158,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         };
         if class == Class::Stripe && plan.first.is_none() {
             // Dropped at the ingress for want of room: the flow is not
-            // application-limited, the paths' samples measure the links.
-            for s in self.paths.iter_mut().flatten() {
-                s.path.note_limited();
-            }
+            // application-limited, the samples of the paths that refused
+            // it measure their links.
+            self.note_stripe_held(now, payload.len());
         }
         let global_seq = self.global_seq;
         self.global_seq = self.global_seq.wrapping_add(1);
@@ -1374,6 +1371,22 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             window = window.saturating_add(s.path.cwnd() / 2);
         }
         any && flight <= window
+    }
+
+    /// A striped payload of `len` bytes found no path. Only the paths that
+    /// refused it for want of window or of pace were limited by their
+    /// link (BBRv3 §4.1.2 marks a flow application-limited when it "has
+    /// no data to send" although the window and the pace would allow it).
+    /// A path that had room and was passed over, because a faster one
+    /// will be free sooner (ECF) or because it is out of service, carried
+    /// what the scheduler gave it: its sample measures that choice, not
+    /// its link.
+    fn note_stripe_held(&mut self, now: Instant, len: usize) {
+        for s in self.paths.iter_mut().flatten() {
+            if !(s.path.has_stripe_room(now, len) && s.path.pacing_ready(now)) {
+                s.path.note_limited();
+            }
+        }
     }
 
     fn note_congested(&mut self) {

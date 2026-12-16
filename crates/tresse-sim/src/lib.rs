@@ -679,6 +679,18 @@ pub mod app {
     /// Run flows `flows` at once from the start of the scenario, then let
     /// the last datagrams arrive. Returns one [`Run`] per flow.
     pub fn run(w: &mut World, flows: &[Cbr]) -> Vec<Run> {
+        run_sampled(w, flows, Duration::MAX, |_, _| {})
+    }
+
+    /// As [`run`], calling `sample` with the world and the scenario time
+    /// every `every` while the flows send.
+    pub fn run_sampled(
+        w: &mut World,
+        flows: &[Cbr],
+        every: Duration,
+        mut sample: impl FnMut(&World, Duration),
+    ) -> Vec<Run> {
+        let mut next_sample = every;
         let remote: SocketAddr = SocketAddr::from(([192, 0, 2, 1], 3478));
         // Every sending instant of every flow, in time order.
         let mut sends: Vec<(Duration, usize, u32)> = Vec::new();
@@ -693,6 +705,12 @@ pub mod app {
         let mut sent = vec![0u32; flows.len()];
         for (t, i, n) in sends {
             let Some(f) = flows.get(i) else { continue };
+            while next_sample <= t {
+                let at = w.at(next_sample);
+                w.run_until(at);
+                sample(w, next_sample);
+                next_sample = next_sample.saturating_add(every);
+            }
             let at = w.at(t);
             w.run_until(at);
             let mut payload = vec![0u8; f.len.max(4)];
