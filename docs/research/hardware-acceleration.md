@@ -6,6 +6,12 @@ Question: which parts of tresse would gain from NIC offloads, kernel bypass
 (DPDK, AF_XDP, XDP) or SIMD, as BRIEF section 0 asks to use them "whenever
 they are available"?
 
+**Update 2026-12-16.** Steps 1, 2 and 4 of the priorities below are done on
+main: TUN offload, UDP GSO, `recvmmsg` and a sharded PoP (ADR 0019,
+`docs/reports/offloads.md`: 811 → 3196 Mbit/s, PoP CPU 1.60 → 0.31 s/Gbit),
+and the TCP proxy (ADR 0011, ADR 0012). The findings below describe the code
+as it was on 2026-12-14; the priority table shows the current status.
+
 ## Where the time goes today
 
 From `docs/reports/profiling.md` (client, WireGuard, namespaces):
@@ -56,7 +62,7 @@ in the core.
 
 ### 2. The TCP proxy as structural offload — already planned (10c)
 
-With TCP terminated by the kernel (ADR 0009), streams read and write large
+With TCP terminated by the kernel (ADR 0011), streams read and write large
 byte buffers; the kernel does TSO, GRO and checksums. TCP no longer crosses
 the TUN packet by packet. This is likely the largest single saving, and it
 comes with the roadmap.
@@ -85,7 +91,7 @@ comes with the roadmap.
 
 - A small GCP VM has two vCPUs; DPDK's poll-mode drivers busy-poll at
   least one of them.
-- DPDK bypasses the kernel, while ADR 0009 uses the kernel's TCP for the
+- DPDK bypasses the kernel, while ADR 0011 uses the kernel's TCP for the
   proxy's egress and the PoP uses the kernel for NAT. Keeping them would
   need a user-space TCP/IP stack at the PoP: a rewrite.
 - GCP supports DPDK with gVNIC, for network appliances sized for it.
@@ -139,10 +145,10 @@ a dedicated appliance with cores to spare.
 
 | # | Work | Where | Expected effect | Status |
 |---|---|---|---|---|
-| 1 | UDP GSO/GRO, TUN offload, per-path batching | `tresse-io` | Largest cut of the ~8 µs of system calls | To do |
-| 2 | TCP proxy (kernel TCP, large buffers) | 10c | TCP leaves the TUN path | Planned |
+| 1 | UDP GSO/GRO, TUN offload, per-path batching | `tresse-io` | Largest cut of the ~8 µs of system calls | Done (ADR 0019, `offloads.md`) |
+| 2 | TCP proxy (kernel TCP, large buffers) | 10c | TCP leaves the TUN path | Done (ADR 0011, 0012) |
 | 3 | Stream micro-benchmarks, word-level bitmaps | `tresse-bench`, `tresse-stream` | Unknown until measured | To do |
-| 4 | PoP sharding, eBPF steering by session | `tresse-pop` | Scale with cores | Deferred by PR 12 |
+| 4 | PoP sharding, eBPF steering by session | `tresse-pop` | Scale with cores | Sharding done (ADR 0019); eBPF steering open |
 | 5 | AF_XDP ingress | `tresse-pop` | Beyond a few Gbit/s per PoP | Later |
 | 6 | AVX-512 or parallel crypto | `tresse-crypto` | Only if crypto leads the profile after 1–4 | Later |
 | — | DPDK | — | Poor fit for a small VM and kernel TCP egress | Not planned |

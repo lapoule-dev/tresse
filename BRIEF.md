@@ -848,7 +848,7 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 ### Constraints and cautions
 
 - **DPDK and the kernel data path are alternatives, not layers.** DPDK takes the NIC away from the kernel: kernel WireGuard and eBPF are then unavailable, so encryption must come from the user-space `noise-wg` module. Decide per PoP.
-- DPDK also takes the NIC away from the kernel's TCP, which carries the egress of the TCP proxy (section 4c, ADR 0009): a DPDK PoP would need a user-space TCP/IP stack.
+- DPDK also takes the NIC away from the kernel's TCP, which carries the egress of the TCP proxy (section 4c, ADR 0011): a DPDK PoP would need a user-space TCP/IP stack.
 - DPDK busy-polls and wants dedicated cores and huge pages: acceptable only on a dedicated PoP appliance with cores to spare; unsuitable on a small PoP VM and on a battery-powered router. Order of preference everywhere: kernel offloads (batched sockets, UDP GSO/GRO, TUN offload), then AF_XDP if the driver allows, then DPDK (`docs/research/hardware-acceleration.md`).
 - Virtual machines expose few offloads (typically virtio: checksum, segmentation, multiqueue). Full offload and SR-IOV usually require bare metal or specific cloud instance types. Check what the chosen PoP actually exposes before designing around it.
 - At the rates targeted by a single user (hundreds of Mbit/s at most), bypass may bring little throughput; the expected gain is lower jitter and lower CPU per packet on loaded PoPs. This must be measured, not assumed (Q20).
