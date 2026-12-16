@@ -1,4 +1,4 @@
-//! The client daemon (Linux).
+//! The client daemon (Linux and macOS).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -13,9 +13,11 @@ use tokio::net::UnixListener;
 use tresse_core::PathMeta;
 use tresse_io::{DriverHandle, Interface, TunSpec, open_tun};
 
-use crate::config::{Capture, ClientConfig, UsbConfig};
+#[cfg(target_os = "linux")]
+use crate::config::Capture;
+use crate::config::{ClientConfig, UsbConfig};
 use crate::control::{format_metrics, format_status};
-use crate::tunnel::{add_path, bad, bind_interface, handshake, keys, start_session};
+use crate::tunnel::{add_path, bad, bind_interface, bind_path, handshake, keys, start_session};
 use crate::usb::{IdPool, Rule, scan};
 
 const SYS_NET: &str = "/sys/class/net";
@@ -26,11 +28,17 @@ type Pooled = Arc<Mutex<BTreeMap<String, u8>>>;
 /// Run the client until Ctrl-C or a fatal error.
 pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     let (keypair, pop_public) = keys(&cfg)?;
+    #[cfg(not(target_os = "linux"))]
+    if cfg.usb.is_some() || cfg.proxy.is_some() {
+        return Err(bad(
+            "[usb] and [proxy] need Linux (sysfs, TPROXY): remove them on this platform",
+        ));
+    }
 
     // One socket per path, bound to its interface.
     let mut sockets = Vec::new();
     for p in &cfg.paths {
-        sockets.push(Arc::new(bind_to(p.interface.clone(), p.pop)?));
+        sockets.push(Arc::new(bind_path(p)?));
     }
     let usb = cfg.usb.as_ref().map(|u| {
         let rule = Rule {
@@ -141,7 +149,9 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         handle.clone(),
         Arc::clone(&pooled),
     ));
-    let mut proxies = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut proxies: Vec<tokio::task::JoinHandle<io::Result<()>>> = Vec::new();
+    #[cfg(target_os = "linux")]
     if let Some(p) = cfg.proxy.as_ref().filter(|p| p.capture == Capture::Tproxy) {
         let rules = p.rules().map_err(bad)?;
         let stats = Arc::default();
@@ -173,8 +183,16 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     r
 }
 
+/// A socket bound to the named interface; where sockets bind by index
+/// (Apple systems), the name is resolved first.
 fn bind_to(interface: Option<String>, pop: SocketAddr) -> io::Result<UdpSocket> {
-    bind_interface(interface.map(Interface::Name), pop)
+    #[cfg(target_os = "linux")]
+    let interface = interface.map(Interface::Name);
+    #[cfg(not(target_os = "linux"))]
+    let interface = interface
+        .map(|n| tresse_io::interface_index(&n).map(Interface::Index))
+        .transpose()?;
+    bind_interface(interface, pop)
 }
 
 fn lock(p: &Pooled) -> std::sync::MutexGuard<'_, BTreeMap<String, u8>> {
@@ -269,16 +287,39 @@ async fn watch(
     }
 }
 
+/// Route `prefix` into the tunnel interface `dev`.
 async fn add_route(prefix: &str, dev: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
     let status = tokio::process::Command::new("ip")
         .args(["route", "replace", prefix, "dev", dev])
         .status()
         .await?;
+    // `route` has no "replace": drop a stale entry first.
+    #[cfg(not(target_os = "linux"))]
+    let status = {
+        let family: &[&str] = if prefix.contains(':') {
+            &["-inet6"]
+        } else {
+            &[]
+        };
+        let _ = tokio::process::Command::new("/sbin/route")
+            .args(["-n", "delete"])
+            .args(family)
+            .args(["-net", prefix])
+            .output()
+            .await;
+        tokio::process::Command::new("/sbin/route")
+            .args(["-n", "add"])
+            .args(family)
+            .args(["-net", prefix, "-interface", dev])
+            .status()
+            .await?
+    };
     if status.success() {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "ip route replace {prefix} dev {dev}: {status}"
+            "route {prefix} dev {dev}: {status}"
         )))
     }
 }

@@ -1,4 +1,4 @@
-//! tresse client: the Linux daemon, and in [`tunnel`] the portable part
+//! tresse client: the Linux and macOS daemon, and in [`tunnel`] the portable part
 //! the iOS and Android shells run through `tresse-ffi`. On Linux: one session to the PoP over every configured
 //! interface at once.
 //!
@@ -15,11 +15,11 @@
 
 pub mod config;
 pub mod control;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
 pub mod tunnel;
 pub mod usb;
 
 pub use config::{ClientConfig, PathConfig};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use daemon::run;
