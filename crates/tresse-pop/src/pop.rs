@@ -50,6 +50,8 @@ struct DeviceState {
     name: String,
     address: Ipv4Addr,
     address6: Option<Ipv6Addr>,
+    /// Cap on the datagrams its session sends per second; 0: none.
+    max_pps: u32,
     session_id: Option<u32>,
     /// Timestamp of the last accepted handshake.
     last_ts: u64,
@@ -267,6 +269,7 @@ impl<T: PacketDevice> Pop<T> {
                 name: d.name.clone(),
                 address: d.address,
                 address6: d.address6,
+                max_pps: cfg.max_pps_of(d),
                 session_id: None,
                 last_ts: 0,
             });
@@ -508,6 +511,7 @@ async fn on_handshake<T: PacketDevice>(core: &Core<T>, k: usize, data: &[u8], fr
         name: d.name.clone(),
         address: d.address,
         address6: d.address6,
+        max_pps: d.max_pps,
         crypto: control.crypto,
         private: control.keypair.private,
         egress: control.egress.clone(),
@@ -571,6 +575,7 @@ struct SessionSpec {
     name: String,
     address: Ipv4Addr,
     address6: Option<Ipv6Addr>,
+    max_pps: u32,
     crypto: CryptoChoice,
     private: [u8; 32],
     egress: Option<Arc<EgressPolicy>>,
@@ -617,6 +622,7 @@ async fn start_session<T: PacketDevice>(
         crypto_tick: Duration::from_millis(100),
     };
     let (driver, handle) = Driver::new(cfg, device, crypto);
+    let driver = driver.with_send_limit(s.max_pps);
     let streams = StreamSetup::new(StreamCipher::new(&est.stream_keys), Side::Responder);
     let (driver, accepted) = driver.with_streams(streams)?;
     // Everything of the session runs on its shard's thread.

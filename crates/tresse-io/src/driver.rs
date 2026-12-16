@@ -38,6 +38,8 @@ use tresse_core::{
 };
 use tresse_crypto::CryptoModule;
 use tresse_proto::Class;
+
+use crate::limit::SendLimit;
 use tresse_relay::engine::TRANSMIT_ITEMS;
 use tresse_relay::{Datagram, Engine, EngineConfig, FecStats};
 
@@ -160,6 +162,9 @@ pub struct Stats {
     /// (`EMSGSIZE`): path MTU probes above the ceiling, an expected answer
     /// of the search (ADR 0032), not a loss.
     pub udp_too_big: u64,
+    /// Datagrams dropped by the send rate cap ([`Driver::with_send_limit`],
+    /// ADR 0033): the engine sees them as losses.
+    pub udp_limited: u64,
     /// Payloads the crypto module refused.
     pub open_rejected: u64,
     /// Relayed datagrams sent and delivered (ADR 0014).
@@ -372,6 +377,8 @@ pub struct Driver<D: PacketDevice, C: CryptoModule> {
     done: Vec<bool>,
     /// The driver's own counters; the engine keeps the others.
     stats: Stats,
+    /// Cap on the datagrams sent per second, if set.
+    send_limit: Option<SendLimit>,
     /// Streams, if enabled; their applications' messages, and their wake-up.
     streams: Option<Box<StreamHost>>,
     app_tx: mpsc::UnboundedSender<AppMsg>,
@@ -511,6 +518,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             gather: Vec::with_capacity(GSO_SEGMENTS * 2048),
             done: Vec::with_capacity(TRANSMIT_ITEMS),
             stats: Stats::default(),
+            send_limit: None,
             streams: None,
             trace: VecDeque::new(),
             trace_dropped: 0,
@@ -529,6 +537,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 datagrams: datagrams_tx,
             },
         )
+    }
+
+    /// Cap the datagrams this session sends at `pps` per second (ADR 0033);
+    /// `0` leaves it unlimited. Over the cap a datagram is dropped, not
+    /// delayed: the engine sees a loss and the sender slows down. Control
+    /// datagrams are exempt.
+    #[must_use]
+    pub fn with_send_limit(mut self, pps: u32) -> Self {
+        self.send_limit = SendLimit::new(pps, self.origin.elapsed());
+        self
     }
 
     /// Carry streams (ADR 0009, 0010). Returns the queue of streams the peer
@@ -714,6 +732,24 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let n = out.len();
         self.done.clear();
         self.done.resize(n, false);
+        if let Some(limit) = self.send_limit.as_mut() {
+            let now = self.origin.elapsed();
+            for (i, (_, bytes)) in out.iter().enumerate() {
+                if !limit.allow(now, bytes) {
+                    if let Some(d) = self.done.get_mut(i) {
+                        *d = true;
+                    }
+                    self.stats.udp_limited += 1;
+                    // Say so at powers of two, like a failing send.
+                    if self.stats.udp_limited.is_power_of_two() {
+                        tracing::warn!(
+                            limited = self.stats.udp_limited,
+                            "send rate cap reached: datagrams dropped"
+                        );
+                    }
+                }
+            }
+        }
         for i in 0..n {
             if self.done.get(i).copied().unwrap_or(true) {
                 continue;

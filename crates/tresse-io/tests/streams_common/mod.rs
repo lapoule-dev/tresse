@@ -104,6 +104,12 @@ pub async fn setup(wrong_keys: bool) -> Setup {
 }
 
 pub async fn setup_with(wrong_keys: bool, clear: bool) -> Setup {
+    setup_limited(wrong_keys, clear, 0).await
+}
+
+/// As `setup_with`, with the PoP's datagrams capped at `pps` per second
+/// (0: no cap).
+pub async fn setup_limited(wrong_keys: bool, clear: bool, pps: u32) -> Setup {
     let cipher = |initiator, wrong| {
         if clear {
             StreamCipher::Clear
@@ -115,6 +121,7 @@ pub async fn setup_with(wrong_keys: bool, clear: bool) -> Setup {
     let pop_addr = pop_sock.local_addr().unwrap();
     let (pop_dev, _pop_peer) = MemDevice::pair(64);
     let (pop_driver, pop) = Driver::new(config(Role::Responder), Arc::new(pop_dev), NullModule);
+    let pop_driver = pop_driver.with_send_limit(pps);
     let (pop_driver, accepted) = pop_driver
         .with_streams(StreamSetup::new(cipher(false, wrong_keys), Side::Responder))
         .unwrap();

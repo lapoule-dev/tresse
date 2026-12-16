@@ -7,6 +7,12 @@
 listen = "0.0.0.0:51820"          # or "[::]:51820" for a PoP reached over IPv6
 private_key = "<64 hex digits>"
 
+# Cap on the datagrams each session sends per second (ADR 0033). Cloud
+# providers police the packet rate of a VM; 10000 is about 110 Mbit/s of full
+# packets. Over the cap datagrams are dropped, so the sender slows down.
+# 0 removes the cap; a [[device]] may set its own `max_pps`.
+max_pps = 10000
+
 [tun]
 name = "tresse0"
 address = "10.77.0.1"

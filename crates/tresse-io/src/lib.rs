@@ -14,6 +14,7 @@
 pub mod device;
 pub mod driver;
 pub mod handshake;
+pub mod limit;
 pub mod socket;
 pub mod streams;
 
@@ -22,6 +23,7 @@ pub use driver::{
     Command, Driver, DriverConfig, DriverHandle, Inbound, PathBinding, PathInfo, Stats,
 };
 pub use handshake::{ConnectOptions, connect};
+pub use limit::SendLimit;
 pub use socket::{BindSpec, Interface, RECV_BATCH, RecvBatch, bind_udp, bind_udp_shards};
 pub use streams::{Accepted, FromStream, StreamRx, StreamSetup, StreamStats, StreamTx};
 pub use tresse_relay::{Datagram, MAX_PIECE, fec};
