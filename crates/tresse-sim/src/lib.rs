@@ -32,6 +32,7 @@ use tresse_core::trace::Record;
 use tresse_core::{Instant, PathConfig, PathMeta, Role, SessionConfig, SessionError, SessionKeys};
 use tresse_crypto::{NullModule, StreamCipher, StreamKeys};
 use tresse_proto::mac::MacKey;
+use tresse_relay::pcap;
 use tresse_relay::{Datagram, Engine, EngineConfig};
 
 /// The two ends.
@@ -372,6 +373,9 @@ pub struct World {
     receivers: [Receiver; 2],
     /// What each host's session recorded (see [`World::trace`]).
     traces: [Vec<Record>; 2],
+    /// Where every datagram and trace record goes, if asked (see
+    /// [`World::capture`]).
+    capture: Option<pcap::Writer<Vec<u8>>>,
     echo: bool,
     bounds: WaitBounds,
     skew_ppm: i64,
@@ -440,6 +444,7 @@ impl World {
             order: 0,
             receivers: [Receiver::default(), Receiver::default()],
             traces: [Vec::new(), Vec::new()],
+            capture: None,
             echo: cfg.echo,
             bounds: cfg.reorder,
             skew_ppm: cfg.skew_ppm,
@@ -504,6 +509,23 @@ impl World {
         self.hosts[host].set_trace_mask(mask);
     }
 
+    /// Write every datagram the hosts send from now on, and every trace
+    /// record they make, to a pcapng capture (`tresse_relay::pcap`): what
+    /// a capture on the client's and the PoP's interfaces would hold,
+    /// before the links drop or delay anything.
+    pub fn capture(&mut self) {
+        self.capture = pcap::Writer::new(Vec::new()).ok();
+    }
+
+    /// The capture so far, as the bytes of a pcapng file.
+    pub fn captured(&mut self) -> Vec<u8> {
+        let done = self.capture.take().and_then(|c| c.finish().ok());
+        let bytes = done.clone().unwrap_or_default();
+        // Keep capturing into the same file.
+        self.capture = done.map(pcap::Writer::resume);
+        bytes
+    }
+
     /// What `host`'s session recorded so far, oldest first, and how many
     /// records were lost for not being taken in time.
     pub fn traced(&self, host: usize) -> (&[Record], u64) {
@@ -542,12 +564,25 @@ impl World {
     /// Put what `host` produced on its links, and hand on what it
     /// delivered.
     fn carry(&mut self, host: usize) {
+        let end = if host == CLIENT {
+            pcap::End::Client
+        } else {
+            pcap::End::Pop
+        };
+        let t_us = self.now.as_micros();
         while let Some(r) = self.hosts[host].poll_trace() {
+            if let Some(c) = self.capture.as_mut() {
+                // Writing to memory does not fail.
+                let _ = c.record(t_us, end, &r);
+            }
             self.traces[host].push(r);
         }
         let since = self.elapsed();
         let mut out = Vec::new();
         for (path, bytes) in self.hosts[host].transmits().iter() {
+            if let Some(c) = self.capture.as_mut() {
+                let _ = c.datagram(t_us, path, end, bytes);
+            }
             out.push((path, bytes.to_vec()));
         }
         self.hosts[host].clear_transmits();

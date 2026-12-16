@@ -113,6 +113,7 @@ sudo tests/e2e/netns.sh target/release wireguard   # tunnel, link cut, throughpu
 sudo tests/e2e/proxy.sh target/release wireguard   # split TCP proxy
 sudo tests/e2e/probes.sh target/release wireguard tproxy  # ping, traceroute, UDP, IPv6
 sudo tests/e2e/apps.sh target/release wireguard tproxy    # DNS, HTTP(S), RTP call, QUIC, sizes
+scripts/wireshark-check.sh                                # a simulated capture read by tshark
 ```
 
 ## Running it
