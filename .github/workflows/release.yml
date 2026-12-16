@@ -31,8 +31,8 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           [ "v$version" = "$TAG" ] || { echo "tag $TAG, workspace version $version"; exit 1; }
-      - name: Create the release if it does not exist
-        run: gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "tresse ${TAG#v}" --generate-notes
+      - name: Create the release as a draft if it does not exist
+        run: gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --title "tresse ${TAG#v}" --generate-notes
 
   deb:
     needs: release
@@ -80,3 +80,11 @@ jobs:
       - run: scripts/build-macos-pkg.sh
       - run: scripts/build-macos-pop-pkg.sh
       - run: gh release upload "$TAG" target/macos/Tresse-*.pkg target/macos-pop/Tresse-PoP-*.pkg --clobber
+
+  # Releases are immutable once published: the binaries are uploaded to a
+  # draft, and the draft is published only when all of them are there.
+  publish:
+    needs: [deb, ios, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
