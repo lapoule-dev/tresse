@@ -2145,6 +2145,7 @@ dependencies = [
  "libc",
  "nix 0.31.4",
  "quinn-udp",
+ "rustix",
  "socket2",
  "tokio",
  "tracing",

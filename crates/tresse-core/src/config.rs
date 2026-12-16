@@ -5,6 +5,9 @@ use core::time::Duration;
 /// Configuration of a path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathConfig {
+    /// Largest datagram tried on the path (ADR 0032): the search of the
+    /// path's MTU never goes above it.
+    pub max_datagram: u16,
     /// Interval between `PATH_STATUS` frames while data flows (BRIEF: 10–20 ms).
     pub feedback_interval: Duration,
     /// A `PATH_STATUS` also goes after this many data packets received
@@ -98,6 +101,7 @@ pub struct PathConfig {
 impl Default for PathConfig {
     fn default() -> Self {
         Self {
+            max_datagram: crate::pmtu::CEILING,
             feedback_interval: Duration::from_millis(20),
             ack_every: 16,
             idle_feedback_interval: Duration::from_secs(1),

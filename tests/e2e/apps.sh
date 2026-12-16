@@ -127,6 +127,16 @@ else
   note "QUIC: not run (no aioquic in $PYQ)"
 fi
 
+# Until here no inner packet was larger than the tunnel's MTU: whatever
+# the kernel fragmented so far is outer packets (read in step 6).
+outer_frag() {
+  echo "$(ip netns exec tc nstat -az IpFragCreates | awk '/IpFragCreates/ { print $2 }')" \
+    "$(ip netns exec tp nstat -az IpReasmOKs | awk '/IpReasmOKs/ { print $2 }')"
+}
+[ -n "${UNDERLAY_MTU:-}" ] && read -r frag reasm <<EOF2
+$(outer_frag)
+EOF2
+
 # 5. Sizes around the MTU. The tunnel carries 1380 bytes. Above it, a
 #    packet that may not be fragmented is refused at the client, with the
 #    MTU to use; UDP of every size from 1300 to 1500 bytes, and a few
@@ -167,11 +177,17 @@ PY
 done
 
 # 6. With UNDERLAY_MTU: how the outer packets crossed the smaller link.
+#    (Step 5 sends inner packets the kernel itself fragments: its counters
+#    are read before it.)
 if [ -n "${UNDERLAY_MTU:-}" ]; then
-  frag="$(ip netns exec tc nstat -az IpFragCreates | awk '/IpFragCreates/ { print $2 }')"
-  reasm="$(ip netns exec tp nstat -az IpReasmOKs | awk '/IpReasmOKs/ { print $2 }')"
   ctl > "$WORK/paths.txt"
-  note "link A with an MTU of $UNDERLAY_MTU: $frag outer fragments sent by the client, $reasm datagrams put back together at the PoP; paths at the end: $(grep -c ' Active ' "$WORK/paths.txt") active"
+  ip netns exec tc "$BIN/tresse-ctl" -s "$WORK/client.sock" metrics > "$WORK/metrics.txt"
+  mtus="$(awk '/^tresse_path_mtu_bytes/ { printf "%s ", $2 }' "$WORK/metrics.txt")"
+  cut="$(awk '/^tresse_fragmented_payloads_total/ { print $2 }' "$WORK/metrics.txt")"
+  note "link A with an MTU of $UNDERLAY_MTU: $frag outer fragments sent by the client and $reasm datagrams put back together at the PoP before the oversized inner packets of step 5; datagram size per path: $mtus; payloads cut in two by the session: $cut; paths at the end: $(grep -c ' Active ' "$WORK/paths.txt") active"
+  # The session finds each path's size and keeps to it (ADR 0032): the
+  # kernel has nothing left to fragment.
+  [ "$frag" = 0 ] && [ "$reasm" = 0 ] || fail "outer packets were fragmented: $frag sent, $reasm put back together"
 fi
 
 cat "$REPORT"

@@ -116,6 +116,10 @@ pub struct LinkSpec {
     pub cuts: Vec<(Duration, Duration)>,
     /// From the given time: (rate kbit/s, one-way delay).
     pub steps: Vec<(Duration, Option<u64>, Duration)>,
+    /// Largest datagram the link carries, from the given time: a larger
+    /// one is dropped without a word, as behind a router that does not
+    /// answer (the datagram is the UDP payload: no IP or UDP header).
+    pub mtus: Vec<(Duration, usize)>,
 }
 
 impl LinkSpec {
@@ -135,12 +139,19 @@ impl LinkSpec {
             loss: Loss::NONE,
             cuts: Vec::new(),
             steps: Vec::new(),
+            mtus: Vec::new(),
         }
     }
 
     pub fn rate(mut self, kbps: u64, buffer_ms: u64) -> Self {
         self.rate_kbps = Some(kbps);
         self.buffer = Duration::from_millis(buffer_ms);
+        self
+    }
+
+    /// The link carries datagrams of at most `bytes` from `at` on.
+    pub fn mtu(mut self, at: Duration, bytes: usize) -> Self {
+        self.mtus.push((at, bytes));
         self
     }
 
@@ -167,6 +178,8 @@ pub struct LinkStats {
     pub lost: u64,
     pub tail_dropped: u64,
     pub cut: u64,
+    /// Larger than the link's MTU.
+    pub too_big: u64,
     pub delivered: u64,
 }
 
@@ -206,6 +219,15 @@ impl Link {
             .any(|&(a, b)| since_start >= a && since_start < b)
         {
             d.stats.cut += 1;
+            return None;
+        }
+        if spec
+            .mtus
+            .iter()
+            .rfind(|m| since_start >= m.0)
+            .is_some_and(|m| len > m.1)
+        {
+            d.stats.too_big += 1;
             return None;
         }
         let lost = if d.bad {
@@ -625,7 +647,26 @@ impl World {
 
     /// Run every event up to `until`, in time order.
     pub fn run_until(&mut self, until: Instant) {
+        // A host whose deadline stays in the past would have this loop
+        // turn forever at one instant: fail instead, and say which.
+        let (mut turns, mut at) = (0u32, self.now);
         loop {
+            if self.now == at {
+                turns += 1;
+            } else {
+                (turns, at) = (0, self.now);
+            }
+            if turns >= 1_000_000 {
+                let timers = [CLIENT, POP].map(|h| {
+                    let hn = self.hnow(h);
+                    (hn, self.hosts[h].poll_timeout(hn))
+                });
+                // A test harness: failing loudly is the point.
+                #[allow(clippy::panic)]
+                {
+                    panic!("time stopped at {:?}: timers {timers:?}", self.now);
+                }
+            }
             let arrival = self.queue.peek().map(|Reverse((t, ..))| *t);
             let timer = [CLIENT, POP]
                 .into_iter()

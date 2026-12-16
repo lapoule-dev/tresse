@@ -27,13 +27,13 @@
 
 #[cfg(test)]
 extern crate std;
-
 pub mod clock;
 pub mod config;
 pub mod dedup;
 pub mod flows;
 pub mod packet;
 pub mod path;
+pub mod pmtu;
 pub mod ranges;
 pub mod replay;
 pub mod ring;

@@ -497,7 +497,7 @@ fn status_json(state: &str, session: Option<u32>, error: Option<&str>, s: &Stats
             out,
             "{{\"id\":{},\"state\":\"{:?}\",\"srtt_us\":{},\"loss_pct\":{},\"acked\":{},\
              \"lost\":{},\"bandwidth_kbps\":{},\"pacing_kbps\":{},\"rttvar_us\":{},\
-             \"queue_us\":{},\"in_flight\":{},\"stripe_window\":{}}}",
+             \"queue_us\":{},\"in_flight\":{},\"stripe_window\":{},\"mtu\":{}}}",
             p.path_id,
             p.state,
             p.srtt.as_micros(),
@@ -510,6 +510,7 @@ fn status_json(state: &str, session: Option<u32>, error: Option<&str>, s: &Stats
             p.queue_delay_us,
             p.in_flight,
             p.stripe_window,
+            p.mtu,
         );
     }
     let _ = write!(

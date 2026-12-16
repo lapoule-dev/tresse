@@ -189,6 +189,7 @@ inventing them. What each source gave, and where it lives
 | cake-autorate | Rate tracking on variable links (LTE, Starlink) from delay deltas; reference for the satellite scenario to come | research sheet |
 | Tanveer et al. 2023, Mohan et al. WWW 2024 | Starlink reconfigures every 15 s: delay steps that are not congestion | research sheet |
 | Sliding-window random linear codes (RLNC; cf. RFC 8681) | Sliding-window random linear repair at an adaptive rate for interactive flows | `tresse-relay::fec` |
+| DPLPMTUD, RFC 8899 (Fairhurst et al.), and RFC 9000 section 14 | Each path's datagram size searched with padded probes that are not counted as traffic, a base every path carries, black-hole detection, a periodic raise; no reliance on ICMP | `tresse-core::pmtu` (ADR 0032) |
 | RFC 9000 / RFC 9002 (QUIC), Multipath QUIC drafts | Path validation by challenge, 3× anti-amplification limit, per-path loss detection and packet number spaces | `tresse-core::path` |
 
 ## Documents
