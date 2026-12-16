@@ -4,8 +4,13 @@ name: TresseMac
 options:
   deploymentTarget:
     macOS: "13.0"
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
 settings:
   base:
+    DEVELOPMENT_TEAM: $(TRESSE_TEAM_ID)
+    CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.9"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
@@ -22,3 +27,54 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Tresse
         INFOPLIST_KEY_LSUIElement: YES
         ENABLE_HARDENED_RUNTIME: YES
+  # The tunnel variant: a window app and a packet tunnel extension that share
+  # their Swift sources with the iOS shell (apps/ios) and run the same Rust
+  # library (scripts/build-xcframework-macos.sh).
+  TresseTunnelApp:
+    type: application
+    platform: macOS
+    sources: [../ios/Tresse]
+    settings:
+      base:
+        PRODUCT_NAME: Tresse Tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: $(TRESSE_BUNDLE_ID)
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Tresse Tunnel
+        ENABLE_HARDENED_RUNTIME: YES
+    entitlements:
+      path: TunnelApp.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    dependencies:
+      - target: TresseTunnelExtension
+  TresseTunnelExtension:
+    type: app-extension
+    platform: macOS
+    sources: [../ios/TresseTunnel]
+    settings:
+      base:
+        PRODUCT_NAME: TresseTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: $(TRESSE_BUNDLE_ID).tunnel
+        ENABLE_HARDENED_RUNTIME: YES
+    info:
+      path: TunnelExtension-Info.plist
+      properties:
+        CFBundleDisplayName: Tresse Tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    entitlements:
+      path: TunnelExtension.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    dependencies:
+      - framework: ../../target/xcframework-macos/Tresse.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework

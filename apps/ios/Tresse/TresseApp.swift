@@ -71,7 +71,9 @@ struct ContentView: View {
                         .font(.system(.footnote, design: .monospaced))
                         .frame(minHeight: 220)
                         .autocorrectionDisabled()
+                        #if os(iOS)
                         .textInputAutocapitalization(.never)
+                        #endif
                         .disabled(isOn)
                 }
             }
