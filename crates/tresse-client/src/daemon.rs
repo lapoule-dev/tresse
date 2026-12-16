@@ -107,6 +107,9 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         mtu: cfg.tun.mtu,
     })?);
     let tun_name = tun.name()?;
+    // Before the tunnel takes the default routes: keep the PoP reachable.
+    #[cfg(not(target_os = "linux"))]
+    let pinned = pin_pop_routes(&cfg).await;
     for r in &cfg.routes {
         add_route(r, &tun_name).await?;
     }
@@ -180,7 +183,89 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         w.abort();
     }
     let _ = std::fs::remove_file(&cfg.control);
+    #[cfg(not(target_os = "linux"))]
+    unpin_pop_routes(&pinned).await;
     r
+}
+
+/// A host route to a PoP, kept outside the tunnel.
+#[cfg(not(target_os = "linux"))]
+struct Pinned {
+    pop: std::net::IpAddr,
+    interface: Option<String>,
+}
+
+/// On macOS a socket bound to an interface (`IP_BOUND_IF`) still fails with
+/// "Network is unreachable" once `0.0.0.0/1` and `128.0.0.0/1` point into the
+/// tunnel. As `wg-quick` does, give each PoP a host route through the
+/// gateway of the path's interface, scoped to it so that two paths to one
+/// PoP do not collide.
+#[cfg(not(target_os = "linux"))]
+async fn pin_pop_routes(cfg: &ClientConfig) -> Vec<Pinned> {
+    let mut out = Vec::new();
+    for p in &cfg.paths {
+        let ip = p.pop.ip();
+        if ip.is_ipv6() {
+            tracing::warn!(%ip, "IPv6 PoP: no host route added");
+            continue;
+        }
+        let mut get = vec!["-n", "get", "default"];
+        if let Some(i) = &p.interface {
+            get.extend(["-ifscope", i]);
+        }
+        let Some(gateway) = route_output(&get).await.and_then(|o| gateway_of(&o)) else {
+            tracing::warn!(%ip, "no gateway found: PoP route not pinned");
+            continue;
+        };
+        let ip_s = ip.to_string();
+        let mut add = vec!["-n", "add", "-host", ip_s.as_str(), gateway.as_str()];
+        if let Some(i) = &p.interface {
+            add.extend(["-ifscope", i]);
+        }
+        let _ = route_output(&["-n", "delete", "-host", ip_s.as_str()]).await;
+        match route_output(&add).await {
+            Some(_) => out.push(Pinned {
+                pop: ip,
+                interface: p.interface.clone(),
+            }),
+            None => tracing::warn!(%ip, "PoP host route refused"),
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn unpin_pop_routes(pinned: &[Pinned]) {
+    for p in pinned {
+        let ip = p.pop.to_string();
+        let mut args = vec!["-n", "delete", "-host", ip.as_str()];
+        if let Some(i) = &p.interface {
+            args.extend(["-ifscope", i]);
+        }
+        let _ = route_output(&args).await;
+    }
+}
+
+/// Standard output of `/sbin/route`, if it succeeded.
+#[cfg(not(target_os = "linux"))]
+async fn route_output(args: &[&str]) -> Option<String> {
+    let o = tokio::process::Command::new("/sbin/route")
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The `gateway:` line of `route get`.
+#[cfg(not(target_os = "linux"))]
+fn gateway_of(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gateway:"))
+        .map(|g| g.trim().to_string())
 }
 
 /// A socket bound to the named interface; where sockets bind by index
@@ -364,5 +449,17 @@ async fn serve_control(
             };
             let _ = w.write_all(answer.as_bytes()).await;
         });
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod tests {
+    use super::gateway_of;
+
+    #[test]
+    fn gateway_is_read_from_route_get() {
+        let out = "   route to: default\ndestination: default\n    gateway: 192.168.1.254\n  interface: en0\n";
+        assert_eq!(gateway_of(out).as_deref(), Some("192.168.1.254"));
+        assert_eq!(gateway_of("no such route"), None);
     }
 }
