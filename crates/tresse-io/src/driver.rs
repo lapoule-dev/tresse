@@ -47,6 +47,12 @@ use crate::streams::{
     Accepted, AppMsg, MAX_FRAMES, StreamHost, StreamRx, StreamSetup, StreamStats, StreamTx,
 };
 
+/// `errno` of a datagram larger than the interface's MTU (`EMSGSIZE`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const EMSGSIZE: i32 = 90;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const EMSGSIZE: i32 = 40;
+
 /// Largest inner packet or datagram handled.
 const BUF: usize = 2048;
 /// Datagrams injected for shared sockets, queued for the loop.
@@ -150,6 +156,10 @@ pub struct Stats {
     pub congested: u64,
     /// Datagrams dropped on a full socket or outbox, or with no remote.
     pub udp_dropped: u64,
+    /// Datagrams the interface refused as larger than its MTU
+    /// (`EMSGSIZE`): path MTU probes above the ceiling, an expected answer
+    /// of the search (ADR 0032), not a loss.
+    pub udp_too_big: u64,
     /// Payloads the crypto module refused.
     pub open_rejected: u64,
     /// Relayed datagrams sent and delivered (ADR 0014).
@@ -785,6 +795,10 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             for chunk in self.gather.chunks(len) {
                 match slot.socket.try_send_to(chunk, remote) {
                     Ok(_) => self.stats.udp_tx += 1,
+                    Err(e) if e.raw_os_error() == Some(EMSGSIZE) => {
+                        self.stats.udp_too_big += 1;
+                        tracing::debug!(%remote, len = chunk.len(), "datagram above the interface MTU");
+                    }
                     Err(e) => {
                         self.stats.udp_dropped += 1;
                         // Say why, at powers of two so a dead path is not a flood.
