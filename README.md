@@ -169,6 +169,11 @@ physical interfaces with a default route of their own, as they appear (Wi-Fi,
 Ethernet, a phone tethered over USB-C); `tresse-ctl paths|enable|disable`.
 `[proxy]` needs Linux.
 
+macOS app: `scripts/build-macos-pkg.sh` builds `Tresse-<version>.pkg` (the daemon,
+a launchd job and the menu bar app, `apps/macos`). The packet tunnel variant
+(`TresseTunnelApp`, same Rust library as iOS) needs a paid Apple developer
+team; see `apps/macos/project.yml`. A PoP on GCP: `scripts/deploy-gcp-pop.sh`.
+
 NAT at the PoP is the host's: `scripts/pop-nat.sh`. Capture of TCP and UDP
 for the proxy and relay: `scripts/client-tproxy.sh`.
 
