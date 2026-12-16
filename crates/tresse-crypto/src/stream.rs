@@ -6,12 +6,15 @@
 //! never repeats under one key. A payload sent twice (duplicated on two
 //! paths) is the same bytes, so duplication reuses no nonce.
 //!
+//! The cipher is `ring`'s: assembly on every target we ship (NEON on
+//! aarch64, AVX2 on x86-64), the same code WireGuard's packets go through
+//! in `boringtun` (ADR 0030).
+//!
 //! No replay window here: the session rejects a replayed datagram first
 //! (per-path anti-replay under the header MAC), and the stream layer
 //! ignores bytes it already has.
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use tresse_proto::PayloadType;
 
 use crate::{CryptoError, StreamKeys};
@@ -25,14 +28,19 @@ const AAD: &[u8] = b"tresse v1 stream";
 const AAD_DATAGRAM: &[u8] = b"tresse v1 datagram";
 
 /// Seals and opens stream payloads, or passes them in clear.
+// One per session, used for every payload: the keys stay inline rather
+// than behind a pointer.
+#[allow(clippy::large_enum_variant)]
 pub enum StreamCipher {
     Sealed {
-        seal: ChaCha20Poly1305,
-        open: ChaCha20Poly1305,
+        seal: LessSafeKey,
+        open: LessSafeKey,
         counter: u64,
     },
     /// No protection (`null` crypto module): bench and trusted networks.
     Clear,
+    /// The cipher would not take the keys: nothing passes, in or out.
+    Refusing,
 }
 
 impl core::fmt::Debug for StreamCipher {
@@ -40,6 +48,7 @@ impl core::fmt::Debug for StreamCipher {
         match self {
             Self::Sealed { counter, .. } => write!(f, "StreamCipher::Sealed(counter {counter})"),
             Self::Clear => f.write_str("StreamCipher::Clear"),
+            Self::Refusing => f.write_str("StreamCipher::Refusing"),
         }
     }
 }
@@ -47,22 +56,34 @@ impl core::fmt::Debug for StreamCipher {
 fn nonce(counter: u64) -> Nonce {
     let mut n = [0u8; 12];
     n[4..].copy_from_slice(&counter.to_be_bytes());
-    Nonce::from(n)
+    Nonce::assume_unique_for_key(n)
+}
+
+fn key(bytes: &[u8; 32]) -> Option<LessSafeKey> {
+    UnboundKey::new(&CHACHA20_POLY1305, bytes)
+        .ok()
+        .map(LessSafeKey::new)
 }
 
 impl StreamCipher {
     pub fn new(keys: &StreamKeys) -> Self {
-        Self::Sealed {
-            seal: ChaCha20Poly1305::new(Key::from_slice(&keys.seal)),
-            open: ChaCha20Poly1305::new(Key::from_slice(&keys.open)),
-            counter: 0,
+        // A 32-byte key is the only length the cipher takes: this cannot
+        // fail, and if it did the session must not run in clear. The
+        // caller refuses what `payload_type` says it did not ask for.
+        match (key(&keys.seal), key(&keys.open)) {
+            (Some(seal), Some(open)) => Self::Sealed {
+                seal,
+                open,
+                counter: 0,
+            },
+            _ => Self::Refusing,
         }
     }
 
     /// Payload type of what [`StreamCipher::seal`] produces.
     pub fn payload_type(&self) -> PayloadType {
         match self {
-            Self::Sealed { .. } => PayloadType::STREAM,
+            Self::Sealed { .. } | Self::Refusing => PayloadType::STREAM,
             Self::Clear => PayloadType::STREAM_CLEAR,
         }
     }
@@ -70,7 +91,7 @@ impl StreamCipher {
     /// Bytes added to each payload.
     pub fn overhead(&self) -> usize {
         match self {
-            Self::Sealed { .. } => STREAM_OVERHEAD,
+            Self::Sealed { .. } | Self::Refusing => STREAM_OVERHEAD,
             Self::Clear => 0,
         }
     }
@@ -78,7 +99,7 @@ impl StreamCipher {
     /// Payload type of what [`StreamCipher::seal_datagram`] produces.
     pub fn datagram_payload_type(&self) -> PayloadType {
         match self {
-            Self::Sealed { .. } => PayloadType::DATAGRAM,
+            Self::Sealed { .. } | Self::Refusing => PayloadType::DATAGRAM,
             Self::Clear => PayloadType::DATAGRAM_CLEAR,
         }
     }
@@ -129,11 +150,12 @@ impl StreamCipher {
                 let (body, tag_out) = rest.split_at_mut(frames.len());
                 body.copy_from_slice(frames);
                 let tag = seal
-                    .encrypt_in_place_detached(&nonce(c), aad, body)
+                    .seal_in_place_separate_tag(nonce(c), Aad::from(aad), body)
                     .map_err(|_| CryptoError::Rejected)?;
-                tag_out.copy_from_slice(&tag);
+                tag_out.copy_from_slice(tag.as_ref());
                 Ok(len)
             }
+            Self::Refusing => Err(CryptoError::Rejected),
         }
     }
 
@@ -166,21 +188,20 @@ impl StreamCipher {
                     .len()
                     .checked_sub(STREAM_OVERHEAD)
                     .ok_or(CryptoError::Rejected)?;
-                let (head, rest) = payload.split_at(8);
-                let (body, tag) = rest.split_at(body_len);
+                let (head, sealed) = payload.split_at(8);
                 let mut c = [0u8; 8];
                 c.copy_from_slice(head);
-                let out = out.get_mut(..body_len).ok_or(CryptoError::BufferTooSmall)?;
-                out.copy_from_slice(body);
-                open.decrypt_in_place_detached(
-                    &nonce(u64::from_be_bytes(c)),
-                    aad,
-                    out,
-                    Tag::from_slice(tag),
-                )
-                .map_err(|_| CryptoError::Rejected)?;
+                // The cipher opens in place, tag included: `out` takes the
+                // ciphertext and its tag, and gives back the frames.
+                let out = out
+                    .get_mut(..sealed.len())
+                    .ok_or(CryptoError::BufferTooSmall)?;
+                out.copy_from_slice(sealed);
+                open.open_in_place(nonce(u64::from_be_bytes(c)), Aad::from(aad), out)
+                    .map_err(|_| CryptoError::Rejected)?;
                 Ok(body_len)
             }
+            Self::Refusing => Err(CryptoError::Rejected),
         }
     }
 }
@@ -269,5 +290,45 @@ mod tests {
             .unwrap();
         assert_eq!(&out[..m], b"abc");
         assert!(c.open(PayloadType::STREAM, &p[..n], &mut out).is_err());
+    }
+
+    /// The wire format is RFC 8439's, whoever computes it: what `ring`
+    /// seals, the RustCrypto implementation opens, and the reverse.
+    #[test]
+    fn interoperates_with_another_implementation() {
+        use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+        let (mut a, b) = pair();
+        let reference = ChaCha20Poly1305::new(Key::from_slice(&[1; 32]));
+        let frames: Vec<u8> = (0..1337u32).map(|i| i as u8).collect();
+        let mut sealed = vec![0u8; frames.len() + STREAM_OVERHEAD];
+        for counter in 0..3u64 {
+            let n = a.seal(&frames, &mut sealed).unwrap();
+            assert_eq!(sealed[..8], counter.to_be_bytes());
+            let mut nonce = [0u8; 12];
+            nonce[4..].copy_from_slice(&counter.to_be_bytes());
+            let (body, tag) = sealed[8..n].split_at(frames.len());
+            let mut clear = body.to_vec();
+            reference
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(&nonce),
+                    AAD,
+                    &mut clear,
+                    Tag::from_slice(tag),
+                )
+                .unwrap();
+            assert_eq!(clear, frames);
+            // And back: sealed by the reference, opened by ours.
+            let mut theirs = frames.clone();
+            let tag = reference
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), AAD, &mut theirs)
+                .unwrap();
+            let mut payload = counter.to_be_bytes().to_vec();
+            payload.extend_from_slice(&theirs);
+            payload.extend_from_slice(&tag);
+            let mut out = vec![0u8; payload.len()];
+            let m = b.open(PayloadType::STREAM, &payload, &mut out).unwrap();
+            assert_eq!(out[..m], frames[..]);
+        }
     }
 }
