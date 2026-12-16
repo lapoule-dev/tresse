@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-adapt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "siphasher",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "siphasher",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake2 0.10.6",
  "boringtun",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tokio",
  "tracing",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-io"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "nix 0.31.4",
@@ -2173,14 +2173,14 @@ dependencies = [
 
 [[package]]
 name = "tresse-netdb"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "system-configuration",
 ]
 
 [[package]]
 name = "tresse-pop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "siphasher",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-proxy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "socket2",
  "tokio",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-relay"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tracing",
  "tresse-adapt",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-sim"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tresse-adapt",
  "tresse-core",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-stream"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "tresse-core",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "tresse-usertcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "smoltcp",
  "tokio",
