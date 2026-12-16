@@ -41,6 +41,7 @@ pub mod rtt;
 pub mod session;
 pub mod stash;
 pub mod time;
+pub mod trace;
 
 pub use config::PathConfig;
 pub use packet::{Authenticated, Dropped, authenticate};
