@@ -4,6 +4,7 @@
 //! listen = "0.0.0.0:51820"
 //! private_key = "<64 hex digits>"   # `tresse-pop keygen`
 //! crypto = "wireguard"              # or "null" (bench, trusted networks)
+//! max_pps = 10000                   # datagrams per second per session, 0: no cap (ADR 0033)
 //!
 //! [tun]
 //! name = "tresse0"
@@ -15,6 +16,7 @@
 //! name = "laptop"
 //! public_key = "<64 hex digits>"
 //! address = "10.77.0.2"
+//! # max_pps = 0                     # this device's own cap
 //!
 //! [egress]                          # the split TCP proxy (ADR 0011) and UDP relay (ADR 0014)
 //! enabled = true                    # default
@@ -75,6 +77,10 @@ pub struct DeviceConfig {
     /// The device's inner IPv6 address, if it has one: same rules.
     #[serde(default)]
     pub address6: Option<Ipv6Addr>,
+    /// Cap on the datagrams this device's session sends per second,
+    /// replacing the PoP's `max_pps`; 0 lifts it.
+    #[serde(default)]
+    pub max_pps: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -92,9 +98,25 @@ pub struct PopConfig {
     /// (ADR 0019); 0: one per core. Linux only; elsewhere one.
     #[serde(default)]
     pub shards: usize,
+    /// Cap on the datagrams each session sends per second, about 110 Mbit/s
+    /// of full packets by default; 0: none (ADR 0033).
+    #[serde(default = "default_max_pps")]
+    pub max_pps: u32,
+}
+
+/// Default of [`PopConfig::max_pps`].
+pub const DEFAULT_MAX_PPS: u32 = 10_000;
+
+fn default_max_pps() -> u32 {
+    DEFAULT_MAX_PPS
 }
 
 impl PopConfig {
+    /// The send cap of a device's session, in datagrams per second.
+    pub fn max_pps_of(&self, device: &DeviceConfig) -> u32 {
+        device.max_pps.unwrap_or(self.max_pps)
+    }
+
     /// The number of shards to run.
     pub fn shard_count(&self) -> usize {
         match self.shards {
@@ -151,5 +173,34 @@ impl PopConfig {
         let c: Self = toml::from_str(s).map_err(|e| e.to_string())?;
         c.egress.policy()?;
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+listen = "127.0.0.1:51820"
+private_key = "00"
+[tun]
+address = "10.77.0.1"
+prefix = 24
+"#;
+
+    fn device(extra: &str) -> String {
+        format!(
+            "{BASE}{extra}\n[[device]]\nname = \"a\"\npublic_key = \"00\"\naddress = \"10.77.0.2\"\n[[device]]\nname = \"b\"\npublic_key = \"01\"\naddress = \"10.77.0.3\"\nmax_pps = 0\n"
+        )
+    }
+
+    #[test]
+    fn max_pps_defaults_to_10000_and_a_device_may_override_it() {
+        let c = PopConfig::from_toml(&device("")).unwrap();
+        assert_eq!(c.max_pps_of(&c.devices[0]), 10_000);
+        assert_eq!(c.max_pps_of(&c.devices[1]), 0);
+        let c = PopConfig::from_toml(&format!("max_pps = 500\n{}", device(""))).unwrap();
+        assert_eq!(c.max_pps_of(&c.devices[0]), 500);
     }
 }

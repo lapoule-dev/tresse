@@ -520,7 +520,7 @@ fn status_json(state: &str, session: Option<u32>, error: Option<&str>, s: &Stats
         s.device_tx,
         s.udp_rx,
         s.udp_tx,
-        s.send_dropped + s.udp_dropped,
+        s.send_dropped + s.udp_dropped + s.udp_limited,
     );
     out
 }

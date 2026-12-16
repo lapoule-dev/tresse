@@ -29,7 +29,7 @@ pub fn format_status(session_id: u32, s: &Stats) -> String {
     }
     let _ = writeln!(
         out,
-        "tun rx {} tx {} | udp rx {} tx {} | rejected {} | dropped send {} congested {} udp {} too big {}",
+        "tun rx {} tx {} | udp rx {} tx {} | rejected {} | dropped send {} congested {} udp {} too big {} limited {}",
         s.device_rx,
         s.device_tx,
         s.udp_rx,
@@ -38,7 +38,8 @@ pub fn format_status(session_id: u32, s: &Stats) -> String {
         s.send_dropped,
         s.congested,
         s.udp_dropped,
-        s.udp_too_big
+        s.udp_too_big,
+        s.udp_limited
     );
     out
 }
@@ -223,6 +224,11 @@ pub fn format_metrics(session_id: u32, s: &Stats) -> String {
             "udp_dropped_datagrams_total",
             "Datagrams a socket refused.",
             s.udp_dropped,
+        ),
+        (
+            "udp_limited_datagrams_total",
+            "Datagrams dropped by the send rate cap.",
+            s.udp_limited,
         ),
     ] {
         family(name, "counter", help, vec![(String::new(), v.to_string())]);
