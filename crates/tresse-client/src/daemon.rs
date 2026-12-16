@@ -548,6 +548,13 @@ async fn serve_control(
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    // The commands are read-only (status, metrics): on macOS the menu bar
+    // app, which runs as the user, reads them from the daemon, which is root.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let handle = handle.clone();

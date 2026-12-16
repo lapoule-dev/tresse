@@ -1,0 +1,15 @@
+# /usr/local/etc/tresse/client.toml, written by the menu bar app.
+private_key = "…"          # tresse-client keygen
+pop_public_key = "…"       # tresse-pop pubkey, on the PoP
+crypto = "wireguard"
+control = "/var/run/tresse-client.sock"
+routes = ["0.0.0.0/1", "128.0.0.0/1"]
+
+[tun]
+address = "10.77.0.2"
+prefix = 24
+
+[[path]]
+id = 0
+interface = "en0"          # Wi-Fi; add one [[path]] per link (a tethered phone: en5, en6…)
+pop = "203.0.113.10:51820"
