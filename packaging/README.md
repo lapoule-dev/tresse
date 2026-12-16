@@ -7,8 +7,10 @@
 | Linux client, Debian/Ubuntu | `packaging/build-deb.sh client` | `apt install ./tresse-client_*.deb` |
 
 The Linux workflow builds the packages for amd64 and arm64 and keeps them
-as artifacts of each run. There is no apt repository yet: `apt install`
-takes the downloaded file.
+as artifacts of each run. A tag `v<version>` runs the release workflow,
+which attaches the packages and `Tresse.xcframework` to the GitHub release
+of that tag. There is no apt repository yet: `apt install` takes the
+downloaded file.
 
 Each package installs a systemd unit, disabled, and an example
 configuration, `/usr/share/tresse/pop.toml.example` or
