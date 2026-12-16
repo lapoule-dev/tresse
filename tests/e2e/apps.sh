@@ -10,6 +10,7 @@
 #   REQUIRE_QUIC  1: fail instead of skipping when aioquic is missing
 set -euo pipefail
 . "$(dirname "$0")/topology.sh"
+. "$(dirname "$0")/wait.sh"
 APPS="$HERE/apps"; NAME=www.tresse.test
 PYQ="${PYTHON_QUIC:-python3}"
 trap 'rm -rf /etc/netns/tc; cleanup' EXIT
@@ -36,7 +37,9 @@ if "$PYQ" -c 'import aioquic' 2> /dev/null; then
   HAVE_QUIC=1
   ip netns exec ti "$PYQ" "$APPS/quic.py" serve 4433 "$WORK/cert.pem" "$WORK/key.pem" > "$WORK/quic-server.log" 2>&1 &
 elif [ "${REQUIRE_QUIC:-0}" = 1 ]; then fail "aioquic required, not installed"; fi
-sleep 0.7
+listening ti udp 53 && listening ti tcp 53 && listening ti tcp 80 && listening ti tcp 443 \
+  || fail "servers not up"
+if [ $HAVE_QUIC = 1 ]; then listening ti udp 4433 || fail "QUIC server not up"; fi
 
 # 1. Name resolution by the system's resolver, which only knows the
 #    server on the far side of the tunnel. Over UDP; then a truncated
