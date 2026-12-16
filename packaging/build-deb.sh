@@ -34,7 +34,7 @@ install -m 0644 "packaging/$name/$name.toml.example" "$root/usr/share/tresse/"
 install -m 0644 README.md "$root/usr/share/doc/$pkg/"
 case "$name" in
   pop)
-    install -m 0755 scripts/pop-nat.sh packaging/pop/pop-post-start.sh "$root/usr/share/tresse/"
+    install -m 0755 scripts/pop-nat.sh packaging/pop/pop-rate.sh packaging/pop/pop-post-start.sh "$root/usr/share/tresse/"
     install -d "$root/etc/default"
     install -m 0644 packaging/pop/default "$root/etc/default/tresse-pop"
     echo "/etc/default/tresse-pop" > "$root/DEBIAN/conffiles"

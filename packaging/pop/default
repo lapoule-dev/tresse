@@ -7,3 +7,7 @@
 #TRESSE_EGRESS=eth0
 # "no": leave forwarding and NAT to the administrator.
 #TRESSE_NAT=yes
+# Cap on the rate through the tunnel, each way, for the whole PoP: a token
+# bucket (towards the devices) and a policer (from them), see pop-rate.sh.
+# Default 100mbit; "0" removes the cap. Raise it deliberately.
+#TRESSE_RATE=100mbit
