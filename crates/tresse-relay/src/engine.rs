@@ -615,6 +615,7 @@ impl<C: CryptoModule> Engine<C> {
     fn drain_ingress(&mut self, now: Instant) {
         while !self.ingress.is_empty() {
             self.session.set_stripe_backlog(self.ingress.bytes() as u64);
+            self.session.set_stripe_waited(self.ingress.oldest(now));
             if !self
                 .session
                 .stripe_ready(now, MAX_FRAMES + FEC_SPARE_OVERHEAD)
