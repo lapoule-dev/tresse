@@ -42,6 +42,32 @@ use crate::trace::{NO_PATH, Record, Trace, flags, kind, refuse};
 
 /// Largest datagram the session builds, header included.
 pub const MAX_DATAGRAM: usize = 1500;
+/// Largest control datagram: what every path carries (ADR 0032).
+const CONTROL_MAX: usize = crate::pmtu::BASE as usize;
+/// Bytes of a probe frame besides its padding: type, length, number.
+const PROBE_FRAME: usize = 3 + 2;
+/// Largest half of a payload cut in two (ADR 0032): the largest payload
+/// is `MAX_DATAGRAM - HEADER_LEN` bytes.
+const FRAGMENT_MAX: usize = MAX_DATAGRAM / 2;
+/// Payloads being put back together at once.
+const REASSEMBLY_SLOTS: usize = 8;
+
+/// One payload received in two fragments, until both are there.
+#[derive(Debug, Clone, Copy)]
+struct Reassembly {
+    global_seq: u32,
+    /// Length of each half; 0 while it is missing.
+    len: [u16; 2],
+    bytes: [u8; 2 * FRAGMENT_MAX],
+}
+
+impl Reassembly {
+    const EMPTY: Self = Self {
+        global_seq: 0,
+        len: [0; 2],
+        bytes: [0; 2 * FRAGMENT_MAX],
+    };
+}
 
 /// Loss above which a bulk flow leaves its path for a clearly better one
 /// (10 %, in units of 1/[`LOSS_ONE`]).
@@ -121,6 +147,9 @@ enum Mark {
     Tag(u32),
     /// An unreliable payload whose copy is in the stash.
     Stash(u32),
+    /// A probe of the path's datagram size: the one packet allowed above
+    /// the path's limit (ADR 0032).
+    Probe,
 }
 
 /// Where the session sends datagrams. The caller maps `path_id` to a socket
@@ -321,6 +350,12 @@ pub struct Session<
     reinject: Ring<u32, H>,
     /// Payloads sent again on another path after theirs failed.
     reinjected: u64,
+    /// Payloads sent in two fragments, and received so and put back
+    /// together (ADR 0032).
+    fragmented: u64,
+    reassembled: u64,
+    reassembly: [Reassembly; REASSEMBLY_SLOTS],
+    reassembly_next: usize,
     /// Generation of each path id: bumped each time a slot using the id
     /// is freed (ADR 0015).
     generations: [u32; 256],
@@ -386,6 +421,10 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             stash: Stash::new(S::default()),
             reinject: Ring::default(),
             reinjected: 0,
+            fragmented: 0,
+            reassembled: 0,
+            reassembly: [Reassembly::EMPTY; REASSEMBLY_SLOTS],
+            reassembly_next: 0,
             generations: [0; 256],
             peer_credit: None,
             has_backup: false,
@@ -414,6 +453,25 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// (ADR 0013).
     pub fn reinjected(&self) -> u64 {
         self.reinjected
+    }
+
+    /// Payloads sent in two fragments because their path carries no
+    /// more, and payloads received so and put back together (ADR 0032).
+    pub fn fragmented(&self) -> (u64, u64) {
+        (self.fragmented, self.reassembled)
+    }
+
+    /// Largest payload every open path carries whole: what a sender that
+    /// can choose its size (the streams) should not exceed.
+    pub fn payload_limit(&self) -> usize {
+        self.paths
+            .iter()
+            .flatten()
+            .filter(|s| s.path.state() != PathState::Closed)
+            .map(|s| s.path.mtu())
+            .min()
+            .unwrap_or(CONTROL_MAX)
+            .saturating_sub(HEADER_LEN)
     }
 
     pub fn id(&self) -> u32 {
@@ -1127,7 +1185,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             let room = (usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now))
                 || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
                 || (!any_usable && s.path.can_rescue(bytes));
-            room && s.path.has_tag_room()
+            // Whole: a reliable payload is not cut in two (ADR 0032).
+            room && s.path.has_tag_room() && s.path.mtu() >= bytes
         });
         if let Some(best) = candidates
             .min_by_key(|s| self.completion_us(s, bytes))
@@ -1176,8 +1235,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
 
     // ----- sending -----
 
-    /// Encode and send one packet on `path_id`. Returns false if the path
-    /// refused it (closed, or amplification cap).
+    /// Encode and send one payload on `path_id`, in two fragments when
+    /// it is larger than the path carries (ADR 0032). Returns false if
+    /// the path refused it (closed, amplification cap, too large).
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -1191,6 +1251,119 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         global_seq: u32,
         payload: Payload<'_>,
         mark: Mark,
+        tx: &mut impl Transmit,
+    ) -> bool {
+        // The common case first, with no more work than before a path
+        // had a limit: whole, in one datagram.
+        if self.emit_whole(
+            now,
+            path_id,
+            kind,
+            class,
+            flags,
+            flow_label,
+            payload_type,
+            global_seq,
+            payload,
+            mark,
+            Frag::NONE,
+            tx,
+        ) {
+            return true;
+        }
+        let limit = self.path(path_id).map_or(0, Path::mtu);
+        let bytes = match payload {
+            Payload::Bytes(b) if kind == PacketKind::Data && HEADER_LEN + b.len() > limit => b,
+            _ => return false,
+        };
+        // A reliable payload is not cut: its one tag has one fate, and the
+        // streams size their payloads to `payload_limit`.
+        let cut = bytes.len().div_ceil(2);
+        if matches!(mark, Mark::Tag(_)) || cut > FRAGMENT_MAX || HEADER_LEN + cut > limit {
+            return false;
+        }
+        let (first, second) = bytes.split_at(cut);
+        let (Ok(head), Ok(tail)) = (Frag::new(0, true), Frag::new(1, false)) else {
+            return false;
+        };
+        // Neither half is kept for reinjection: half a payload sent again
+        // alone is of no use.
+        let mut sent = true;
+        for (half, frag) in [(first, head), (second, tail)] {
+            sent = sent
+                && self.emit_one(
+                    now,
+                    path_id,
+                    kind,
+                    class,
+                    flags,
+                    flow_label,
+                    payload_type,
+                    global_seq,
+                    Payload::Bytes(half),
+                    Mark::None,
+                    frag,
+                    tx,
+                );
+        }
+        if sent {
+            self.fragmented = self.fragmented.saturating_add(1);
+        }
+        sent
+    }
+
+    /// [`Session::emit_whole`] for the rare callers (halves of a cut
+    /// payload, probes): one shared copy rather than one inlined each.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn emit_one(
+        &mut self,
+        now: Instant,
+        path_id: u8,
+        kind: PacketKind,
+        class: Class,
+        flags: Flags,
+        flow_label: u16,
+        payload_type: PayloadType,
+        global_seq: u32,
+        payload: Payload<'_>,
+        mark: Mark,
+        frag: Frag,
+        tx: &mut impl Transmit,
+    ) -> bool {
+        self.emit_whole(
+            now,
+            path_id,
+            kind,
+            class,
+            flags,
+            flow_label,
+            payload_type,
+            global_seq,
+            payload,
+            mark,
+            frag,
+            tx,
+        )
+    }
+
+    /// Encode and send one packet on `path_id`. Inlined in
+    /// [`Session::emit`], the path of every packet.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn emit_whole(
+        &mut self,
+        now: Instant,
+        path_id: u8,
+        kind: PacketKind,
+        class: Class,
+        flags: Flags,
+        flow_label: u16,
+        payload_type: PayloadType,
+        global_seq: u32,
+        payload: Payload<'_>,
+        mark: Mark,
+        frag: Frag,
         tx: &mut impl Transmit,
     ) -> bool {
         let payload_len = match payload {
@@ -1213,7 +1386,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let compact_ok = kind == PacketKind::Data
             && class == Class::Rt
             && payload_len <= self.cfg.compact_max_payload
-            && payload_type.0 <= 0x0F;
+            && payload_type.0 <= 0x0F
+            && frag == Frag::NONE;
         let Some(Some(slot)) = self.paths.get_mut(i) else {
             return false;
         };
@@ -1224,10 +1398,12 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             HEADER_LEN
         };
         let total = header_len + payload_len;
-        if total > MAX_DATAGRAM {
+        let probe = matches!(mark, Mark::Probe);
+        if total > MAX_DATAGRAM || (!probe && total > slot.path.mtu()) {
             return false;
         }
         let recorded = match mark {
+            Mark::Probe => slot.path.on_sent_probe(now, total),
             Mark::Tag(tag) => slot.path.on_sent_tagged(now, total, tag),
             Mark::Stash(h) => slot.path.on_sent_stashed(now, total, h),
             Mark::None => slot.path.on_sent(now, total, kind == PacketKind::Data),
@@ -1263,7 +1439,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             global_seq,
             ts_tx_us: now.wire_us(),
             flow_label,
-            frag: Frag::NONE,
+            frag,
             payload_type,
             mac: 0,
         };
@@ -1699,13 +1875,20 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             };
             let path_id = slot.path.id();
             let mut len = 0usize;
+            let mut probe = None;
             while let Some(need) = slot.path.poll_transmit(now) {
                 let frame = match need {
                     Need::Challenge(d) => Frame::PathChallenge(d),
                     Need::Response(d) => Frame::PathResponse(d),
                     Need::Status(s) => Frame::PathStatus(s),
+                    Need::MtuAck { id, size } => Frame::MtuAck { id, size },
+                    // Alone in its datagram, after the others (below).
+                    Need::MtuProbe(p) => {
+                        probe = Some(p);
+                        break;
+                    }
                 };
-                let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN) else {
+                let Some(dst) = self.frames.get_mut(len..CONTROL_MAX - HEADER_LEN) else {
                     break;
                 };
                 match encode_all(&[frame], dst) {
@@ -1713,24 +1896,51 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     Err(_) => break,
                 }
             }
-            if len == 0 {
-                continue;
-            }
             // Once per path: how many paths this end accepts (ADR 0015).
-            if !slot.credit_sent {
+            if len > 0 && !slot.credit_sent {
                 let credit = Frame::PathCredit {
                     paths: u8::try_from(P).unwrap_or(u8::MAX),
                 };
-                if let Some(dst) = self.frames.get_mut(len..MAX_DATAGRAM - HEADER_LEN)
+                if let Some(dst) = self.frames.get_mut(len..CONTROL_MAX - HEADER_LEN)
                     && let Ok(n) = encode_all(&[credit], dst)
                 {
                     len += n;
                     slot.credit_sent = true;
                 }
             }
+            if len > 0 {
+                let global_seq = self.global_seq;
+                self.global_seq = self.global_seq.wrapping_add(1);
+                self.emit(
+                    now,
+                    path_id,
+                    PacketKind::Control,
+                    Class::Ctrl,
+                    Flags::default(),
+                    0,
+                    PayloadType::NONE,
+                    global_seq,
+                    Payload::Frames(len),
+                    Mark::None,
+                    tx,
+                );
+            }
+            // The probe: one frame whose padding brings the datagram to
+            // the size on trial.
+            let Some(p) = probe else {
+                continue;
+            };
+            let padding = usize::from(p.size).saturating_sub(HEADER_LEN + PROBE_FRAME);
+            let frame = Frame::MtuProbe {
+                id: p.id,
+                padding: u16::try_from(padding).unwrap_or(0),
+            };
+            let Ok(len) = encode_all(&[frame], &mut self.frames) else {
+                continue;
+            };
             let global_seq = self.global_seq;
             self.global_seq = self.global_seq.wrapping_add(1);
-            self.emit(
+            self.emit_one(
                 now,
                 path_id,
                 PacketKind::Control,
@@ -1740,7 +1950,8 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 PayloadType::NONE,
                 global_seq,
                 Payload::Frames(len),
-                Mark::None,
+                Mark::Probe,
+                Frag::NONE,
                 tx,
             );
         }
@@ -1825,20 +2036,51 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 AnyHeader::Compact(_) => None,
             };
             for frame in Frames::new(pkt.payload()).flatten() {
-                self.on_frame(now, path_id, sent_at, &frame);
+                self.on_frame(now, path_id, sent_at, bytes.len(), &frame);
             }
             self.flush(now, tx);
             return Ok(path_id);
         }
 
-        let (class, flow_label, payload_type, global_seq) = match pkt.header() {
-            AnyHeader::Full(h) => (h.class, h.flow_label, h.payload_type, h.global_seq),
+        let (class, flow_label, payload_type, global_seq, frag) = match pkt.header() {
+            AnyHeader::Full(h) => (h.class, h.flow_label, h.payload_type, h.global_seq, h.frag),
             AnyHeader::Compact(h) => {
                 let reference = self.dedup.highest().unwrap_or(0);
                 let g = seq::expand(reference, u32::from(h.global_seq16), 16);
-                (h.class, h.flow_label, h.payload_type, g)
+                (h.class, h.flow_label, h.payload_type, g, Frag::NONE)
             }
         };
+        if frag != Frag::NONE {
+            // Half a payload (ADR 0032): kept until the other half comes,
+            // unless the payload already came whole by another path.
+            if let Some(i) = self.on_fragment(global_seq, frag, pkt.payload()) {
+                let fresh = self.dedup.first_time(global_seq);
+                if fresh {
+                    self.note_data(now);
+                    self.reassembled = self.reassembled.saturating_add(1);
+                }
+                if let Some(r) = self.reassembly.get_mut(i) {
+                    let [a, b] = r.len;
+                    // The slot is free again; its bytes go out now.
+                    r.len = [0; 2];
+                    if fresh {
+                        deliver.deliver(Delivery {
+                            path_id,
+                            class,
+                            flow_label,
+                            payload_type,
+                            global_seq,
+                            payload: r
+                                .bytes
+                                .get(..usize::from(a) + usize::from(b))
+                                .unwrap_or(&[]),
+                        });
+                    }
+                }
+            }
+            self.flush(now, tx);
+            return Ok(path_id);
+        }
         if self.dedup.first_time(global_seq) {
             self.note_data(now);
             deliver.deliver(Delivery {
@@ -1855,7 +2097,57 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         Ok(path_id)
     }
 
-    fn on_frame(&mut self, now: Instant, arrived_on: u8, sent_at: Option<u32>, frame: &Frame<'_>) {
+    /// Keep one half of a payload; returns its slot once both are there,
+    /// the second moved to follow the first.
+    fn on_fragment(&mut self, global_seq: u32, frag: Frag, half: &[u8]) -> Option<usize> {
+        let part = match (frag.index(), frag.more()) {
+            (0, true) => 0,
+            (1, false) => 1,
+            // Only payloads cut in two exist.
+            _ => return None,
+        };
+        let len = u16::try_from(half.len()).ok().filter(|l| *l > 0)?;
+        if half.len() > FRAGMENT_MAX || self.dedup.seen(global_seq) {
+            return None;
+        }
+        let known = self
+            .reassembly
+            .iter()
+            .position(|r| r.len != [0; 2] && r.global_seq == global_seq);
+        let i = match known {
+            Some(i) => i,
+            None => {
+                // The oldest slot gives way: its other half is taken for
+                // lost.
+                let i = self.reassembly_next % REASSEMBLY_SLOTS;
+                self.reassembly_next = (i + 1) % REASSEMBLY_SLOTS;
+                let r = self.reassembly.get_mut(i)?;
+                r.global_seq = global_seq;
+                r.len = [0; 2];
+                i
+            }
+        };
+        let r = self.reassembly.get_mut(i)?;
+        let at = part * FRAGMENT_MAX;
+        r.bytes.get_mut(at..at + half.len())?.copy_from_slice(half);
+        *r.len.get_mut(part)? = len;
+        let [a, b] = r.len;
+        if a == 0 || b == 0 {
+            return None;
+        }
+        let (a, b) = (usize::from(a), usize::from(b));
+        r.bytes.copy_within(FRAGMENT_MAX..FRAGMENT_MAX + b, a);
+        Some(i)
+    }
+
+    fn on_frame(
+        &mut self,
+        now: Instant,
+        arrived_on: u8,
+        sent_at: Option<u32>,
+        datagram_len: usize,
+        frame: &Frame<'_>,
+    ) {
         match *frame {
             Frame::PathChallenge(d) => {
                 if let Some(Some(s)) = self
@@ -1874,6 +2166,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 self.note(t);
             }
             Frame::PathStatus(ref st) => {
+                let before = self.path(st.path_id).map(Path::mtu);
                 // A status names the path it describes; it may arrive on any path.
                 let t = self
                     .slot_index(st.path_id)
@@ -1881,6 +2174,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .and_then(|s| s.as_mut())
                     .and_then(|s| s.path.on_status(now, st));
                 self.note(t);
+                self.note_mtu(now, st.path_id, before);
                 // A status that came back on the path it describes is an
                 // exchange of four timestamps: the peer's clock (ADR 0029).
                 let fresh = self.path(arrived_on).is_some_and(|p| !p.rx_backlog());
@@ -1899,6 +2193,24 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                         self.peer_clock.offset_us().unwrap_or(0),
                         self.peer_clock.skew_ppb().unwrap_or(0) as u32,
                     );
+                }
+            }
+            Frame::MtuProbe { id, .. } => {
+                if let Some(Some(s)) = self
+                    .slot_index(arrived_on)
+                    .and_then(|i| self.paths.get_mut(i))
+                {
+                    s.path.on_mtu_probe(id, datagram_len);
+                }
+            }
+            Frame::MtuAck { id, size } => {
+                if let Some(Some(s)) = self
+                    .slot_index(arrived_on)
+                    .and_then(|i| self.paths.get_mut(i))
+                {
+                    let before = s.path.mtu();
+                    s.path.on_mtu_ack(now, id, size);
+                    self.note_mtu(now, arrived_on, Some(before));
                 }
             }
             Frame::PathAbandon { path_id, code } => self.on_abandon(now, path_id, code),
@@ -1926,6 +2238,26 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Trace a change of the size `path_id` is given (ADR 0032).
+    fn note_mtu(&mut self, now: Instant, path_id: u8, before: Option<usize>) {
+        let Some((limit, holes)) = self
+            .path(path_id)
+            .map(|p| (p.mtu(), p.pmtu().black_holes()))
+        else {
+            return;
+        };
+        if before.is_some_and(|b| b != limit) && self.trace.wants(kind::PATH_MTU) {
+            self.trace.push(
+                now,
+                kind::PATH_MTU,
+                path_id,
+                u16::try_from(limit).unwrap_or(u16::MAX),
+                holes,
+                u32::try_from(before.unwrap_or(0)).unwrap_or(u32::MAX),
+            );
         }
     }
 

@@ -86,10 +86,12 @@ size_t tresse_config_json(const char *config_toml, char *buf, size_t cap);
  *  "paths":[{"id":0,"state":"Active","srtt_us":21000,"loss_pct":0,
  *            "acked":10,"lost":0,"bandwidth_kbps":4000,"pacing_kbps":4000,
  *            "rttvar_us":900,"queue_us":0,"in_flight":0,
- *            "stripe_window":60000}],
+ *            "stripe_window":60000,"mtu":1452}],
  *  "device_rx":0,"device_tx":0,"udp_rx":0,"udp_tx":0,"dropped":0}
  * "clock_skew_ppb" appears beside "session" once measured: how much faster
  * the PoP's clock runs than this device's, parts per billion (ADR 0029).
+ * "mtu" is the largest datagram the path is given, found by probing
+ * (ADR 0032).
  */
 size_t tresse_status(tresse_tunnel *t, char *buf, size_t cap);
 

@@ -19,7 +19,8 @@ local frames = {
   [0x01] = "PATH_CHALLENGE", [0x02] = "PATH_RESPONSE", [0x03] = "PATH_STATUS",
   [0x04] = "KEEPALIVE", [0x05] = "CLOSE", [0x06] = "NACK", [0x07] = "FEC_REPAIR",
   [0x08] = "POP_HANDOVER", [0x09] = "PATH_ABANDON", [0x0A] = "PATH_PREFERENCE",
-  [0x0B] = "PATH_CREDIT", [0x10] = "NODE_HELLO", [0x11] = "HANDSHAKE",
+  [0x0B] = "PATH_CREDIT", [0x0C] = "MTU_PROBE", [0x0D] = "MTU_ACK",
+  [0x10] = "NODE_HELLO", [0x11] = "HANDSHAKE",
   [0x12] = "PATH_PROPERTIES", [0x13] = "ROUTE_ADVERT", [0x14] = "ROUTE_SETUP",
   [0x15] = "ROUTE_TEARDOWN", [0x16] = "TOKEN", [0x17] = "REVOKE", [0x18] = "RECEIPT",
 }
@@ -107,6 +108,7 @@ local reasons = { [0] = "-", [1] = "out of service", [2] = "window", [3] = "queu
 local record_kinds = {
   [1] = "path state", [2] = "path sample", [3] = "path RTT", [4] = "path delay",
   [5] = "path pace", [8] = "refusal", [9] = "ECF wait", [10] = "peer clock",
+  [11] = "path MTU",
   [15] = "host pause",
 }
 
@@ -185,6 +187,9 @@ function trace.dissector(buf, pinfo, tree)
     else
       info = string.format("peer clock +%d µs", b)
     end
+  elseif kind == 11 then
+    info = string.format("path %d carries %d bytes (was %d), sent back to the base %d times",
+      path, a, buf(12, 4):le_uint(), b)
   elseif kind == 15 then
     t:add_le(r.pause, buf(8, 4))
     info = string.format("host paused %d µs", b)

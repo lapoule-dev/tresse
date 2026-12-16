@@ -29,6 +29,10 @@ pub mod types {
     pub const PATH_PREFERENCE: u8 = 0x0A;
     /// Highest number of paths open at once the sender accepts (ADR 0015).
     pub const PATH_CREDIT: u8 = 0x0B;
+    /// Fills a datagram up to a size being tried on its path (ADR 0032).
+    pub const MTU_PROBE: u8 = 0x0C;
+    /// A probe arrived whole: its number and the datagram's size.
+    pub const MTU_ACK: u8 = 0x0D;
     pub const NODE_HELLO: u8 = 0x10;
     pub const HANDSHAKE: u8 = 0x11;
     pub const PATH_PROPERTIES: u8 = 0x12;
@@ -365,6 +369,17 @@ pub enum Frame<'a> {
     PathCredit {
         paths: u8,
     },
+    /// Probe of the path's datagram size (RFC 8899): `padding` zero
+    /// bytes bring the datagram that carries it to the size on trial.
+    MtuProbe {
+        id: u16,
+        padding: u16,
+    },
+    /// Answer to a probe: `size` is the datagram's length as received.
+    MtuAck {
+        id: u16,
+        size: u16,
+    },
     /// A frame type this node does not know; skipped.
     Unknown {
         frame_type: u8,
@@ -394,6 +409,8 @@ impl Frame<'_> {
             Frame::PathAbandon { .. } => PATH_ABANDON,
             Frame::PathPreference { .. } => PATH_PREFERENCE,
             Frame::PathCredit { .. } => PATH_CREDIT,
+            Frame::MtuProbe { .. } => MTU_PROBE,
+            Frame::MtuAck { .. } => MTU_ACK,
             Frame::Unknown { frame_type, .. } => *frame_type,
         }
     }
@@ -416,6 +433,8 @@ impl Frame<'_> {
             Frame::PathAbandon { .. } => 3,
             Frame::PathPreference { .. } => 6,
             Frame::PathCredit { .. } => 1,
+            Frame::MtuProbe { padding, .. } => 2 + usize::from(*padding),
+            Frame::MtuAck { .. } => 4,
             Frame::Unknown { body, .. } => body.len(),
         }
     }
@@ -511,6 +530,14 @@ impl Frame<'_> {
                 w.u32(*status_seq)?;
             }
             Frame::PathCredit { paths } => w.u8(*paths)?,
+            Frame::MtuProbe { id, padding } => {
+                w.u16(*id)?;
+                w.zeros(usize::from(*padding))?;
+            }
+            Frame::MtuAck { id, size } => {
+                w.u16(*id)?;
+                w.u16(*size)?;
+            }
             Frame::Unknown { body, .. } => w.put(body)?,
         }
         Ok(w.written())
@@ -605,6 +632,20 @@ fn decode_body<'a>(frame_type: u8, body: &'a [u8]) -> Result<Frame<'a>> {
             status_seq: r.u32()?,
         },
         PATH_CREDIT => Frame::PathCredit { paths: r.u8()? },
+        MTU_PROBE => {
+            let id = r.u16()?;
+            // The padding says nothing: only its length counts.
+            let padding = r.rest().len();
+            r.take(padding)?;
+            Frame::MtuProbe {
+                id,
+                padding: u16::try_from(padding).map_err(|_| Error::FrameTooLong)?,
+            }
+        }
+        MTU_ACK => Frame::MtuAck {
+            id: r.u16()?,
+            size: r.u16()?,
+        },
         other => {
             return Ok(Frame::Unknown {
                 frame_type: other,

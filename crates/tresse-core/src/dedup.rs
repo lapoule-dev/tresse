@@ -92,6 +92,16 @@ impl<const W: usize> Dedup<W> {
         true
     }
 
+    /// Whether `n` was recorded, or is older than the window: what
+    /// [`Dedup::first_time`] would refuse, without recording anything.
+    pub fn seen(&self, n: u32) -> bool {
+        if !self.started {
+            return false;
+        }
+        let d = diff(n, self.highest);
+        d <= 0 && (d.unsigned_abs() >= Self::BITS || self.bit(n))
+    }
+
     /// Highest number delivered, if any.
     pub fn highest(&self) -> Option<u32> {
         self.started.then_some(self.highest)

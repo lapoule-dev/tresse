@@ -173,6 +173,9 @@ fn open_udp(spec: &BindSpec, reuse_port: bool) -> io::Result<Socket> {
     if let Some(iface) = &spec.interface {
         bind_interface(&socket, iface, spec.local.is_ipv6())?;
     }
+    // Best effort: where it is refused, routers or the kernel fragment
+    // and the search finds the ceiling, as before it existed.
+    dont_fragment(&socket, spec.local.is_ipv6()).ok();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if reuse_port {
         socket.set_reuse_port(true)?;
@@ -182,6 +185,42 @@ fn open_udp(spec: &BindSpec, reuse_port: bool) -> io::Result<Socket> {
     socket.set_nonblocking(true)?;
     socket.bind(&spec.local.into())?;
     Ok(socket)
+}
+
+/// No datagram of this socket is fragmented, here or on the way: one too
+/// large for a link is dropped, which is what the search for each path's
+/// datagram size measures (ADR 0032, RFC 8899 section 3). On Linux the
+/// "probe" mode: the kernel sets the flag and does not apply its own
+/// estimate of the route's MTU, so a probe above it still leaves.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn dont_fragment(socket: &Socket, v6: bool) -> io::Result<()> {
+    use rustix::net::sockopt;
+    // On an IPv6 socket too: it may carry IPv4 through mapped addresses.
+    let v4 = sockopt::set_ip_mtu_discover(socket, sockopt::Ipv4PathMtuDiscovery::PROBE);
+    if !v6 {
+        return Ok(v4?);
+    }
+    sockopt::set_ipv6_mtu_discover(socket, sockopt::Ipv6PathMtuDiscovery::PROBE)?;
+    // The mode alone still lets the kernel fragment IPv6 at the source.
+    #[cfg(target_os = "linux")]
+    nix::sys::socket::setsockopt(socket, nix::sys::socket::sockopt::Ipv6DontFrag, &true)?;
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos"
+))]
+fn dont_fragment(socket: &Socket, v6: bool) -> io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    if v6 {
+        setsockopt(socket, sockopt::Ipv6DontFrag, &true)?;
+    } else {
+        setsockopt(socket, sockopt::IpDontFrag, &true)?;
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

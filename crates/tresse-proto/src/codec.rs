@@ -81,6 +81,17 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    pub(crate) fn zeros(&mut self, n: usize) -> Result<()> {
+        let end = self.pos.checked_add(n).ok_or(Error::BufferTooSmall)?;
+        let dst = self
+            .buf
+            .get_mut(self.pos..end)
+            .ok_or(Error::BufferTooSmall)?;
+        dst.fill(0);
+        self.pos = end;
+        Ok(())
+    }
+
     pub(crate) fn u8(&mut self, v: u8) -> Result<()> {
         self.put(&[v])
     }

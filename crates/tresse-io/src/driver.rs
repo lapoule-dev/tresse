@@ -117,6 +117,10 @@ pub struct PathInfo {
     pub rttvar: Duration,
     pub queue_delay_us: i64,
     pub pacing_kbps: u32,
+    /// Largest datagram the path is given, and times it was sent back to
+    /// the base size because large ones stopped passing (ADR 0032).
+    pub mtu: u16,
+    pub mtu_black_holes: u32,
     pub remote: Option<SocketAddr>,
 }
 
@@ -127,6 +131,10 @@ pub struct Stats {
     /// it runs, parts per billion (ADR 0029). None until measured.
     pub clock_offset_us: Option<u32>,
     pub clock_skew_ppb: Option<i32>,
+    /// Payloads sent in two parts because their path carries no more, and
+    /// payloads received so and put back together (ADR 0032).
+    pub fragmented: u64,
+    pub reassembled: u64,
     pub device_rx: u64,
     pub device_tx: u64,
     pub udp_rx: u64,
@@ -582,10 +590,18 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         while let (session, transmits, Some(cipher)) = self.engine.parts() {
             let overhead = cipher.overhead();
             let ptype = cipher.payload_type();
-            if !host.wants_to_send() || !session.can_send_tagged(now, MAX_FRAMES + overhead) {
+            // No larger than every open path carries whole (ADR 0032): a
+            // reliable payload is not cut in two. Room is asked for that
+            // size: asking for more would leave out a path that carries
+            // less.
+            let room = session
+                .payload_limit()
+                .saturating_sub(overhead)
+                .min(MAX_FRAMES);
+            if !host.wants_to_send() || !session.can_send_tagged(now, room + overhead) {
                 break;
             }
-            let Some(t) = host.poll_transmit(&mut frames) else {
+            let Some(t) = frames.get_mut(..room).and_then(|f| host.poll_transmit(f)) else {
                 break;
             };
             let Some(f) = frames.get(..t.len) else {
@@ -828,6 +844,7 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         let clock = self.engine.session().peer_clock();
         s.clock_offset_us = clock.offset_us();
         s.clock_skew_ppb = clock.skew_ppb();
+        (s.fragmented, s.reassembled) = self.engine.session().fragmented();
         s.paths = self
             .engine
             .session()
@@ -846,6 +863,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 rttvar: p.rtt().rttvar(),
                 queue_delay_us: p.queue_delay_us(),
                 pacing_kbps: p.pacing_rate_kbps(),
+                mtu: u16::try_from(p.mtu()).unwrap_or(u16::MAX),
+                mtu_black_holes: p.pmtu().black_holes(),
                 remote: self
                     .bindings
                     .get(usize::from(p.id()))

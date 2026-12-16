@@ -105,6 +105,8 @@ fn status_lists_paths() {
             rttvar: Duration::from_micros(900),
             queue_delay_us: 1500,
             pacing_kbps: 4000,
+            mtu: 1452,
+            mtu_black_holes: 0,
             remote: Some("203.0.113.10:51820".parse().unwrap()),
         }],
         ..Stats::default()
