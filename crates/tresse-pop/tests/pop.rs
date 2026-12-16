@@ -409,3 +409,12 @@ async fn ipv6_is_routed_both_ways() {
     assert_eq!(s[0].address6, Some(DEVICE_ADDR6));
     h.shutdown().await;
 }
+
+/// The configuration shipped in the package parses once its keys are set.
+#[test]
+fn the_packaged_example_is_a_valid_configuration() {
+    let example = include_str!("../../../packaging/pop/pop.toml.example");
+    let key = to_hex(&StaticKeypair::generate().unwrap().private);
+    let cfg = PopConfig::from_toml(&example.replace("<64 hex digits>", &key)).unwrap();
+    assert_eq!(cfg.devices.len(), 1);
+}
