@@ -29,7 +29,7 @@ pub fn format_status(session_id: u32, s: &Stats) -> String {
     }
     let _ = writeln!(
         out,
-        "tun rx {} tx {} | udp rx {} tx {} | rejected {} | dropped send {} congested {} udp {}",
+        "tun rx {} tx {} | udp rx {} tx {} | rejected {} | dropped send {} congested {} udp {} too big {}",
         s.device_rx,
         s.device_tx,
         s.udp_rx,
@@ -37,7 +37,8 @@ pub fn format_status(session_id: u32, s: &Stats) -> String {
         s.rejected,
         s.send_dropped,
         s.congested,
-        s.udp_dropped
+        s.udp_dropped,
+        s.udp_too_big
     );
     out
 }

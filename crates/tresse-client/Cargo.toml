@@ -27,5 +27,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 tresse-netdb = { path = "../tresse-netdb" }
 
+[dev-dependencies]
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+
 [lints]
 workspace = true

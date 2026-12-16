@@ -427,7 +427,7 @@ impl<C: CryptoModule> Engine<C> {
             .session
             .on_datagram(now, data, &mut self.transmits, &mut self.inbox);
         if let Err(e) = &accepted {
-            tracing::debug!(error = ?e, "datagram rejected");
+            tracing::debug!(error = ?e, len = data.len(), head = ?data.get(..8), "datagram rejected");
             self.stats.rejected += 1;
         }
         let items = std::mem::take(&mut self.inbox.items);
