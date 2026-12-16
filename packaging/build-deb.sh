@@ -12,8 +12,12 @@ case "$name" in
 esac
 pkg="tresse-$name"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-rev="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-version="$version+git$rev"
+# A release build (RELEASE=1, set by the release workflow) carries the
+# plain version; any other build also says which commit it comes from.
+if [ "${RELEASE:-0}" != 1 ]; then
+  rev="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  version="$version+git$rev"
+fi
 arch="$(dpkg --print-architecture)"
 cargo build --release -p "$pkg"
 
