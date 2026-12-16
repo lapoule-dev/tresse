@@ -1,0 +1,68 @@
+name: release
+
+# A tag v<version> publishes a GitHub release with the Debian packages
+# (amd64, arm64) and the iOS library. The tag must match the workspace
+# version. Can also be run by hand for an existing tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish (v<version>)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: The tag is the workspace version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG, workspace version $version"; exit 1; }
+      - name: Create the release if it does not exist
+        run: gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "tresse ${TAG#v}" --generate-notes
+
+  deb:
+    needs: release
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: Swatinem/rust-cache@v2
+      - run: RELEASE=1 packaging/build-deb.sh pop
+      - run: RELEASE=1 packaging/build-deb.sh client
+      - name: Install both and run them
+        run: |
+          sudo apt-get install -y ./target/deb/tresse-pop_*.deb ./target/deb/tresse-client_*.deb
+          tresse-pop keygen > /dev/null
+          tresse-client keygen > /dev/null
+      - run: gh release upload "$TAG" target/deb/*.deb --clobber
+
+  ios:
+    needs: release
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - run: scripts/build-xcframework.sh
+      - run: cd target/xcframework && zip -qry Tresse.xcframework.zip Tresse.xcframework
+      - run: gh release upload "$TAG" target/xcframework/Tresse.xcframework.zip --clobber
