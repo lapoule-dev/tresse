@@ -123,6 +123,10 @@ pub struct PathInfo {
 /// Counters of one driver.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// The peer's clock minus ours, µs modulo 2^32, and how much faster
+    /// it runs, parts per billion (ADR 0029). None until measured.
+    pub clock_offset_us: Option<u32>,
+    pub clock_skew_ppb: Option<i32>,
     pub device_rx: u64,
     pub device_tx: u64,
     pub udp_rx: u64,
@@ -821,6 +825,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
         s.datagrams_dropped += e.datagrams_dropped;
         s.deliver_dropped += e.deliver_dropped;
         s.timer_runs += e.timer_runs;
+        let clock = self.engine.session().peer_clock();
+        s.clock_offset_us = clock.offset_us();
+        s.clock_skew_ppb = clock.skew_ppb();
         s.paths = self
             .engine
             .session()

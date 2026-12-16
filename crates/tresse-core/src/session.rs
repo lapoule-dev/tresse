@@ -28,6 +28,7 @@ use tresse_proto::{
     PayloadType, seq,
 };
 
+use crate::clock::PeerClock;
 use crate::config::PathConfig;
 use crate::dedup::Dedup;
 use crate::flows::FlowTable;
@@ -340,6 +341,8 @@ pub struct Session<
     trace: Trace<TRACE_RECORDS>,
     /// Latest periodic samples and latest refusal recorded.
     trace_sampled: Option<Instant>,
+    /// The peer's clock against ours (ADR 0029).
+    peer_clock: PeerClock,
     trace_refused: Option<Instant>,
     trace_waited: Option<Instant>,
 }
@@ -391,6 +394,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             stripe_waited: Duration::ZERO,
             trace: Trace::default(),
             trace_sampled: None,
+            peer_clock: PeerClock::new(),
             trace_refused: None,
             trace_waited: None,
             announcing: false,
@@ -695,6 +699,11 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 self.trace.push(now, k, id, a, b, c);
             }
         }
+    }
+
+    /// What the exchanges say of the peer's clock (ADR 0029).
+    pub fn peer_clock(&self) -> &PeerClock {
+        &self.peer_clock
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -1811,8 +1820,12 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
 
         if pkt.is_control() {
+            let sent_at = match pkt.header() {
+                AnyHeader::Full(h) => Some(h.ts_tx_us),
+                AnyHeader::Compact(_) => None,
+            };
             for frame in Frames::new(pkt.payload()).flatten() {
-                self.on_frame(now, path_id, &frame);
+                self.on_frame(now, path_id, sent_at, &frame);
             }
             self.flush(now, tx);
             return Ok(path_id);
@@ -1842,7 +1855,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         Ok(path_id)
     }
 
-    fn on_frame(&mut self, now: Instant, arrived_on: u8, frame: &Frame<'_>) {
+    fn on_frame(&mut self, now: Instant, arrived_on: u8, sent_at: Option<u32>, frame: &Frame<'_>) {
         match *frame {
             Frame::PathChallenge(d) => {
                 if let Some(Some(s)) = self
@@ -1868,6 +1881,25 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                     .and_then(|s| s.as_mut())
                     .and_then(|s| s.path.on_status(now, st));
                 self.note(t);
+                // A status that came back on the path it describes is an
+                // exchange of four timestamps: the peer's clock (ADR 0029).
+                let fresh = self.path(arrived_on).is_some_and(|p| !p.rx_backlog());
+                if let Some(t3) =
+                    sent_at.filter(|_| fresh && st.path_id == arrived_on && st.received > 0)
+                    && self
+                        .peer_clock
+                        .on_exchange(now, st.echo_ts_us, st.echo_delay_us, t3)
+                    && self.trace.wants(kind::CLOCK)
+                {
+                    self.trace.push(
+                        now,
+                        kind::CLOCK,
+                        arrived_on,
+                        u16::from(self.peer_clock.skew_ppb().is_some()),
+                        self.peer_clock.offset_us().unwrap_or(0),
+                        self.peer_clock.skew_ppb().unwrap_or(0) as u32,
+                    );
+                }
             }
             Frame::PathAbandon { path_id, code } => self.on_abandon(now, path_id, code),
             Frame::PathCredit { paths } => self.peer_credit = Some(paths),

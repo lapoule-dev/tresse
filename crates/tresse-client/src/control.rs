@@ -152,6 +152,14 @@ pub fn format_metrics(session_id: u32, s: &Stats) -> String {
         "Packets declared lost.",
         per_path(&|p| p.lost.to_string()),
     );
+    if let Some(ppb) = s.clock_skew_ppb {
+        family(
+            "peer_clock_skew_ppb",
+            "gauge",
+            "How much faster the PoP's clock runs than ours, parts per billion (ADR 0029).",
+            vec![(String::new(), ppb.to_string())],
+        );
+    }
     for (name, help, v) in [
         (
             "device_rx_packets_total",
