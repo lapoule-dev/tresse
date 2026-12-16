@@ -239,6 +239,10 @@ pub fn frame() -> impl Strategy<Value = OwnedFrame> {
             })
         }),
         any::<u8>().prop_map(|paths| OwnedFrame::Fixed(Frame::PathCredit { paths })),
+        (any::<u16>(), 0u16..1400)
+            .prop_map(|(id, padding)| OwnedFrame::Fixed(Frame::MtuProbe { id, padding })),
+        (any::<u16>(), any::<u16>())
+            .prop_map(|(id, size)| OwnedFrame::Fixed(Frame::MtuAck { id, size })),
         (0x80u8..=0xFF, bytes()).prop_map(|(t, b)| OwnedFrame::Unknown(t, b)),
     ]
 }

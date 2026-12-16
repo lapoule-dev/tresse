@@ -42,10 +42,14 @@ fn transmit(w: &mut World, s: &mut S, to_pop: bool) {
     loop {
         let now = w.now;
         let session = if to_pop { &mut w.client } else { &mut w.pop };
-        if !session.can_send_tagged(now, MAX_PAYLOAD) || !s.wants_to_send() {
+        // No larger than every open path carries whole (ADR 0032), and
+        // room is asked for that size: asking for more would leave out a
+        // path that carries less.
+        let room = session.payload_limit().min(MAX_PAYLOAD);
+        if !session.can_send_tagged(now, room) || !s.wants_to_send() {
             return;
         }
-        let Some(t) = s.poll_transmit(&mut buf) else {
+        let Some(t) = s.poll_transmit(&mut buf[..room]) else {
             return;
         };
         let urgent = t.urgent && std::env::var("NO_URGENT").is_err();

@@ -88,6 +88,10 @@ impl End {
                 Need::Challenge(d) => Frame::PathChallenge(d),
                 Need::Response(d) => Frame::PathResponse(d),
                 Need::Status(s) => Frame::PathStatus(s),
+                Need::MtuAck { id, size } => Frame::MtuAck { id, size },
+                // The size of datagrams is the session's business
+                // (tests/mtu.rs): here a probe is simply not sent.
+                Need::MtuProbe(_) => continue,
             };
             let mut payload = vec![0u8; frame.encoded_len()];
             encode_all(&[frame], &mut payload).unwrap();

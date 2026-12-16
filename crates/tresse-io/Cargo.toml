@@ -30,10 +30,16 @@ tun-rs = { version = "2", features = ["async_tokio"] }
 nix = { version = "0.31", default-features = false, features = ["socket"] }
 libc = "0.2"
 
+# "Do not fragment" on the path sockets (ADR 0032), without `unsafe`:
+# socket2 has no such option. Already in the tree through tokio's
+# dependencies.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "net"] }
+
 # Interface name to index on Apple systems, where sockets bind by index:
-# a safe wrapper over if_nametoindex.
+# a safe wrapper over if_nametoindex; and "do not fragment" (ADR 0032).
 [target.'cfg(target_vendor = "apple")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["net"] }
+nix = { version = "0.31", default-features = false, features = ["net", "socket"] }
 
 [dev-dependencies]
 tresse-stream = { path = "../tresse-stream" }
