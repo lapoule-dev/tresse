@@ -85,6 +85,8 @@ size_t tresse_config_json(const char *config_toml, char *buf, size_t cap);
  *            "rttvar_us":900,"queue_us":0,"in_flight":0,
  *            "stripe_window":60000}],
  *  "device_rx":0,"device_tx":0,"udp_rx":0,"udp_tx":0,"dropped":0}
+ * "clock_skew_ppb" appears beside "session" once measured: how much faster
+ * the PoP's clock runs than this device's, parts per billion (ADR 0029).
  */
 size_t tresse_status(tresse_tunnel *t, char *buf, size_t cap);
 

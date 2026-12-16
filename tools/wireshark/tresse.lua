@@ -106,7 +106,8 @@ local reasons = { [0] = "-", [1] = "out of service", [2] = "window", [3] = "queu
   [4] = "pace", [5] = "free, passed over" }
 local record_kinds = {
   [1] = "path state", [2] = "path sample", [3] = "path RTT", [4] = "path delay",
-  [5] = "path pace", [8] = "refusal", [9] = "ECF wait", [15] = "host pause",
+  [5] = "path pace", [8] = "refusal", [9] = "ECF wait", [10] = "peer clock",
+  [15] = "host pause",
 }
 
 local r = trace.fields
@@ -131,6 +132,8 @@ r.pace = ProtoField.uint32("tresse_trace.pacing_kbps", "Pacing rate, kbit/s", ba
 r.backlog = ProtoField.uint32("tresse_trace.backlog", "Backlog, bytes", base.DEC)
 r.why = ProtoField.string("tresse_trace.why", "Why")
 r.pause = ProtoField.uint32("tresse_trace.pause_us", "Pause, µs", base.DEC)
+r.offset = ProtoField.uint32("tresse_trace.clock_offset_us", "Peer clock minus ours, µs (mod 2^32)", base.DEC)
+r.skew = ProtoField.int32("tresse_trace.clock_skew_ppb", "Peer clock skew, ppb", base.DEC)
 
 function trace.dissector(buf, pinfo, tree)
   if buf:len() < 16 then return 0 end
@@ -174,6 +177,14 @@ function trace.dissector(buf, pinfo, tree)
   elseif kind == 9 then
     t:add_le(r.backlog, buf(8, 4))
     info = string.format("path %d waits for path %d, backlog %d bytes", path, a, b)
+  elseif kind == 10 then
+    t:add_le(r.offset, buf(8, 4))
+    if a == 1 then
+      t:add_le(r.skew, buf(12, 4))
+      info = string.format("peer clock +%d µs, skew %d ppb", b, buf(12, 4):le_int())
+    else
+      info = string.format("peer clock +%d µs", b)
+    end
   elseif kind == 15 then
     t:add_le(r.pause, buf(8, 4))
     info = string.format("host paused %d µs", b)

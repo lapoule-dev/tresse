@@ -28,6 +28,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod clock;
 pub mod config;
 pub mod dedup;
 pub mod flows;

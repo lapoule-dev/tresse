@@ -455,6 +455,9 @@ fn status_json(state: &str, session: Option<u32>, error: Option<&str>, s: &Stats
         out.push_str(",\"error\":");
         json_string(&mut out, e);
     }
+    if let Some(ppb) = s.clock_skew_ppb {
+        let _ = write!(out, ",\"clock_skew_ppb\":{ppb}");
+    }
     out.push_str(",\"paths\":[");
     for (i, p) in s.paths.iter().enumerate() {
         if i > 0 {

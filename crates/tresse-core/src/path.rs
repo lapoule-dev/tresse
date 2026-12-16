@@ -382,6 +382,12 @@ impl<const H: usize, const R: usize> Path<H, R> {
         self.peer_delivery_kbps
     }
 
+    /// The last packet waited in our own queue through a host pause: its
+    /// arrival time says nothing of the network.
+    pub fn rx_backlog(&self) -> bool {
+        self.rx_backlog
+    }
+
     /// Current one-way delay above the path's minimum, in microseconds.
     pub fn relative_delay_us(&self) -> i64 {
         self.owd_rel_us
