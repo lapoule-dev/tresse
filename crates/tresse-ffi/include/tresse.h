@@ -23,11 +23,14 @@ extern "C" {
 typedef struct tresse_tunnel tresse_tunnel;
 
 /*
- * Receives one IP packet leaving the tunnel towards the device. Called
- * from a tresse thread, one call at a time; `packet` is valid for the
- * duration of the call only.
+ * Receives the IP packets leaving the tunnel towards the device: `count`
+ * of them (1 to 64), packet i being `lens[i]` bytes at `packets[i]`. They
+ * are what queued while the previous call ran: write them to the system
+ * in one go. Called from a tresse thread, one call at a time; the arrays
+ * and the packets are valid for the duration of the call only.
  */
-typedef void (*tresse_write_fn)(void *ctx, const uint8_t *packet, size_t len);
+typedef void (*tresse_write_fn)(void *ctx, const uint8_t *const *packets,
+                                const size_t *lens, size_t count);
 
 /*
  * Start a tunnel from a client configuration (TOML, as tresse-client

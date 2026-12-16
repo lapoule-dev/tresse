@@ -26,10 +26,10 @@ use tresse_core::PathMeta;
 use tresse_core::trace::Record;
 use tresse_io::{DriverHandle, MemDevice, Stats};
 
-/// Packets queued in each direction between the shell and the driver.
-const QUEUE: usize = 1024;
-/// Largest IP packet accepted.
-const MAX_PACKET: usize = 65_535;
+/// Packets queued in each direction between the shell and the driver:
+/// 256 packets of 1380 bytes are 350 KiB, and 28 ms at 100 Mbit/s. A
+/// longer queue would only hold packets the paths cannot take.
+const QUEUE: usize = 256;
 /// Pause between two attempts to reach the PoP.
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -39,7 +39,17 @@ const RETIRE_POLL: Duration = Duration::from_millis(50);
 const RETIRE_POLLS: usize = 100;
 
 /// `tresse_write_fn` of the header.
-pub type TresseWrite = unsafe extern "C" fn(ctx: *mut c_void, packet: *const u8, len: usize);
+pub type TresseWrite = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    packets: *const *const u8,
+    lens: *const usize,
+    count: usize,
+);
+
+/// Most packets handed to the shell in one call: what has queued while
+/// the previous call ran, so that the shell writes them to the system at
+/// once (one `writePackets` on Apple platforms).
+const WRITE_BATCH: usize = 64;
 
 struct Sink {
     write: TresseWrite,
@@ -47,11 +57,20 @@ struct Sink {
 }
 
 impl Sink {
-    fn call(&self, p: &[u8]) {
-        // SAFETY: the header's contract: `write` accepts `ctx` and a
-        // packet valid for the call, from a tresse thread, one call at a
-        // time (one task owns the sink).
-        unsafe { (self.write)(self.ctx, p.as_ptr(), p.len()) };
+    fn call(&self, batch: &[Vec<u8>]) {
+        let mut packets = [std::ptr::null::<u8>(); WRITE_BATCH];
+        let mut lens = [0usize; WRITE_BATCH];
+        let mut count = 0;
+        for ((p, slot), len) in batch.iter().zip(&mut packets).zip(&mut lens) {
+            *slot = p.as_ptr();
+            *len = p.len();
+            count += 1;
+        }
+        // SAFETY: the header's contract: `write` accepts `ctx` and
+        // `count` packets valid for the call, from a tresse thread, one
+        // call at a time (one task owns the sink). The two arrays hold
+        // `count` entries read from `batch`, which outlives the call.
+        unsafe { (self.write)(self.ctx, packets.as_ptr(), lens.as_ptr(), count) };
     }
 }
 
@@ -101,6 +120,8 @@ pub struct TresseTunnel {
     rt: Runtime,
     to_driver: mpsc::Sender<Vec<u8>>,
     shared: Arc<Shared>,
+    /// Largest packet the tunnel interface carries.
+    mtu: usize,
 }
 
 impl TresseTunnel {
@@ -235,10 +256,14 @@ fn start(config: &str, sink: Sink) -> Result<Box<TresseTunnel>, String> {
     tunnel::keys(&cfg).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        // Nothing here blocks for long; without a cap the pool may grow
+        // to 512 threads, each with its stack (ADR 0031).
+        .max_blocking_threads(2)
         .thread_name("tresse")
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    let mtu = usize::from(cfg.tun.mtu);
     let (dev, mut peer) = MemDevice::pair(QUEUE);
     let shared = Arc::new(Shared {
         state: Mutex::new(State::Connecting { error: None }),
@@ -247,8 +272,10 @@ fn start(config: &str, sink: Sink) -> Result<Box<TresseTunnel>, String> {
         trace_mask: AtomicU32::new(0),
     });
     rt.spawn(async move {
-        while let Some(p) = peer.rx.recv().await {
-            sink.call(&p);
+        let mut batch = Vec::with_capacity(WRITE_BATCH);
+        while peer.rx.recv_many(&mut batch, WRITE_BATCH).await > 0 {
+            sink.call(&batch);
+            batch.clear();
         }
     });
     rt.spawn(supervise(Arc::clone(&shared), Arc::new(dev)));
@@ -256,6 +283,7 @@ fn start(config: &str, sink: Sink) -> Result<Box<TresseTunnel>, String> {
         rt,
         to_driver: peer.tx,
         shared,
+        mtu,
     }))
 }
 
@@ -304,7 +332,9 @@ pub unsafe extern "C" fn tresse_packet_in(
     let Some(t) = (unsafe { tunnel_of(t) }) else {
         return false;
     };
-    if packet.is_null() || len == 0 || len > MAX_PACKET {
+    // A packet above the interface's MTU cannot come from it; taking one
+    // would let the queue hold 64 KiB a slot (ADR 0031).
+    if packet.is_null() || len == 0 || len > t.mtu {
         return false;
     }
     // SAFETY: `packet` is non-null and valid for `len` bytes, by this
