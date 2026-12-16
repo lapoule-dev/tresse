@@ -2125,6 +2125,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tresse-ffi"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "tracing",
+ "tresse-client",
+ "tresse-core",
+ "tresse-crypto",
+ "tresse-io",
+ "tresse-pop",
+]
+
+[[package]]
 name = "tresse-io"
 version = "0.0.0"
 dependencies = [

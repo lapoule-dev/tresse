@@ -10,20 +10,12 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::net::UnixListener;
-use tresse_adapt::Policy;
-use tresse_core::{PathMeta, Role, SessionConfig};
-use tresse_crypto::StreamCipher;
-use tresse_crypto::{AnyModule, NullModule, StaticKeypair, WgEmbedded, from_hex, random};
-use tresse_io::{
-    BindSpec, ConnectOptions, Datagram, Driver, DriverConfig, DriverHandle, Interface,
-    PacketDevice, PathBinding, StreamSetup, TunSpec, bind_udp, connect, open_tun,
-};
-use tresse_proxy::{ProxyRules, UdpConfig, UdpSplit, UdpStats};
-use tresse_stream::Side;
-use tresse_usertcp::{Config as UserConfig, SplitDevice, Stack};
+use tresse_core::PathMeta;
+use tresse_io::{DriverHandle, Interface, TunSpec, open_tun};
 
-use crate::config::{Capture, ClientConfig, CryptoChoice, UsbConfig};
+use crate::config::{Capture, ClientConfig, UsbConfig};
 use crate::control::format_status;
+use crate::tunnel::{add_path, bad, bind_interface, handshake, keys, start_session};
 use crate::usb::{IdPool, Rule, scan};
 
 const SYS_NET: &str = "/sys/class/net";
@@ -31,75 +23,9 @@ const SYS_NET: &str = "/sys/class/net";
 /// Pooled interfaces and their path ids, shared with the control socket.
 type Pooled = Arc<Mutex<BTreeMap<String, u8>>>;
 
-fn bad(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
-}
-
-type Running = (
-    tokio::task::JoinHandle<io::Result<()>>,
-    DriverHandle,
-    Option<tokio::sync::mpsc::Receiver<Datagram>>,
-);
-
-/// Start the driver over `dev`; the device accepts no stream (the
-/// receiver is dropped, and the driver refuses any the PoP opens). With
-/// `datagrams`, it relays UDP and returns the PoP's datagrams.
-fn start<T: PacketDevice>(
-    dcfg: DriverConfig,
-    dev: Arc<T>,
-    crypto: AnyModule,
-    streams: StreamSetup,
-    datagrams: bool,
-) -> io::Result<Running> {
-    let (driver, handle) = Driver::new(dcfg, dev, crypto);
-    let (driver, _) = driver.with_streams(streams)?;
-    let (driver, down) = match datagrams {
-        true => {
-            let (d, rx) = driver.with_datagrams()?;
-            (d, Some(rx))
-        }
-        false => (driver, None),
-    };
-    Ok((tokio::spawn(driver.run()), handle, down))
-}
-
-/// Start the driver over `dev`, with user-space TCP capture in front of it
-/// if `user` says so. `tun` is where the capture writes.
-#[allow(clippy::too_many_arguments)]
-fn start_capturing<T: PacketDevice, U: PacketDevice>(
-    dcfg: DriverConfig,
-    dev: Arc<T>,
-    tun: Arc<U>,
-    mtu: u16,
-    user: Option<ProxyRules>,
-    crypto: AnyModule,
-    streams: StreamSetup,
-    datagrams: bool,
-) -> io::Result<Running> {
-    let Some(rules) = user else {
-        return start(dcfg, dev, crypto, streams, datagrams);
-    };
-    let stack = Stack::new(UserConfig {
-        rules,
-        mtu: usize::from(mtu),
-        ..UserConfig::default()
-    });
-    let (new_tx, new_rx) = tokio::sync::mpsc::channel(64);
-    let split = SplitDevice::new(dev, stack.clone(), new_tx);
-    tokio::spawn(stack.run(tun));
-    let r = start(dcfg, Arc::new(split), crypto, streams, datagrams)?;
-    tokio::spawn(tresse_usertcp::serve(new_rx, r.1.clone()));
-    tracing::info!("TCP proxy in user space");
-    Ok(r)
-}
-
 /// Run the client until Ctrl-C or a fatal error.
 pub async fn run(cfg: ClientConfig) -> io::Result<()> {
-    let keypair = StaticKeypair::from_private(
-        from_hex(&cfg.private_key).ok_or_else(|| bad("private_key: 64 hex digits"))?,
-    );
-    let pop_public =
-        from_hex(&cfg.pop_public_key).ok_or_else(|| bad("pop_public_key: 64 hex digits"))?;
+    let (keypair, pop_public) = keys(&cfg)?;
 
     // One socket per path, bound to its interface.
     let mut sockets = Vec::new();
@@ -123,17 +49,7 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     // Handshake on the first configured path that answers.
     let hs = |socket: Arc<UdpSocket>, pop: SocketAddr, path_id: u8| {
         let (keypair, pop_public) = (keypair.clone(), pop_public);
-        async move {
-            connect(
-                &socket,
-                pop,
-                &keypair,
-                &pop_public,
-                path_id,
-                ConnectOptions::default(),
-            )
-            .await
-        }
+        async move { handshake(&socket, pop, &keypair, &pop_public, path_id).await }
     };
     let mut established = None;
     for (p, s) in cfg.paths.iter().zip(&sockets) {
@@ -187,103 +103,15 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
         add_route(r, &tun_name).await?;
     }
 
-    let crypto = match cfg.crypto {
-        CryptoChoice::Null => AnyModule::Null(NullModule),
-        CryptoChoice::Wireguard => AnyModule::Wg(Box::new(WgEmbedded::new(
-            keypair.private,
-            pop_public,
-            None,
-            Some(25),
-            est.session_id & 0x00ff_ffff,
-        ))),
-    };
-    let entropy = || random::<16>().ok_or_else(|| io::Error::other("no entropy"));
-    let dcfg = DriverConfig {
-        role: Role::Initiator,
-        session_id: est.session_id,
-        keys: est.keys.clone(),
-        seed: entropy()?,
-        label_key: entropy()?,
-        policy: Policy::Rules,
-        path: tresse_core::PathConfig::default(),
-        session: SessionConfig::default(),
-        crypto_tick: Duration::from_millis(100),
-    };
-    let streams = StreamSetup::new(StreamCipher::new(&est.stream_keys), Side::Initiator);
-    let user = match &cfg.proxy {
-        Some(p) if p.capture == Capture::User => Some(p.rules().map_err(bad)?),
-        _ => None,
-    };
-    let udp = cfg
-        .udp
-        .as_ref()
-        .map(|u| u.rules().map(|r| (r, u.stripe, u.fec)))
-        .transpose()
-        .map_err(bad)?;
-    let mtu = cfg.tun.mtu;
-    let (driver, handle) = match udp {
-        None => {
-            let (d, h, _) = start_capturing(
-                dcfg,
-                Arc::clone(&tun),
-                tun,
-                mtu,
-                user,
-                crypto,
-                streams,
-                false,
-            )?;
-            (d, h)
-        }
-        Some((rules, stripe, fec)) => {
-            let stats = Arc::new(UdpStats::default());
-            let (split, captured) = UdpSplit::new(Arc::clone(&tun), rules, Arc::clone(&stats));
-            let (d, h, down) = start_capturing(
-                dcfg,
-                Arc::new(split),
-                Arc::clone(&tun),
-                mtu,
-                user,
-                crypto,
-                streams,
-                true,
-            )?;
-            let down = down.ok_or_else(|| io::Error::other("no datagram queue"))?;
-            tokio::spawn(tresse_proxy::run_client(
-                UdpConfig {
-                    stripe,
-                    fec,
-                    mtu: usize::from(cfg.tun.mtu),
-                    ..UdpConfig::default()
-                },
-                captured,
-                down,
-                h.clone(),
-                tun,
-                stats,
-            ));
-            tracing::info!("UDP relay on");
-            (d, h)
-        }
-    };
+    let (driver, handle) = start_session(&cfg, &keypair, pop_public, &est, tun)?;
     for (p, s) in cfg.paths.iter().zip(sockets) {
-        let socket = handle.add_socket(s).await?;
-        let binding = PathBinding {
-            socket,
-            remote: Some(p.pop),
-            learn: false,
+        let meta = PathMeta {
+            carrier: p.carrier,
+            backup: p.metered,
         };
-        handle
-            .add_path(
-                p.id,
-                binding,
-                PathMeta {
-                    carrier: p.carrier,
-                    backup: p.metered,
-                },
-            )
-            .await?
-            .map_err(|e| io::Error::other(format!("path {}: {e:?}", p.id)))?;
+        if !add_path(&handle, p.id, s, p.pop, meta).await? {
+            return Err(io::Error::other(format!("path {} refused", p.id)));
+        }
     }
 
     let pooled: Pooled = Arc::default();
@@ -345,15 +173,8 @@ pub async fn run(cfg: ClientConfig) -> io::Result<()> {
     r
 }
 
-/// A UDP socket bound to `interface` (or following the routing table),
-/// of the address family of `pop`.
 fn bind_to(interface: Option<String>, pop: SocketAddr) -> io::Result<UdpSocket> {
-    let local = if pop.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let spec = BindSpec {
-        interface: interface.map(Interface::Name),
-        ..BindSpec::any(local.parse().map_err(|_| bad("local address"))?)
-    };
-    bind_udp(&spec)
+    bind_interface(interface.map(Interface::Name), pop)
 }
 
 fn lock(p: &Pooled) -> std::sync::MutexGuard<'_, BTreeMap<String, u8>> {
@@ -379,39 +200,19 @@ async fn has_ipv4(name: &str) -> bool {
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
-/// Hand a bound socket to the driver as path `id`. False if the session
-/// refused the path (no free slot).
+/// Pool a tethered phone's socket as path `id`. Carrier unknown: a
+/// phone's operator is not visible from here.
 async fn add_bound(
     handle: &DriverHandle,
     id: u8,
     socket: Arc<UdpSocket>,
     pop: SocketAddr,
 ) -> io::Result<bool> {
-    let socket = handle.add_socket(socket).await?;
-    let binding = PathBinding {
-        socket,
-        remote: Some(pop),
-        learn: false,
+    let meta = PathMeta {
+        carrier: 0,
+        backup: false,
     };
-    // Carrier unknown: a phone's operator is not visible from here.
-    match handle
-        .add_path(
-            id,
-            binding,
-            PathMeta {
-                carrier: 0,
-                backup: false,
-            },
-        )
-        .await?
-    {
-        Ok(()) => Ok(true),
-        Err(e) => {
-            tracing::warn!(path = id, error = ?e, "pooled path refused");
-            handle.remove_path(id).await?;
-            Ok(false)
-        }
-    }
+    add_path(handle, id, socket, pop, meta).await
 }
 
 /// Pool tethered phones while the client runs: a new interface becomes a
