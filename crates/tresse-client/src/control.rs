@@ -41,3 +41,160 @@ pub fn format_status(session_id: u32, s: &Stats) -> String {
     );
     out
 }
+
+/// Seconds with six decimals from microseconds, without floating point
+/// rounding surprises.
+fn seconds(us: i128) -> String {
+    let sign = if us < 0 { "-" } else { "" };
+    let us = us.unsigned_abs();
+    format!("{sign}{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// The same figures in the Prometheus text format, as `tresse-ctl metrics`
+/// prints them: one sample per path and per counter, for a scraper or the
+/// node exporter's textfile collector (docs/adr/0028-metrics.md).
+pub fn format_metrics(session_id: u32, s: &Stats) -> String {
+    let mut out = String::new();
+    let session = format!("{session_id:08x}");
+    let mut family = |name: &str, kind: &str, help: &str, rows: Vec<(String, String)>| {
+        let _ = writeln!(out, "# HELP tresse_{name} {help}");
+        let _ = writeln!(out, "# TYPE tresse_{name} {kind}");
+        for (labels, value) in rows {
+            let _ = writeln!(
+                out,
+                "tresse_{name}{{session=\"{session}\"{labels}}} {value}"
+            );
+        }
+    };
+    let per_path = |value: &dyn Fn(&tresse_io::PathInfo) -> String| {
+        s.paths
+            .iter()
+            .map(|p| (format!(",path=\"{}\"", p.path_id), value(p)))
+            .collect::<Vec<_>>()
+    };
+    family(
+        "path_state",
+        "gauge",
+        "1 for the state the path is in.",
+        s.paths
+            .iter()
+            .map(|p| {
+                (
+                    format!(",path=\"{}\",state=\"{:?}\"", p.path_id, p.state),
+                    "1".to_string(),
+                )
+            })
+            .collect(),
+    );
+    family(
+        "path_srtt_seconds",
+        "gauge",
+        "Smoothed round-trip time.",
+        per_path(&|p| seconds(p.srtt.as_micros() as i128)),
+    );
+    family(
+        "path_rttvar_seconds",
+        "gauge",
+        "Round-trip time variation (RFC 6298).",
+        per_path(&|p| seconds(p.rttvar.as_micros() as i128)),
+    );
+    family(
+        "path_relative_delay_seconds",
+        "gauge",
+        "One-way delay above the path's windowed minimum.",
+        per_path(&|p| seconds(i128::from(p.relative_delay_us))),
+    );
+    family(
+        "path_queue_delay_seconds",
+        "gauge",
+        "Standing queue towards the peer, as the peer reports it.",
+        per_path(&|p| seconds(i128::from(p.queue_delay_us))),
+    );
+    family(
+        "path_loss_ratio",
+        "gauge",
+        "Smoothed loss, 0 to 1.",
+        per_path(&|p| seconds(i128::from(p.loss_q16) * 1_000_000 / 65536)),
+    );
+    family(
+        "path_bandwidth_bits_per_second",
+        "gauge",
+        "Estimated delivery rate.",
+        per_path(&|p| (u64::from(p.bandwidth_kbps) * 1000).to_string()),
+    );
+    family(
+        "path_pacing_bits_per_second",
+        "gauge",
+        "Rate striped traffic is paced at.",
+        per_path(&|p| (u64::from(p.pacing_kbps) * 1000).to_string()),
+    );
+    family(
+        "path_in_flight_bytes",
+        "gauge",
+        "Bytes sent and not yet acknowledged or lost.",
+        per_path(&|p| p.in_flight.to_string()),
+    );
+    family(
+        "path_stripe_window_bytes",
+        "gauge",
+        "Bytes striped traffic may keep in flight (ADR 0021).",
+        per_path(&|p| p.stripe_window.to_string()),
+    );
+    family(
+        "path_acked_packets_total",
+        "counter",
+        "Packets acknowledged.",
+        per_path(&|p| p.acked.to_string()),
+    );
+    family(
+        "path_lost_packets_total",
+        "counter",
+        "Packets declared lost.",
+        per_path(&|p| p.lost.to_string()),
+    );
+    for (name, help, v) in [
+        (
+            "device_rx_packets_total",
+            "Packets read from the tunnel device.",
+            s.device_rx,
+        ),
+        (
+            "device_tx_packets_total",
+            "Packets written to the tunnel device.",
+            s.device_tx,
+        ),
+        (
+            "udp_rx_datagrams_total",
+            "Datagrams received on the paths.",
+            s.udp_rx,
+        ),
+        (
+            "udp_tx_datagrams_total",
+            "Datagrams sent on the paths.",
+            s.udp_tx,
+        ),
+        (
+            "rejected_datagrams_total",
+            "Datagrams refused: bad MAC, replay, malformed.",
+            s.rejected,
+        ),
+        (
+            "send_dropped_packets_total",
+            "Packets the session refused to send.",
+            s.send_dropped,
+        ),
+        (
+            "congested_packets_total",
+            "Packets dropped for congestion.",
+            s.congested,
+        ),
+        (
+            "udp_dropped_datagrams_total",
+            "Datagrams a socket refused.",
+            s.udp_dropped,
+        ),
+    ] {
+        family(name, "counter", help, vec![(String::new(), v.to_string())]);
+    }
+    out
+}

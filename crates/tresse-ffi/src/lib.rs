@@ -14,6 +14,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use tokio::sync::mpsc;
 use tresse_client::config::{ClientConfig, PathConfig};
 use tresse_client::tunnel;
 use tresse_core::PathMeta;
+use tresse_core::trace::Record;
 use tresse_io::{DriverHandle, MemDevice, Stats};
 
 /// Packets queued in each direction between the shell and the driver.
@@ -76,6 +78,8 @@ struct Shared {
     /// The paths of the configuration as given, by which
     /// `tresse_interface_changed` finds those of an interface.
     configured: Vec<PathConfig>,
+    /// The trace kinds the shell asked for: set again on each new session.
+    trace_mask: AtomicU32,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -156,6 +160,10 @@ async fn supervise(shared: Arc<Shared>, dev: Arc<MemDevice>) {
                     session_id: t.session_id,
                     handle: t.handle.clone(),
                 };
+                let mask = shared.trace_mask.load(Ordering::Relaxed);
+                if mask != 0 {
+                    let _ = t.handle.trace(mask).await;
+                }
                 // Paths the shell changed while the handshake ran.
                 let now = lock(&shared.cfg).paths.clone();
                 for p in cfg
@@ -236,6 +244,7 @@ fn start(config: &str, sink: Sink) -> Result<Box<TresseTunnel>, String> {
         state: Mutex::new(State::Connecting { error: None }),
         configured: cfg.paths.clone(),
         cfg: Mutex::new(cfg),
+        trace_mask: AtomicU32::new(0),
     });
     rt.spawn(async move {
         while let Some(p) = peer.rx.recv().await {
@@ -454,7 +463,8 @@ fn status_json(state: &str, session: Option<u32>, error: Option<&str>, s: &Stats
         let _ = write!(
             out,
             "{{\"id\":{},\"state\":\"{:?}\",\"srtt_us\":{},\"loss_pct\":{},\"acked\":{},\
-             \"lost\":{},\"bandwidth_kbps\":{}}}",
+             \"lost\":{},\"bandwidth_kbps\":{},\"pacing_kbps\":{},\"rttvar_us\":{},\
+             \"queue_us\":{},\"in_flight\":{},\"stripe_window\":{}}}",
             p.path_id,
             p.state,
             p.srtt.as_micros(),
@@ -462,6 +472,11 @@ fn status_json(state: &str, session: Option<u32>, error: Option<&str>, s: &Stats
             p.acked,
             p.lost,
             p.bandwidth_kbps,
+            p.pacing_kbps,
+            p.rttvar.as_micros(),
+            p.queue_delay_us,
+            p.in_flight,
+            p.stripe_window,
         );
     }
     let _ = write!(
@@ -508,6 +523,71 @@ pub unsafe extern "C" fn tresse_status(
     };
     // SAFETY: `buf` as this function's contract says.
     unsafe { write_c(buf, cap, &json) }
+}
+
+/// See `tresse_trace` in the header.
+///
+/// # Safety
+/// `t` is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tresse_trace(t: *mut TresseTunnel, mask: u32) {
+    // SAFETY: `t` as this function's contract says.
+    let Some(t) = (unsafe { tunnel_of(t) }) else {
+        return;
+    };
+    t.shared.trace_mask.store(mask, Ordering::Relaxed);
+    if let Some(handle) = t.shared.handle() {
+        t.rt.spawn(async move {
+            let _ = handle.trace(mask).await;
+        });
+    }
+}
+
+/// See `tresse_trace_drain` in the header.
+///
+/// # Safety
+/// `t` is a live handle; `buf` is null or valid for writes of `cap`
+/// bytes; `lost` is null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tresse_trace_drain(
+    t: *mut TresseTunnel,
+    buf: *mut u8,
+    cap: usize,
+    lost: *mut u64,
+) -> usize {
+    // SAFETY: `t` as this function's contract says.
+    let Some(t) = (unsafe { tunnel_of(t) }) else {
+        return 0;
+    };
+    let Some(handle) = t.shared.handle() else {
+        return 0;
+    };
+    let taken = t.wait(Duration::from_millis(200), async move {
+        handle.take_trace().await.ok()
+    });
+    let Some(Some((records, dropped))) = taken else {
+        return 0;
+    };
+    // What does not fit is lost: the shell is told, and sizes its buffer
+    // for the driver's 4096 records.
+    let fit = if buf.is_null() { 0 } else { cap / Record::LEN };
+    let written = records.len().min(fit);
+    for (i, r) in records.iter().take(written).enumerate() {
+        // SAFETY: `i < written <= cap / LEN`, so the record lies within
+        // the `cap` bytes the caller vouches for.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                r.to_bytes().as_ptr(),
+                buf.add(i * Record::LEN),
+                Record::LEN,
+            );
+        }
+    }
+    if !lost.is_null() {
+        // SAFETY: `lost` as this function's contract says.
+        unsafe { *lost = dropped + (records.len() - written) as u64 };
+    }
+    written * Record::LEN
 }
 
 /// See `tresse_stop` in the header.

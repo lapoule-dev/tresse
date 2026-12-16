@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tresse_client::ClientConfig;
 use tresse_client::config::{parse_any_prefix, parse_prefix};
-use tresse_client::control::format_status;
+use tresse_client::control::{format_metrics, format_status};
 use tresse_core::PathState;
 use tresse_io::{PathInfo, Stats};
 
@@ -102,6 +102,9 @@ fn status_lists_paths() {
             in_flight: 0,
             bandwidth_kbps: 0,
             stripe_window: 0,
+            rttvar: Duration::from_micros(900),
+            queue_delay_us: 1500,
+            pacing_kbps: 4000,
             remote: Some("203.0.113.10:51820".parse().unwrap()),
         }],
         ..Stats::default()
@@ -111,6 +114,17 @@ fn status_lists_paths() {
     assert!(out.contains("Active"));
     assert!(out.contains("12.3"));
     assert!(out.contains("203.0.113.10:51820"));
+    let m = format_metrics(0xab, &s);
+    assert!(m.contains("# TYPE tresse_path_srtt_seconds gauge"));
+    assert!(m.contains("tresse_path_srtt_seconds{session=\"000000ab\",path=\"1\"} 0.012300"));
+    assert!(
+        m.contains("tresse_path_queue_delay_seconds{session=\"000000ab\",path=\"1\"} 0.001500")
+    );
+    assert!(m.contains("tresse_path_state{session=\"000000ab\",path=\"1\",state=\"Active\"} 1"));
+    assert!(
+        m.contains("tresse_path_pacing_bits_per_second{session=\"000000ab\",path=\"1\"} 4000000")
+    );
+    assert!(m.contains("tresse_udp_rx_datagrams_total{session=\"000000ab\"} 0"));
 }
 
 /// The configuration shipped in the package parses once its keys are set.
