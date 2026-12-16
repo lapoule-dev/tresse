@@ -36,6 +36,14 @@ libc = "0.2"
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "net"] }
 
+# Batched UDP on macOS: quinn-udp's `fast-apple-datapath` uses the private
+# `sendmsg_x` / `recvmsg_x` calls, which move up to 32 datagrams per system
+# call (macOS has no sendmmsg/recvmmsg). macOS only: Apple has not
+# documented them, and an iOS app that calls them risks App Store review.
+# The feature of a crate already in the tree, no new dependency.
+[target.'cfg(target_os = "macos")'.dependencies]
+quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }
+
 # Interface name to index on Apple systems, where sockets bind by index:
 # a safe wrapper over if_nametoindex; and "do not fragment" (ADR 0032).
 [target.'cfg(target_vendor = "apple")'.dependencies]

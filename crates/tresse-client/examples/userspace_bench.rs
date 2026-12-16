@@ -222,5 +222,11 @@ async fn main() {
     );
     if let Ok(stats) = tunnel.handle.stats().await {
         print!("{}", format_status(tunnel.session_id, &stats));
+        for p in &stats.paths {
+            println!(
+                "path {}: datagram size {} B, {} black hole(s)",
+                p.path_id, p.mtu, p.mtu_black_holes
+            );
+        }
     }
 }
