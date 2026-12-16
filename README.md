@@ -179,7 +179,9 @@ inventing them. What each source gave, and where it lives
 | ECF, Lim, Nahum, Towsley, Gibbens, CoNEXT 2017 | With a backlog, skip the slow path when waiting for the fast one finishes sooner; hysteresis β = 1/4, margin from RTT variance | `tresse-core::session` (`ecf`) |
 | BLEST, Ferlin, Alay, Mehani, Boreli, IFIP Networking 2016 | Estimate head-of-line blocking before using a slow path. Read, not implemented: its correction factor needs a receiver signal tresse does not carry; ECF makes the same choice from sender state | ADR 0021 |
 | RFC 7661 (Fairhurst et al.) | Keep a validated window through application-limited periods | `tresse-core::path` |
-| Copa (Arun, Balakrishnan, NSDI 2018), Sprout (Winstein et al., NSDI 2013) | Read for their delay estimators (standing RTT, forecast of deliverable bytes); not implemented | research sheet |
+| LEDBAT, RFC 6817 (Shalunov et al.), and LEDBAT++ (draft-irtf-iccrg-ledbat-plus-plus) | A delay floor with a bounded memory, because clocks drift and routes change (base delay history) | `tresse-core::path` (ADR 0023) |
+| Copa (Arun, Balakrishnan, NSDI 2018) | A 10 s window for the delay floor (its minimum RTT window). Its rate law is not used | `tresse-core::path` (ADR 0023) |
+| Sprout (Winstein et al., NSDI 2013) | Read for its forecast of deliverable bytes; not implemented | research sheet |
 | cake-autorate | Rate tracking on variable links (LTE, Starlink) from delay deltas; reference for the satellite scenario to come | research sheet |
 | Tanveer et al. 2023, Mohan et al. WWW 2024 | Starlink reconfigures every 15 s: delay steps that are not congestion | research sheet |
 | Sliding-window random linear codes (RLNC; cf. RFC 8681) | Sliding-window random linear repair at an adaptive rate for interactive flows | `tresse-relay::fec` |
