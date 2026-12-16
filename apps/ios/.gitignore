@@ -1,0 +1,6 @@
+Tresse.xcodeproj
+Local.xcconfig
+*.entitlements
+TresseTunnel/Info.plist
+build/
+DerivedData/
