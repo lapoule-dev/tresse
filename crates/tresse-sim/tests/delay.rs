@@ -68,21 +68,31 @@ fn deliveries(w: &mut World, pps: u64, secs: u64, bucket_ms: u64) -> Vec<(u64, u
 
 /// Seconds, after the first two, in which less than 90 % of the striped
 /// datagrams offered were delivered; and the call's datagrams delivered.
-fn skewed(ppm: i64, secs: u64) -> (usize, u64) {
+fn skewed(ppm: i64, secs: u64) -> (usize, u64, i64) {
     let mut cfg = WorldConfig::new(vec![LinkSpec::new(10), LinkSpec::new(20)], 1);
     cfg.skew_ppm = ppm;
     let mut w = World::new(cfg).unwrap();
     let per_second = deliveries(&mut w, 300, secs, 1000);
     let short = per_second.iter().skip(2).filter(|s| s.0 < 270).count();
-    (short, per_second.iter().map(|s| s.1).sum())
+    // What the client reads of the PoP's clock, parts per billion (ADR 0029).
+    let read = w.engine(CLIENT).session().peer_clock().skew_ppb();
+    (
+        short,
+        per_second.iter().map(|s| s.1).sum(),
+        i64::from(read.unwrap()),
+    )
 }
 
 #[test]
 fn drifting_clocks_do_not_stop_striped_traffic() {
     // 500 ppm: 30 ms of drift, the guard's budget, every minute.
     for ppm in [500, -500] {
-        let (short, call) = skewed(ppm, 300);
-        println!("{ppm} ppm, 5 min: {short} s under 90 %, call {call} of 15000");
+        let (short, call, read) = skewed(ppm, 300);
+        println!("{ppm} ppm, 5 min: {short} s under 90 %, call {call} of 15000, read {read} ppb");
+        assert!(
+            (read - ppm * 1000).abs() < 5_000,
+            "{ppm} ppm read {read} ppb"
+        );
         assert_eq!(short, 0, "{ppm} ppm");
         assert!(call >= 14_985, "{ppm} ppm: call {call}");
     }
@@ -92,8 +102,12 @@ fn drifting_clocks_do_not_stop_striped_traffic() {
 #[cfg_attr(debug_assertions, ignore = "45 simulated minutes: run with --release")]
 fn a_crystal_s_drift_does_not_stop_striped_traffic() {
     for ppm in [50, -100] {
-        let (short, call) = skewed(ppm, 45 * 60);
-        println!("{ppm} ppm, 45 min: {short} s under 90 %, call {call} of 135000");
+        let (short, call, read) = skewed(ppm, 45 * 60);
+        println!("{ppm} ppm, 45 min: {short} s under 90 %, call {call} of 135000, read {read} ppb");
+        assert!(
+            (read - ppm * 1000).abs() < 2_000,
+            "{ppm} ppm read {read} ppb"
+        );
         assert_eq!(short, 0, "{ppm} ppm");
         assert!(call >= 134_865, "{ppm} ppm: call {call}");
     }

@@ -31,6 +31,7 @@ Stored little-endian. The kinds of this slice:
 | 2–5 | path samples | every 100 ms per path: estimate, in flight, flags (in service, window, queue guard, pace), loss, RTT, delays both ways, stripe window, pacing rate |
 | 8 | refusal | a striped payload found no path: backlog and, per path, why (out of service, window, queue guard, pace, free and passed over) |
 | 9 | ECF wait | the scheduler waited for the fast path: which, backlog, RTT difference |
+| 10 | peer clock | every 10 s: the peer's clock minus ours, its skew in ppb (ADR 0029) |
 | 15 | host pause | the host was descheduled: for how long |
 
 Refusals and ECF waits are recorded once a millisecond at most. The other
