@@ -174,6 +174,15 @@ a launchd job and the menu bar app, `apps/macos`). The packet tunnel variant
 (`TresseTunnelApp`, same Rust library as iOS) needs a paid Apple developer
 team; see `apps/macos/project.yml`. A PoP on GCP: `scripts/deploy-gcp-pop.sh`.
 
+A PoP on a Mac that stays home: `scripts/build-macos-pop-pkg.sh` builds
+`Tresse-PoP-<version>.pkg` (`tresse-pop`, a launcher that sets up forwarding
+and NAT with `pf`, and a launchd job). Write `/usr/local/etc/tresse/pop.toml`
+from `pop.toml.example`, forward UDP 51820 from the router, then
+`sudo launchctl bootstrap system /Library/LaunchDaemons/dev.tresse.pop.plist`.
+Use a PoP with dedicated cores in the cloud (GCP `e2-highcpu-2`, not a
+shared-core `e2-micro`: 5 MB/s against 50 MB/s measured). The tunnel MTU
+is 1340: at 1380 each full packet is cut in two datagrams.
+
 NAT at the PoP is the host's: `scripts/pop-nat.sh`. Capture of TCP and UDP
 for the proxy and relay: `scripts/client-tproxy.sh`.
 

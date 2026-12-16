@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.tresse.pop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/tresse/tresse-pop-run</string>
+    </array>
+    <!-- Not started by the installer: it needs /usr/local/etc/tresse/pop.toml
+         with a private key. After writing it:
+         sudo launchctl bootstrap system /Library/LaunchDaemons/dev.tresse.pop.plist -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <!-- A server, not a background job: keep it off the efficiency cores. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/tresse-pop.log</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/tresse-pop.log</string>
+</dict>
+</plist>

@@ -1,0 +1,26 @@
+# tresse PoP on macOS: copy to /usr/local/etc/tresse/pop.toml, then
+#   tresse-pop keygen          # paste private_key below, keep public_key
+#                              # for the devices' pop_public_key
+#   sudo launchctl bootstrap system /Library/LaunchDaemons/dev.tresse.pop.plist
+# At home: forward UDP 51820 from the router to this Mac, give the Mac a fixed
+# address (DHCP reservation) and use a dynamic-DNS name for the devices' `pop`.
+# macOS asks once whether tresse-pop may accept incoming connections (or add
+# it in System Settings > Network > Firewall).
+
+listen = "0.0.0.0:51820"
+private_key = "<64 hex digits>"
+crypto = "wireguard"
+
+[tun]
+# macOS names the interface itself (utunN); `name` is ignored.
+address = "10.77.0.1"
+prefix = 24
+# 1340, not 1380: with WireGuard crypto a 1380-byte packet plus the headers
+# does not fit one datagram and is sent as two (twice the packets).
+mtu = 1340
+
+# One table per device: its public key (`tresse-client keygen`).
+[[device]]
+name = "phone"
+public_key = "<64 hex digits>"
+address = "10.77.0.2"

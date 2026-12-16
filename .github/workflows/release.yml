@@ -78,4 +78,5 @@ jobs:
       - run: brew install xcodegen
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: scripts/build-macos-pkg.sh
-      - run: gh release upload "$TAG" target/macos/Tresse-*.pkg --clobber
+      - run: scripts/build-macos-pop-pkg.sh
+      - run: gh release upload "$TAG" target/macos/Tresse-*.pkg target/macos-pop/Tresse-PoP-*.pkg --clobber
