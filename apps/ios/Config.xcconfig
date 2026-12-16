@@ -1,0 +1,6 @@
+// Identity of the build. Override both in Local.xcconfig (not checked in):
+//   TRESSE_BUNDLE_ID = com.example.tresse
+//   TRESSE_TEAM_ID = ABCDE12345
+TRESSE_BUNDLE_ID = app.tresse.ios
+TRESSE_TEAM_ID =
+#include? "Local.xcconfig"
