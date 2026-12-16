@@ -10,6 +10,7 @@
 # core), TRESSE_TUN_OFFLOAD=0 and TRESSE_UDP_GSO=0 (offloads off).
 set -euo pipefail
 BIN="$(cd "$1" && pwd)"; CRYPTO="${2:-wireguard}"
+. "$(cd "$(dirname "$0")" && pwd)/wait.sh"
 WORK="$(mktemp -d)"; NS="tc tp ti"
 REPORT="$WORK/report.md"
 
@@ -147,6 +148,7 @@ if [ -n "${STRACE:-}" ]; then
   strace -c -f -p "$POP_PID" -o "$WORK/strace-pop.txt" & ST2=$!
   sleep 0.5
 fi
+listening ti tcp 5201 || fail "iperf3 server not up"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -J > "$WORK/iperf1.json" || fail "iperf3"
 C1=$(ticks "$CLIENT_PID"); P1=$(ticks "$POP_PID")
 CS1=$(sysc "$CLIENT_PID"); PS1=$(sysc "$POP_PID")
@@ -180,6 +182,7 @@ echo "- 50 Hz ping under that load, no cut: $(loss_of "$WORK/ping-load.log") % l
 # 3. Cut link A (everything dropped both ways) during a ping stream and a transfer.
 ip netns exec tc ping -i 0.02 -c 300 -W 1 192.0.2.2 > "$WORK/ping-cut.log" &
 PING=$!
+listening ti tcp 5201 || fail "iperf3 server not back"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 6 -i 1 -b 200M -J > "$WORK/iperf-cut.json" &
 IPERF=$!
 sleep 2

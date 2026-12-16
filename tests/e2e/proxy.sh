@@ -15,6 +15,7 @@
 set -euo pipefail
 BIN="$(cd "$1" && pwd)"; CRYPTO="${2:-wireguard}"; CAPTURE="${3:-tproxy}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/wait.sh"
 WORK="$(mktemp -d)"; NS="tc tp ti"
 REPORT="$WORK/report.md"
 
@@ -125,8 +126,12 @@ sleep 0.3
 
 mbps() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(round(d['end']['sum_received']['bits_per_second']/1e6,1))" "$1"; }
 
-# 1. Upload and download through the proxy.
+# 1. Upload and download through the proxy. The iperf3 server closes its
+#    listening socket during a test and opens it again afterwards: each
+#    client waits for it.
+listening ti tcp 5201 || fail "iperf3 server not up"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -J > "$WORK/up.json" || fail "iperf3 upload"
+listening ti tcp 5201 || fail "iperf3 server not back"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -R -J > "$WORK/down.json" || fail "iperf3 download"
 echo "- upload: $(mbps "$WORK/up.json") Mbit/s, download: $(mbps "$WORK/down.json") Mbit/s" >> "$REPORT"
 
@@ -146,6 +151,7 @@ PY
 echo "- connection to 172.16.0.1:80 (denied at the PoP): $(cat "$WORK/policy.log")" >> "$REPORT"
 
 # 3. A download across the cut of link A: the connection survives.
+listening ti tcp 5201 || fail "iperf3 server not back"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 6 -i 1 -R -J > "$WORK/cut.json" &
 IPERF=$!
 sleep 2
