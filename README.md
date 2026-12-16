@@ -71,6 +71,7 @@ should use every link at once.
 | `tresse-io` | Sockets bound to interfaces, TUN, the event loop driving the relay engine |
 | `tresse-proxy` | Split TCP proxy and UDP relay |
 | `tresse-usertcp` | User-space TCP termination (smoltcp), for platforms without TPROXY |
+| `tresse-ffi` | C interface to the client tunnel, for the iOS and Android shells (ADR 0022) |
 | `tresse-client` | Linux client daemon and `tresse-ctl` |
 | `tresse-pop` | PoP daemon |
 | `tresse-bench` | Test bench: scenarios, probes, micro-benchmarks |
