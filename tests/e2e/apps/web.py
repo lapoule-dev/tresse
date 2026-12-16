@@ -6,7 +6,7 @@ and the SHA-256 of the body.
 
 Usage: web.py <port> [cert.pem key.pem]
 """
-import hashlib, http.server, socket, ssl, sys
+import hashlib, http.server, socket, socketserver, ssl, sys
 
 PATTERN = bytes(i % 251 for i in range(251 * 64))
 
@@ -50,7 +50,12 @@ class Server(http.server.ThreadingHTTPServer):
     def server_bind(self):
         if self.address_family == socket.AF_INET6:
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
+        # Not HTTPServer.server_bind: it looks up the host's name between
+        # bind and listen. In this namespace the resolver's address is
+        # answered by dns.py from another address, so the lookup waits 10 s
+        # for nothing, and only when dns.py happened to start first.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "tresse.test", self.server_address[1]
 
 
 try:

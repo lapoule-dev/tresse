@@ -112,7 +112,8 @@ listen = ["0.0.0.0:7071"$LISTEN6]
 [udp]
 TOML
 
-export RUST_LOG="${RUST_LOG:-info}"
+# The proxy at debug level says why a connection was reset, and at which end.
+export RUST_LOG="${RUST_LOG:-info,tresse_proxy=debug}"
 ip netns exec tp "$BIN/tresse-pop" run -c "$WORK/pop.toml" > "$WORK/pop.log" 2>&1 &
 sleep 0.5
 ip netns exec tp "$HERE/../../scripts/pop-nat.sh" tresse0 10.77.0.0/24 vi1 $NAT6

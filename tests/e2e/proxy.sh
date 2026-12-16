@@ -15,6 +15,7 @@
 set -euo pipefail
 BIN="$(cd "$1" && pwd)"; CRYPTO="${2:-wireguard}"; CAPTURE="${3:-tproxy}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/wait.sh"
 WORK="$(mktemp -d)"; NS="tc tp ti"
 REPORT="$WORK/report.md"
 
@@ -28,7 +29,8 @@ cleanup() {
 trap cleanup EXIT
 fail() {
   echo "FAIL: $*"
-  for f in "$WORK"/*.log; do echo "== $f"; tail -40 "$f"; done; exit 1; }
+  for f in "$WORK"/*.log; do echo "== $f"; tail -40 "$f"; done
+  for f in "$WORK"/*.json; do [ -e "$f" ] && { echo "== $f"; grep -m3 -i "error" "$f"; }; done; exit 1; }
 
 for n in $NS; do ip netns add "$n"; ip -n "$n" link set lo up; done
 link() { # ns1 if1 addr1 ns2 if2 addr2
@@ -101,10 +103,11 @@ capture = "$CAPTURE"
 listen = ["0.0.0.0:7071"]
 TOML
 
-export RUST_LOG="${RUST_LOG:-info}"
+# The proxy at debug level says why a connection was reset, and at which end.
+export RUST_LOG="${RUST_LOG:-info,tresse_proxy=debug}"
 ip netns exec tp "$BIN/tresse-pop" run -c "$WORK/pop.toml" > "$WORK/pop.log" 2>&1 &
 sleep 0.5
-ip netns exec ti iperf3 -s -D --logfile "$WORK/iperf-server.log"
+ip netns exec ti iperf3 -s -D --forceflush --logfile "$WORK/iperf-server.log"
 ip netns exec tc "$BIN/tresse-client" run -c "$WORK/client.toml" > "$WORK/client.log" 2>&1 &
 if [ "$CAPTURE" = tproxy ]; then ip netns exec tc "$HERE/../../scripts/client-tproxy.sh" 7071 all; fi
 
@@ -125,8 +128,11 @@ sleep 0.3
 
 mbps() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(round(d['end']['sum_received']['bits_per_second']/1e6,1))" "$1"; }
 
-# 1. Upload and download through the proxy.
+# 1. Upload and download through the proxy. Each client waits until the
+#    iperf3 server has finished with the previous one (see wait.sh).
+iperf_ready "$WORK/iperf-server.log" 1 || fail "iperf3 server not up"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -J > "$WORK/up.json" || fail "iperf3 upload"
+iperf_ready "$WORK/iperf-server.log" 2 || fail "iperf3 server not back"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 3 -R -J > "$WORK/down.json" || fail "iperf3 download"
 echo "- upload: $(mbps "$WORK/up.json") Mbit/s, download: $(mbps "$WORK/down.json") Mbit/s" >> "$REPORT"
 
@@ -146,6 +152,7 @@ PY
 echo "- connection to 172.16.0.1:80 (denied at the PoP): $(cat "$WORK/policy.log")" >> "$REPORT"
 
 # 3. A download across the cut of link A: the connection survives.
+iperf_ready "$WORK/iperf-server.log" 3 || fail "iperf3 server not back"
 ip netns exec tc iperf3 -c 192.0.2.2 -t 6 -i 1 -R -J > "$WORK/cut.json" &
 IPERF=$!
 sleep 2
