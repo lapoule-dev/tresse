@@ -102,6 +102,10 @@ pub mod kind {
     /// `b`: the peer's clock minus ours, µs, modulo 2^32. `c`: how much
     /// faster the peer's clock runs, parts per billion (signed).
     pub const CLOCK: u8 = 10;
+    /// The largest datagram a path is given changed (ADR 0032). `a`: the
+    /// new limit, bytes. `b`: times the path was sent back to the base
+    /// size. `c`: the limit before.
+    pub const PATH_MTU: u8 = 11;
     /// The host was paused. `b`: for how long, µs.
     pub const HOST_PAUSE: u8 = 15;
 

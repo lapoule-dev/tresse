@@ -129,6 +129,18 @@ pub fn format_metrics(session_id: u32, s: &Stats) -> String {
         per_path(&|p| (u64::from(p.pacing_kbps) * 1000).to_string()),
     );
     family(
+        "path_mtu_bytes",
+        "gauge",
+        "Largest datagram the path is given.",
+        per_path(&|p| p.mtu.to_string()),
+    );
+    family(
+        "path_mtu_black_holes_total",
+        "counter",
+        "Times the path was sent back to the base datagram size.",
+        per_path(&|p| p.mtu_black_holes.to_string()),
+    );
+    family(
         "path_in_flight_bytes",
         "gauge",
         "Bytes sent and not yet acknowledged or lost.",
@@ -161,6 +173,16 @@ pub fn format_metrics(session_id: u32, s: &Stats) -> String {
         );
     }
     for (name, help, v) in [
+        (
+            "fragmented_payloads_total",
+            "Payloads sent in two parts because their path carries no more (ADR 0032).",
+            s.fragmented,
+        ),
+        (
+            "reassembled_payloads_total",
+            "Payloads received in two parts and put back together.",
+            s.reassembled,
+        ),
         (
             "device_rx_packets_total",
             "Packets read from the tunnel device.",

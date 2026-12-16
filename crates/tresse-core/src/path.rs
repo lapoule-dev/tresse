@@ -24,6 +24,12 @@
 use core::time::Duration;
 
 use tresse_proto::frame::PathStatus;
+
+use crate::pmtu::{Pmtu, Probe};
+
+/// Loss (Q16) from which a path counts as lossy for the search of its
+/// datagram size: 1 %.
+const LOSSY_Q16: u32 = 655;
 use tresse_proto::{Class, CompactHeader, seq};
 
 use crate::config::PathConfig;
@@ -122,6 +128,12 @@ pub enum Need {
     Challenge([u8; 8]),
     Response([u8; 8]),
     Status(PathStatus),
+    /// A datagram padded to `size`, alone, to try that size (ADR 0032).
+    MtuProbe(Probe),
+    MtuAck {
+        id: u16,
+        size: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -270,6 +282,10 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     /// The packet being processed waited in our queue during a host pause:
     /// its delay, and the feedback it carries, measure us, not the path.
     rx_backlog: bool,
+    /// The search of the largest datagram (ADR 0032), and the answer owed
+    /// to the peer's last probe.
+    pmtu: Pmtu,
+    pending_mtu_ack: Option<(u16, u16)>,
     rx_window_bytes: u64,
     rx_window_start: Instant,
     rx_rate_kbps: u32,
@@ -341,6 +357,8 @@ impl<const H: usize, const R: usize> Path<H, R> {
             owd_shift_since: None,
             resumed_at: None,
             rx_backlog: false,
+            pmtu: Pmtu::new(cfg.max_datagram),
+            pending_mtu_ack: None,
             rx_window_bytes: 0,
             rx_window_start: now,
             rx_rate_kbps: 0,
@@ -753,6 +771,19 @@ impl<const H: usize, const R: usize> Path<H, R> {
         self.record_sent(now, bytes, data, None, None)
     }
 
+    /// Like [`Path::on_sent`] for a probe of the datagram size.
+    pub fn on_sent_probe(&mut self, now: Instant, bytes: usize) -> Result<u32, PathError> {
+        let seq = self.record_sent(now, bytes, false, None, None)?;
+        // Not data and not in flight: a probe takes no room in the
+        // windows, and its fate counts neither as a loss nor as an
+        // acknowledgement. Its record only keeps the sequence whole.
+        if let Some(p) = self.sent.iter_mut().find(|p| p.seq == seq) {
+            p.fate = Fate::Suspended;
+            self.in_flight = self.in_flight.saturating_sub(u64::from(p.bytes));
+        }
+        Ok(seq)
+    }
+
     /// Like [`Path::on_sent`] for a reliable data payload: its fate will be
     /// reported as an [`Outcome`] carrying `tag`. Check
     /// [`Path::has_tag_room`] first.
@@ -1075,6 +1106,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
                 continue;
             }
             freed = freed.saturating_add(u64::from(p.bytes));
+            self.pmtu.on_fate(p.bytes as usize, lost);
             if lost {
                 lost_n += 1;
             } else {
@@ -1292,7 +1324,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
         // Control frames held back by the amplification cap wait for the
         // next datagram received, not for a deadline.
         let can_send = self.can_send(CONTROL_PACKET_BUDGET);
-        if can_send && self.pending_response.is_some() {
+        if can_send && (self.pending_response.is_some() || self.pending_mtu_ack.is_some()) {
             t = now;
         } else if can_send && self.last_rx.is_some() {
             // Statuses go only once the peer was heard.
@@ -1306,6 +1338,12 @@ impl<const H: usize, const R: usize> Path<H, R> {
             PathState::Active => {
                 let left = self.suspect_after(now).saturating_sub(self.silence(now));
                 t = t.min(now + left + tick);
+                if can_send
+                    && self.validated
+                    && let Some(at) = self.pmtu.deadline()
+                {
+                    t = t.min(at.max(now));
+                }
             }
             PathState::Suspect => t = t.min(self.suspect_since + self.cfg.standby_after + tick),
             _ => {}
@@ -1344,6 +1382,9 @@ impl<const H: usize, const R: usize> Path<H, R> {
         if let Some(data) = self.pending_response.take() {
             return Some(Need::Response(data));
         }
+        if let Some((id, size)) = self.pending_mtu_ack.take() {
+            return Some(Need::MtuAck { id, size });
+        }
         if !self.validated
             && self
                 .challenge_sent
@@ -1359,7 +1400,46 @@ impl<const H: usize, const R: usize> Path<H, R> {
             self.next_status = now + self.status_interval(now);
             return self.build_status(now).map(Need::Status);
         }
+        // The datagram size is searched on a path in service only: a
+        // suspect path loses probes for other reasons.
+        if self.validated && self.state == PathState::Active && self.pmtu.due(now) {
+            self.pmtu.start(now);
+            let lossy = self.loss_q16() >= LOSSY_Q16;
+            return self
+                .pmtu
+                .poll(now, self.mtu_timeout(), lossy)
+                .map(Need::MtuProbe);
+        }
         None
+    }
+
+    /// How long a probe's answer is waited for: a few round trips.
+    fn mtu_timeout(&self) -> Duration {
+        self.rtt
+            .srtt()
+            .saturating_mul(3)
+            .saturating_add(Duration::from_millis(50))
+            .clamp(Duration::from_millis(100), Duration::from_secs(2))
+    }
+
+    /// Largest datagram this path may be given (ADR 0032).
+    pub fn mtu(&self) -> usize {
+        self.pmtu.limit()
+    }
+
+    /// The search of this path's datagram size.
+    pub fn pmtu(&self) -> &Pmtu {
+        &self.pmtu
+    }
+
+    /// A probe arrived in a datagram of `size` bytes: answer it.
+    pub fn on_mtu_probe(&mut self, id: u16, size: usize) {
+        self.pending_mtu_ack = Some((id, u16::try_from(size).unwrap_or(u16::MAX)));
+    }
+
+    /// The peer answered a probe.
+    pub fn on_mtu_ack(&mut self, now: Instant, id: u16, size: u16) {
+        self.pmtu.on_ack(now, id, size);
     }
 
     fn build_status(&self, now: Instant) -> Option<PathStatus> {
