@@ -86,14 +86,31 @@ private final class Handle {
     }
 }
 
-/// `tresse_write_fn`: one packet from Rust to the system. `ctx` is the
-/// provider, alive until `tresse_stop` has returned.
-private func writePacket(ctx: UnsafeMutableRawPointer?, packet: UnsafePointer<UInt8>?, len: Int) {
-    guard let ctx, let packet, len > 0 else { return }
+private let inet = NSNumber(value: AF_INET)
+private let inet6 = NSNumber(value: AF_INET6)
+
+/// `tresse_write_fn`: the packets Rust has ready for the system, written
+/// in one call. `ctx` is the provider, alive until `tresse_stop` has
+/// returned. Each packet is copied once, into the `Data` the system
+/// takes: the bytes are Rust's only for the duration of the call.
+private func writePackets(
+    ctx: UnsafeMutableRawPointer?,
+    packets: UnsafePointer<UnsafePointer<UInt8>?>?,
+    lens: UnsafePointer<Int>?,
+    count: Int
+) {
+    guard let ctx, let packets, let lens, count > 0 else { return }
     let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
-    let family = packet[0] >> 4 == 6 ? AF_INET6 : AF_INET
-    provider.packetFlow.writePackets(
-        [Data(bytes: packet, count: len)], withProtocols: [NSNumber(value: family)])
+    var datas: [Data] = []
+    var families: [NSNumber] = []
+    datas.reserveCapacity(count)
+    families.reserveCapacity(count)
+    for i in 0..<count {
+        guard let packet = packets[i], lens[i] > 0 else { continue }
+        datas.append(Data(bytes: packet, count: lens[i]))
+        families.append(packet[0] >> 4 == 6 ? inet6 : inet)
+    }
+    provider.packetFlow.writePackets(datas, withProtocols: families)
 }
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
@@ -122,7 +139,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             var err = [CChar](repeating: 0, count: 256)
             let ctx = Unmanaged.passUnretained(self).toOpaque()
-            guard let tunnel = tresse_start(config, writePacket, ctx, &err, err.count) else {
+            guard let tunnel = tresse_start(config, writePackets, ctx, &err, err.count) else {
                 completionHandler(failure(String(cString: err)))
                 return
             }
