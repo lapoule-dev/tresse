@@ -34,6 +34,19 @@ struct MenuView: View {
                 Text(error).foregroundStyle(.red).font(.caption)
             }
             if daemon.running {
+                ForEach(daemon.links) { link in
+                    Toggle(isOn: Binding(
+                        get: { link.on },
+                        set: { daemon.setLink(link.name, on: $0) }
+                    )) {
+                        HStack {
+                            Text(link.name)
+                            if link.path != "-" {
+                                Text("path \(link.path)").foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
                 ScrollView {
                     Text(daemon.status).font(.system(.caption, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)

@@ -4,6 +4,13 @@
 
 import Foundation
 
+struct Link: Identifiable, Equatable {
+    let name: String
+    let on: Bool
+    let path: String
+    var id: String { name }
+}
+
 @MainActor
 final class DaemonController: ObservableObject {
     static let systemConfig = "/usr/local/etc/tresse/client.toml"
@@ -15,6 +22,8 @@ final class DaemonController: ObservableObject {
     @Published var running = false
     @Published var busy = false
     @Published var status = ""
+    /// The uplinks tresse knows, from `tresse-ctl paths`: name, switched on, path id.
+    @Published var links: [Link] = []
     @Published var error: String?
 
     private let userConfig: URL
@@ -36,6 +45,22 @@ final class DaemonController: ObservableObject {
         let out = Self.run("/usr/local/bin/tresse-ctl", ["-s", Self.socket, "status"])
         running = out.code == 0 && !out.text.isEmpty
         status = running ? out.text : ""
+        links = running
+            ? Self.run("/usr/local/bin/tresse-ctl", ["-s", Self.socket, "paths"]).text
+                .split(separator: "\n")
+                .compactMap { line -> Link? in
+                    let f = line.split(separator: " ")
+                    guard f.count == 3 else { return nil }
+                    return Link(name: String(f[0]), on: f[1] == "on", path: String(f[2]))
+                }
+            : []
+    }
+
+    /// Pool or release one uplink; the daemon applies it within a second and
+    /// remembers it, also when the uplink is unplugged and plugged again.
+    func setLink(_ name: String, on: Bool) {
+        _ = Self.run("/usr/local/bin/tresse-ctl", ["-s", Self.socket, on ? "enable" : "disable", name])
+        refresh()
     }
 
     func start() {
