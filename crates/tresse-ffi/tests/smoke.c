@@ -8,10 +8,12 @@
 
 #include "tresse.h"
 
-static void on_write(void *ctx, const uint8_t *packet, size_t len) {
+static void on_write(void *ctx, const uint8_t *const *packets,
+                     const size_t *lens, size_t count) {
     (void)ctx;
-    (void)packet;
-    (void)len;
+    (void)packets;
+    (void)lens;
+    (void)count;
 }
 
 int main(void) {

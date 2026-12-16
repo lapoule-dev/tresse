@@ -51,16 +51,27 @@ const LOOPBACK: &str = if cfg!(target_vendor = "apple") {
 type Written = Mutex<Vec<Vec<u8>>>;
 
 /// The shell's write callback: `ctx` is a `Written`.
-unsafe extern "C" fn on_write(ctx: *mut c_void, packet: *const u8, len: usize) {
+unsafe extern "C" fn on_write(
+    ctx: *mut c_void,
+    packets: *const *const u8,
+    lens: *const usize,
+    count: usize,
+) {
+    assert!((1..=64).contains(&count));
     // SAFETY: the test passes a `Written` that outlives the tunnel, and
-    // tresse passes a packet valid for the call.
-    let (out, bytes) = unsafe {
+    // tresse passes `count` packets valid for the call.
+    let (out, packets, lens) = unsafe {
         (
             &*ctx.cast::<Written>(),
-            std::slice::from_raw_parts(packet, len),
+            std::slice::from_raw_parts(packets, count),
+            std::slice::from_raw_parts(lens, count),
         )
     };
-    out.lock().unwrap().push(bytes.to_vec());
+    for (p, len) in packets.iter().zip(lens) {
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(*p, *len) };
+        out.lock().unwrap().push(bytes.to_vec());
+    }
 }
 
 struct Shell(*mut TresseTunnel);
@@ -283,7 +294,7 @@ pop = "{addr}"
 
 #[test]
 fn an_invalid_configuration_is_refused_with_its_reason() {
-    unsafe extern "C" fn nowhere(_: *mut c_void, _: *const u8, _: usize) {}
+    unsafe extern "C" fn nowhere(_: *mut c_void, _: *const *const u8, _: *const usize, _: usize) {}
     let config = CString::new("private_key = 3").unwrap();
     let mut err = [0 as c_char; 64];
     // SAFETY: valid strings and buffers.
