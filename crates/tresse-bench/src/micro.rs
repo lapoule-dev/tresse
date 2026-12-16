@@ -20,7 +20,9 @@ use tresse_core::{
     Deliver, Delivery, Instant, PathConfig, PathMeta, PathState, Role, Session, SessionConfig,
     SessionKeys, Transmit,
 };
-use tresse_crypto::{CryptoModule, NullModule, Opened, Sealed, StaticKeypair, WgEmbedded};
+use tresse_crypto::{
+    CryptoModule, NullModule, Opened, Sealed, StaticKeypair, StreamCipher, StreamKeys, WgEmbedded,
+};
 use tresse_proto::mac::MacKey;
 use tresse_proto::{Class, PayloadType};
 
@@ -331,19 +333,41 @@ fn wg_crypto(budget: StdDuration, bytes: usize) -> Option<(u64, StdDuration)> {
     }))
 }
 
+/// The streams' and relayed datagrams' AEAD (ADR 0010): seal on one side,
+/// open on the other.
+fn stream_crypto(budget: StdDuration, bytes: usize) -> (u64, StdDuration) {
+    let mut a = StreamCipher::new(&StreamKeys {
+        seal: [1; 32],
+        open: [2; 32],
+    });
+    let b = StreamCipher::new(&StreamKeys {
+        seal: [2; 32],
+        open: [1; 32],
+    });
+    let pkt = tcp_packet(bytes);
+    let (mut x, mut y) = (vec![0u8; 2048], vec![0u8; 2048]);
+    timed(budget, 1, || {
+        if let Ok(n) = a.seal_datagram(black_box(&pkt), &mut x) {
+            let _ = black_box(b.open_datagram(PayloadType::DATAGRAM, &x[..n], &mut y));
+        }
+    })
+}
+
 /// Every case, or those whose name contains `only`.
 pub fn run(budget_ms: u64, only: Option<&str>) -> Vec<CaseResult> {
     let budget = StdDuration::from_millis(budget_ms);
     let want = |n: &str| only.is_none_or(|o| n.contains(o));
     let mut out = Vec::new();
     let no_stripe = SessionConfig::default();
-    let cases: [(&str, usize); 6] = [
+    let cases: [(&str, usize); 8] = [
         ("core/bulk-1400-1path", 1400),
         ("core/bulk-1400-2paths", 1400),
         ("core/rt-160-dup", 160),
         ("adapt/classify-1400", 1400),
         ("crypto/null-1400", 1400),
         ("crypto/wireguard-1400", 1400),
+        ("crypto/stream-1400", 1400),
+        ("crypto/stream-160", 160),
     ];
     for (name, bytes) in cases {
         if !want(name) {
@@ -356,6 +380,7 @@ pub fn run(budget_ms: u64, only: Option<&str>) -> Vec<CaseResult> {
             "adapt/classify-1400" => Some(classify(budget, bytes)),
             "crypto/null-1400" => Some(null_crypto(budget, bytes)),
             "crypto/wireguard-1400" => wg_crypto(budget, bytes),
+            "crypto/stream-1400" | "crypto/stream-160" => Some(stream_crypto(budget, bytes)),
             _ => None,
         };
         if let Some((packets, took)) = r {

@@ -29,6 +29,10 @@ jobs:
           for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
             cargo build --release --target "$target" --workspace
           done
+      # Cost per packet on Apple silicon, the phones' architecture: the
+      # core, the classifier and the ciphers (ADR 0030).
+      - name: Micro-benchmark on the macOS host
+        run: cargo run --release -p tresse-bench -- micro --budget-ms 500 | tee -a "$GITHUB_STEP_SUMMARY"
       # The C interface (ADR 0022): linked from C on the host, then
       # packaged for the app.
       - name: C interface on the host
