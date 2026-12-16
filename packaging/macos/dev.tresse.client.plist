@@ -14,6 +14,11 @@
     <!-- Started and stopped by the menu bar app; not at boot. -->
     <key>RunAtLoad</key>
     <false/>
+    <!-- A packet pump with a latency budget, not a background job: without
+         this, launchd may run it on the efficiency cores and throttle its
+         timers. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardErrorPath</key>
     <string>/var/log/tresse-client.log</string>
     <key>StandardOutPath</key>
