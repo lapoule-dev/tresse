@@ -75,6 +75,9 @@ pub struct SessionConfig {
     /// the host was paused (descheduled, loaded): what queued meanwhile is
     /// not a measure of the paths (see `Path::on_host_resume`).
     pub host_late: Duration,
+    /// ECF waits for the fastest path only while the oldest striped
+    /// payload of the caller's queue is younger than this (ADR 0026).
+    pub ecf_patience: Duration,
     /// After a silence of every path at once (most likely the peer, paused,
     /// not every link), the paths still suspect when the first one comes
     /// back are given this long to come back too before what they carried
@@ -100,6 +103,7 @@ impl Default for SessionConfig {
             compact_max_payload: 256,
             default_rate_kbps: 10_000,
             host_late: Duration::from_millis(10),
+            ecf_patience: Duration::from_millis(10),
             regroup: Duration::from_millis(10),
             reinject_max_age: Duration::from_millis(250),
             backup_probe_bytes: 64 * 1024,
@@ -331,6 +335,7 @@ pub struct Session<
     stripe_backlog: u64,
     /// ECF's hysteresis: the last decision was to wait for the fast path.
     ecf_waiting: bool,
+    stripe_waited: Duration,
     /// What the session decided and measured, for whoever asks (ADR 0025).
     trace: Trace<TRACE_RECORDS>,
     /// Latest periodic samples and latest refusal recorded.
@@ -383,6 +388,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             has_backup: false,
             stripe_backlog: 0,
             ecf_waiting: false,
+            stripe_waited: Duration::ZERO,
             trace: Trace::default(),
             trace_sampled: None,
             trace_refused: None,
@@ -1003,7 +1009,12 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .min_by_key(|s| s.path.rtt().srtt())
             .map(|s| &s.path)?;
         let s = self.path(slow)?;
-        if fast.id() == slow {
+        // ECF weighs a backlog that the fast path will finish. A flow
+        // that offers more than the fast path carries has no such end:
+        // what waits only grows older, until the ingress queue drops it.
+        // A payload that has waited `ecf_patience` shows the fast path is
+        // not keeping up: take the path that is free.
+        if fast.id() == slow || self.stripe_waited >= self.cfg.ecf_patience {
             self.ecf_waiting = false;
             return Some(slow);
         }
@@ -1072,6 +1083,12 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// that queue, and to zero when it is empty.
     pub fn set_stripe_backlog(&mut self, bytes: u64) {
         self.stripe_backlog = bytes;
+    }
+
+    /// How long the oldest striped payload has waited in the caller's
+    /// ingress queue (see `SessionConfig::ecf_patience`).
+    pub fn set_stripe_waited(&mut self, waited: Duration) {
+        self.stripe_waited = waited;
     }
 
     /// Whether a striped payload of `len` bytes would be sent now. If not,

@@ -128,6 +128,16 @@ impl FqCodel {
         self.bytes
     }
 
+    /// How long the oldest frame has waited.
+    pub fn oldest(&self, now: Instant) -> Duration {
+        self.queues
+            .iter()
+            .filter_map(|q| q.items.front())
+            .map(|i| now.saturating_since(i.at))
+            .max()
+            .unwrap_or_default()
+    }
+
     pub fn stats(&self) -> FqCodelStats {
         self.stats
     }
