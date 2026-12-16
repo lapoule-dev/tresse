@@ -51,6 +51,12 @@ int main(void) {
         fprintf(stderr, "status: %s\n", status);
         return 5;
     }
+    uint8_t records[64];
+    uint64_t lost = 0;
+    tresse_trace(t, 0xFFFFFFFFu);
+    if (tresse_trace_drain(t, records, sizeof records, &lost) % 16 != 0) {
+        return 7;
+    }
     tresse_stop(t);
     printf("tresse %s: C interface ok\n", tresse_version());
     return 0;
