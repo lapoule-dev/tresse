@@ -1,0 +1,14 @@
+# /usr/local/etc/tresse/client.toml, written by the menu bar app.
+# No [[path]]: every physical uplink that reaches the PoP (Wi-Fi, Ethernet,
+# a phone tethered over USB-C) is pooled as it appears, and released as it
+# goes. Switch one off from the menu; the choice is remembered.
+private_key = "…"          # tresse-client keygen
+pop_public_key = "…"       # tresse-pop pubkey, on the PoP
+pop = "203.0.113.10:51820"
+crypto = "wireguard"
+control = "/var/run/tresse-client.sock"
+routes = ["0.0.0.0/1", "128.0.0.0/1"]
+
+[tun]
+address = "10.77.0.2"
+prefix = 24
