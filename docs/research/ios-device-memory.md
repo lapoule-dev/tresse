@@ -1,7 +1,9 @@
 # iOS on a device: memory budget and behaviour
 
-Date: 2026-12-16. Status: **framing**, nothing run. Spike S1 of the roadmap (on-device check) is
-still open; the iOS tunnel PR is a draft and the iOS workflow is red on main.
+Date: 2026-12-16. Status: **framing**, nothing run on a device. Spike S1 of the roadmap (on-device
+check) is still open. The iOS tunnel is on main and the iOS workflow is green there (0.1.0). One
+figure exists, measured on Linux through the FFI (ADR 0031): 2.4 MiB idle and 2.8 MiB under a
+flood with the PoP gone, with no TCP connection open, so without the user-space TCP stack's buffers.
 
 ## Question
 
