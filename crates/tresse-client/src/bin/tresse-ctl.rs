@@ -11,7 +11,7 @@ struct Cli {
     /// Control socket of the client.
     #[arg(short, long, default_value = "/run/tresse/client.sock")]
     socket: PathBuf,
-    /// Command: status.
+    /// Command: status, or metrics (Prometheus text format).
     #[arg(default_value = "status")]
     command: String,
 }

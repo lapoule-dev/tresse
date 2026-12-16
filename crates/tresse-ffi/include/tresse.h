@@ -81,10 +81,30 @@ size_t tresse_config_json(const char *config_toml, char *buf, size_t cap);
  *
  * {"state":"connecting|up|failed","session":"0000abcd","error":"...",
  *  "paths":[{"id":0,"state":"Active","srtt_us":21000,"loss_pct":0,
- *            "acked":10,"lost":0,"bandwidth_kbps":4000}],
+ *            "acked":10,"lost":0,"bandwidth_kbps":4000,"pacing_kbps":4000,
+ *            "rttvar_us":900,"queue_us":0,"in_flight":0,
+ *            "stripe_window":60000}],
  *  "device_rx":0,"device_tx":0,"udp_rx":0,"udp_tx":0,"dropped":0}
  */
 size_t tresse_status(tresse_tunnel *t, char *buf, size_t cap);
+
+/*
+ * Record what the session decides and measures (docs/adr/0025-trace.md):
+ * `mask` has bit k set for record kind k; 0xFFFFFFFF records everything,
+ * 0 stops. Kept across reconnections. Off by default.
+ */
+void tresse_trace(tresse_tunnel *t, uint32_t mask);
+
+/*
+ * Take the trace records kept since the last call, oldest first: 16 bytes
+ * each, little-endian (t_us u32, kind u8, path u8, a u16, b u32, c u32).
+ * Returns the bytes written to `buf`, a multiple of 16. `*lost` (if not
+ * NULL) receives the records lost so far: overwritten before a call, or
+ * not fitting in `cap`. tresse keeps up to 4096 records (65536 bytes)
+ * between two calls. The records hold no user data; written to a file as
+ * they come, they are what tools/wireshark/tresse.lua decodes.
+ */
+size_t tresse_trace_drain(tresse_tunnel *t, uint8_t *buf, size_t cap, uint64_t *lost);
 
 /* Stop the tunnel and free it. `t` must not be used afterwards. */
 void tresse_stop(tresse_tunnel *t);

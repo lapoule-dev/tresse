@@ -21,6 +21,7 @@
 //! on it (PoP: the device behind NAT). A replayed or forged datagram is
 //! rejected by the session before any address changes.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
 use tresse_adapt::Policy;
+use tresse_core::trace::Record;
 use tresse_core::{
     Instant, PathConfig, PathMeta, PathState, Role, SessionConfig, SessionError, SessionKeys,
 };
@@ -111,6 +113,10 @@ pub struct PathInfo {
     /// fill (ADR 0021), bytes.
     pub bandwidth_kbps: u32,
     pub stripe_window: u64,
+    /// RTT variance; the standing queue towards the peer, µs; the pace.
+    pub rttvar: Duration,
+    pub queue_delay_us: i64,
+    pub pacing_kbps: u32,
     pub remote: Option<SocketAddr>,
 }
 
@@ -179,6 +185,12 @@ pub enum Command {
     /// reused in this session: the peer keeps the old replay window.
     RemovePath(u8),
     Stats(oneshot::Sender<Stats>),
+    /// Record the trace kinds of this mask (`tresse_core::trace::kind`);
+    /// 0 stops and drops what was kept.
+    Trace(u32),
+    /// Take the trace records kept so far, and how many were lost for
+    /// not being taken in time.
+    TakeTrace(oneshot::Sender<(Vec<Record>, u64)>),
     /// Open a stream towards `dst` (needs [`Driver::with_streams`]).
     OpenStream {
         dst: tresse_stream::Addr,
@@ -279,6 +291,22 @@ impl DriverHandle {
         self.ask(Command::Stats).await
     }
 
+    /// Record the trace kinds of `mask` (`tresse_core::trace::kind`): the
+    /// driver keeps the latest [`TRACE_KEEP`] records until
+    /// [`DriverHandle::take_trace`]. 0 stops.
+    pub async fn trace(&self, mask: u32) -> io::Result<()> {
+        self.tx
+            .send(Command::Trace(mask))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// The trace records kept since the last call, oldest first, and how
+    /// many were lost since the trace was turned on.
+    pub async fn take_trace(&self) -> io::Result<(Vec<Record>, u64)> {
+        self.ask(Command::TakeTrace).await
+    }
+
     /// Open a stream towards `dst`. Its first bytes leave with the open:
     /// no round trip (ADR 0009).
     pub async fn open_stream(&self, dst: tresse_stream::Addr) -> io::Result<(StreamTx, StreamRx)> {
@@ -298,9 +326,16 @@ pub struct Inbound {
     data: Vec<u8>,
 }
 
+/// Trace records the driver keeps between two calls of
+/// [`DriverHandle::take_trace`] (64 KiB): about 30 s of three loaded paths.
+pub const TRACE_KEEP: usize = 4096;
+
 /// One session's event loop.
 pub struct Driver<D: PacketDevice, C: CryptoModule> {
     engine: Engine<C>,
+    /// Trace records not yet taken, and those dropped to make room.
+    trace: VecDeque<Record>,
+    trace_dropped: u64,
     device: Arc<D>,
     /// Sockets by index; a released index is reused.
     sockets: Vec<Option<SocketSlot>>,
@@ -455,6 +490,8 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             done: Vec::with_capacity(TRANSMIT_ITEMS),
             stats: Stats::default(),
             streams: None,
+            trace: VecDeque::new(),
+            trace_dropped: 0,
             app_tx,
             app_rx,
             wake: Arc::new(Notify::new()),
@@ -636,6 +673,13 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
     /// kernel segments them (UDP GSO): equal sizes, the last one may be
     /// shorter. Order is kept per remote, which is all a path sees.
     fn flush_outbox(&mut self) {
+        while let Some(r) = self.engine.poll_trace() {
+            if self.trace.len() == TRACE_KEEP {
+                self.trace.pop_front();
+                self.trace_dropped += 1;
+            }
+            self.trace.push_back(r);
+        }
         let out = self.engine.transmits();
         let n = out.len();
         self.done.clear();
@@ -792,6 +836,9 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
                 in_flight: p.bytes_in_flight(),
                 bandwidth_kbps: p.bandwidth_kbps(),
                 stripe_window: p.stripe_window(),
+                rttvar: p.rtt().rttvar(),
+                queue_delay_us: p.queue_delay_us(),
+                pacing_kbps: p.pacing_rate_kbps(),
                 remote: self
                     .bindings
                     .get(usize::from(p.id()))
@@ -843,6 +890,16 @@ impl<D: PacketDevice, C: CryptoModule + Send + 'static> Driver<D, C> {
             }
             Command::Stats(reply) => {
                 let _ = reply.send(self.snapshot());
+            }
+            Command::Trace(mask) => {
+                self.engine.set_trace_mask(mask);
+                if mask == 0 {
+                    self.trace = VecDeque::new();
+                }
+            }
+            Command::TakeTrace(reply) => {
+                let lost = self.trace_dropped + self.engine.trace_overwritten();
+                let _ = reply.send((self.trace.drain(..).collect(), lost));
             }
             Command::OpenStream { dst, reply } => {
                 let r = match self.streams.as_mut() {
