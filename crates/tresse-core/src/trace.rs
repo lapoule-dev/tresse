@@ -97,6 +97,11 @@ pub mod kind {
     /// (ECF; at most one record a millisecond). `a`: the fast path. `b`: backlog, bytes. `c`: difference of
     /// smoothed RTT, µs.
     pub const ECF_WAIT: u8 = 9;
+    /// A period of the peer clock filter closed (every 10 s; ADR 0029).
+    /// `path`: the path of the last exchange. `a`: 1 when `c` is known.
+    /// `b`: the peer's clock minus ours, µs, modulo 2^32. `c`: how much
+    /// faster the peer's clock runs, parts per billion (signed).
+    pub const CLOCK: u8 = 10;
     /// The host was paused. `b`: for how long, µs.
     pub const HOST_PAUSE: u8 = 15;
 

@@ -184,6 +184,7 @@ inventing them. What each source gave, and where it lives
 | RFC 7661 (Fairhurst et al.) | Keep a validated window through application-limited periods | `tresse-core::path` |
 | LEDBAT, RFC 6817 (Shalunov et al.), and LEDBAT++ (draft-irtf-iccrg-ledbat-plus-plus) | A delay floor with a bounded memory, because clocks drift and routes change (base delay history) | `tresse-core::path` (ADR 0023) |
 | Copa (Arun, Balakrishnan, NSDI 2018) | A 10 s window for the delay floor (its minimum RTT window). Its rate law is not used | `tresse-core::path` (ADR 0023) |
+| NTP, RFC 5905 (Mills et al.), and Moon, Skelly, Towsley, "Estimation and removal of clock skew from network delay measurements" (INFOCOM 1999) | The peer's clock offset and skew from the four timestamps the packets already carry; the shortest round trip of each period (clock filter). Measured, not corrected | `tresse-core::clock` (ADR 0029) |
 | Sprout (Winstein et al., NSDI 2013) | Read for its forecast of deliverable bytes; not implemented | research sheet |
 | cake-autorate | Rate tracking on variable links (LTE, Starlink) from delay deltas; reference for the satellite scenario to come | research sheet |
 | Tanveer et al. 2023, Mohan et al. WWW 2024 | Starlink reconfigures every 15 s: delay steps that are not congestion | research sheet |
