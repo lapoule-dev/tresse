@@ -13,3 +13,5 @@ One sheet per experiment or open question (BRIEF section 14): hypothesis, method
 - `bench-statistics-baselines.md`: N runs with IQR, real traces, real baselines.
 - `ios-device-memory.md`: worst-case memory sum, bound sockets, sleep, on a device.
 - `tcp-proxy-single-link.md`: the proxy's value after outages on a single link.
+- `predictable-path-events.md`: a generic learner of periodic, state, place and time-of-day path
+  events; Starlink and cellular as first case.
