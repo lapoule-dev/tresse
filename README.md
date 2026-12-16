@@ -177,7 +177,7 @@ inventing them. What each source gave, and where it lives
 | RFC 3550 (RTP) | Interarrival jitter estimator, behind the adaptive delay threshold | `tresse-core::path` |
 | CoDel, RFC 8289 (Nichols, Jacobson) | Judge a queue by its minimum sojourn time over an interval, not its length; drop spacing by `interval/sqrt(count)` | `tresse-relay::fq_codel` |
 | FQ-CoDel, RFC 8290 (Høiland-Jørgensen et al.) | Per-flow queues, deficit round robin, priority to sparse flows, overflow drops from the fattest flow | `tresse-relay::fq_codel` |
-| ECF, Lim, Nahum, Towsley, Gibbens, CoNEXT 2017 | With a backlog, skip the slow path when waiting for the fast one finishes sooner; hysteresis β = 1/4, margin from RTT variance | `tresse-core::session` (`ecf`) |
+| ECF, Lim, Nahum, Towsley, Gibbens, CoNEXT 2017 | With a backlog, skip the slow path when waiting for the fast one finishes sooner; hysteresis β = 1/4, margin from RTT variance. The wait is bounded by the age of the oldest queued payload: a stream that exceeds the fast path is not a backlog that ends (ADR 0026) | `tresse-core::session` (`ecf`) |
 | BLEST, Ferlin, Alay, Mehani, Boreli, IFIP Networking 2016 | Estimate head-of-line blocking before using a slow path. Read, not implemented: its correction factor needs a receiver signal tresse does not carry; ECF makes the same choice from sender state | ADR 0021 |
 | RFC 7661 (Fairhurst et al.) | Keep a validated window through application-limited periods | `tresse-core::path` |
 | LEDBAT, RFC 6817 (Shalunov et al.), and LEDBAT++ (draft-irtf-iccrg-ledbat-plus-plus) | A delay floor with a bounded memory, because clocks drift and routes change (base delay history) | `tresse-core::path` (ADR 0023) |
