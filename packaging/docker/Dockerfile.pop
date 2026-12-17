@@ -7,12 +7,12 @@
 #     --sysctl net.ipv4.ip_forward=1 \
 #     -p 51820:51820/udp \
 #     -v /etc/tresse/pop.toml:/etc/tresse/pop.toml:ro tresse-pop
-FROM rust:1-bookworm AS build
+FROM mirror.gcr.io/library/rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p tresse-pop
 
-FROM debian:bookworm-slim
+FROM mirror.gcr.io/library/debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends nftables iproute2 procps \
     && rm -rf /var/lib/apt/lists/*
