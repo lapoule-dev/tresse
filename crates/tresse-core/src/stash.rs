@@ -18,9 +18,12 @@ pub struct Meta {
     pub flow_label: u16,
     pub payload_type: PayloadType,
     pub global_seq: u32,
+    /// When it was first sent, on the wire clock (`Instant::wire_us`): a
+    /// payload sent again keeps its age.
+    pub sent_us: u32,
 }
 
-const ENTRY_HEADER: usize = 10;
+const ENTRY_HEADER: usize = 14;
 
 /// Storage for a [`Stash`].
 pub trait StashBuf: AsRef<[u8]> + AsMut<[u8]> {}
@@ -70,6 +73,7 @@ impl<S: StashBuf> Stash<S> {
         let l = (payload.len() as u16).to_le_bytes();
         let f = meta.flow_label.to_le_bytes();
         let g = meta.global_seq.to_le_bytes();
+        let t = meta.sent_us.to_le_bytes();
         let head: [u8; ENTRY_HEADER] = [
             l[0],
             l[1],
@@ -81,6 +85,10 @@ impl<S: StashBuf> Stash<S> {
             g[1],
             g[2],
             g[3],
+            t[0],
+            t[1],
+            t[2],
+            t[3],
         ];
         let entry = self.buf.as_mut().get_mut(off..off + total)?;
         let (h, body) = entry.split_at_mut(ENTRY_HEADER);
@@ -117,6 +125,12 @@ impl<S: StashBuf> Stash<S> {
                 *head.get(8)?,
                 *head.get(9)?,
             ]),
+            sent_us: u32::from_le_bytes([
+                *head.get(10)?,
+                *head.get(11)?,
+                *head.get(12)?,
+                *head.get(13)?,
+            ]),
         };
         let body = buf.get(off + ENTRY_HEADER..off + ENTRY_HEADER + len)?;
         Some((meta, body))
@@ -133,6 +147,7 @@ mod tests {
             flow_label: 7,
             payload_type: PayloadType(1),
             global_seq: n,
+            sent_us: n.wrapping_mul(1000),
         }
     }
 

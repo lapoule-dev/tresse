@@ -472,3 +472,31 @@ fn a_host_pause_costs_nothing() {
         );
     }
 }
+
+/// A download that takes all it can get leaves its room to a video on the
+/// same paths: its window is the smaller one (ADR 0034).
+#[test]
+fn a_download_leaves_room_to_a_video() {
+    let mut w = World::new(
+        vec![capped(15, 8_000, 1), capped(25, 4_000, 2)],
+        PathConfig::default(),
+    );
+    let mut s = Sender::new();
+    w.run(Duration::from_secs(2), |w, _| s.pump(w, None));
+    let (mut offered, mut refused) = (0u32, 0u32);
+    let before = s.next;
+    w.run(Duration::from_secs(5), |w, i| {
+        // 2 Mbit/s of video, before the download takes its turn.
+        if i % 4 == 0 {
+            offered += 1;
+            refused += u32::from(w.try_client_send(Class::Stripe, 5, 1000).is_err());
+        }
+        s.pump(w, None);
+    });
+    let download = u64::from(s.next - before) * 1200 * 8 / 5_000;
+    println!("video: {refused} of {offered} refused; download {download} kbit/s");
+    // 94 of 1250 measured, 1011 when the download had the wider window. The
+    // relay holds what is refused and offers it again.
+    assert!(refused * 10 <= offered, "{refused} of {offered} refused");
+    assert!(download > 6_000, "the download got {download} kbit/s");
+}
