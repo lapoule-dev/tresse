@@ -110,9 +110,9 @@ pub struct SessionConfig {
     /// back are given this long to come back too before what they carried
     /// is given back (see `Path::give_back`).
     pub regroup: Duration,
-    /// Unreliable payloads sent longer ago than this are not reinjected
-    /// when their path fails: the sender's transport has retransmitted
-    /// them, or given up (ADR 0013).
+    /// Unreliable payloads first sent longer ago than this are not sent
+    /// again when their path fails or loses them: the sender's transport
+    /// has retransmitted them, or given up (ADR 0013, 0034).
     pub reinject_max_age: Duration,
     /// Bytes of data a backup path may carry per minute as probes and
     /// shadow copies while an available path is in service (ADR 0015), so
@@ -1182,7 +1182,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             // idle would keep a stale loss estimate forever. Paths back in
             // service carry a small probe of real data, so they are
             // re-evaluated at once, whatever the others do.
-            let room = (usable(s) && s.path.has_room(bytes) && s.path.pacing_ready(now))
+            let room = (usable(s) && s.path.has_tagged_room(bytes) && s.path.pacing_ready(now))
                 || (s.path.can_probe(bytes) && self.may_probe(now, s, bytes))
                 || (!any_usable && s.path.can_rescue(bytes));
             // Whole: a reliable payload is not cut in two (ADR 0032).
@@ -1215,7 +1215,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             .flatten()
             .filter(|s| s.path.id() != primary)
             .filter(|s| {
-                self.in_service(s, Class::Bulk) && s.path.has_room(bytes) && s.path.can_send(bytes)
+                self.in_service(s, Class::Bulk)
+                    && s.path.has_tagged_room(bytes)
+                    && s.path.can_send(bytes)
             })
             .min_by_key(|s| self.completion_us(s, bytes))
             .map(|s| s.path.id())
@@ -1405,7 +1407,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         let recorded = match mark {
             Mark::Probe => slot.path.on_sent_probe(now, total),
             Mark::Tag(tag) => slot.path.on_sent_tagged(now, total, tag),
-            Mark::Stash(h) => slot.path.on_sent_stashed(now, total, h),
+            Mark::Stash(h) => slot.path.on_sent_stashed(now, total, h, class == Class::Rt),
             Mark::None => slot.path.on_sent(now, total, kind == PacketKind::Data),
         };
         let Ok(path_seq) = recorded else {
@@ -1500,14 +1502,21 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
         let global_seq = self.global_seq;
         self.global_seq = self.global_seq.wrapping_add(1);
-        // Bulk is kept for reinjection; interactive traffic already goes on
-        // two paths, and a late copy of it is worth nothing.
-        let mark = if matches!(class, Class::Bulk | Class::Stripe) && plan.first.is_some() {
+        // Kept to be sent again if its path fails or, for interactive
+        // traffic, loses it (ADR 0013, 0034). An interactive payload that
+        // leaves on two paths is not: its copy is the faster repair.
+        let keep = match class {
+            Class::Bulk | Class::Stripe => true,
+            Class::Rt => plan.duplicate.is_none(),
+            Class::Ctrl => false,
+        };
+        let mark = if keep && plan.first.is_some() {
             let meta = Meta {
                 class,
                 flow_label,
                 payload_type,
                 global_seq,
+                sent_us: now.wire_us(),
             };
             self.stash
                 .push(meta, payload)
@@ -1797,13 +1806,14 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         if !self.paths.iter().flatten().any(suspect) {
             return;
         }
-        if !self
-            .paths
-            .iter()
-            .flatten()
-            .any(|s| s.path.usable_for(Class::Bulk) && s.path.heard_lately(now))
-        {
+        let silent = self.paths.iter().flatten().filter(|s| suspect(s));
+        let shortest = silent.map(|s| s.path.silence_judged(now)).min();
+        if !self.witness(now, shortest.unwrap_or_default()) {
+            // Most likely the peer, not the paths: nothing to learn of them.
             self.all_down = true;
+            for s in self.paths.iter_mut().flatten() {
+                s.path.note_common_silence();
+            }
             return;
         }
         if core::mem::take(&mut self.all_down) {
@@ -1823,8 +1833,21 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
     }
 
+    /// Whether a path fit for bulk was silent for half of `silence` at
+    /// most, both counted in reports each path expects: the peer is there,
+    /// so a path silent that long is at fault, not the peer. Half, whatever
+    /// each path learnt of its own silences.
+    fn witness(&self, now: Instant, silence: u64) -> bool {
+        self.paths.iter().flatten().any(|s| {
+            s.path.usable_for(Class::Bulk)
+                && s.path.heard()
+                && s.path.silence_in_reports(now) <= silence / 2
+        })
+    }
+
     /// Send again, on the paths still in service, the unreliable payloads a
-    /// failed path had in flight (ADR 0013). The copy keeps its
+    /// failed path had in flight (ADR 0013) and the interactive ones a path
+    /// in service lost (ADR 0034). The copy keeps its
     /// `global_seq`: whichever arrives first is delivered, the other dropped
     /// as a duplicate. A payload that finds no room is dropped: the
     /// sender's own transport will resend it, as it would have without
@@ -1838,12 +1861,23 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             let Some((meta, payload)) = self.stash.get(h) else {
                 continue; // overwritten since
             };
+            // Each loss sends it again: the age since the first sending is
+            // what ends it.
+            let age = now.wire_us().wrapping_sub(meta.sent_us);
+            if Duration::from_micros(age.into()) > self.cfg.reinject_max_age {
+                continue;
+            }
             let len = payload.len();
             let Some(dst) = buf.get_mut(..len) else {
                 continue;
             };
             dst.copy_from_slice(payload);
-            let Some(path_id) = self.pick_bulk(now, meta.flow_label, len).first else {
+            let path = if meta.class == Class::Rt {
+                self.best_with_fallback(Class::Rt)
+            } else {
+                self.pick_bulk(now, meta.flow_label, len).first
+            };
+            let Some(path_id) = path else {
                 continue;
             };
             let sent = self.emit(
@@ -1868,6 +1902,11 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
     /// Send whatever control frames the paths need.
     fn flush(&mut self, now: Instant, tx: &mut impl Transmit) {
         self.give_back(now);
+        for s in self.paths.iter_mut().flatten() {
+            while let Some(h) = s.path.poll_resend() {
+                self.reinject.push(h);
+            }
+        }
         self.reinject(now, tx);
         for i in 0..P {
             let Some(Some(slot)) = self.paths.get_mut(i) else {

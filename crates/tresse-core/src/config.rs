@@ -18,10 +18,19 @@ pub struct PathConfig {
     pub idle_feedback_interval: Duration,
     /// A path is active while data was sent or received on it this recently.
     pub active_window: Duration,
-    /// A path is suspect after this many expected inter-arrival intervals without reception.
-    pub suspect_intervals: u32,
-    /// Lower bound of the silence that makes a path suspect.
-    pub suspect_floor: Duration,
+    /// A path is suspect once its silence would last as long again as a
+    /// return to service takes (`warmup_rt` feedback intervals) with this
+    /// probability, in percent, read from the silences the path had
+    /// (ADR 0034): leaving then costs less than staying. With no silence
+    /// seen yet, 37 % is reached after three intervals (BRIEF section 4).
+    pub suspect_pct: u32,
+    /// Weight of the law assumed before silences were seen, in percent of
+    /// one observed silence.
+    pub silence_prior_pct: u32,
+    /// A standby path that has traffic to carry is probed each time its
+    /// outage had one chance in this many to end: often where outages
+    /// usually end, seldom where they never did.
+    pub probe_share: u32,
     /// Rise of one-way delay above its minimum that makes a path suspect,
     /// unless four times the delay variation is larger.
     pub delay_shift: Duration,
@@ -40,8 +49,6 @@ pub struct PathConfig {
     pub standby_after: Duration,
     /// Silence after which a path is closed.
     pub close_after: Duration,
-    /// Interval between probes on a standby path that has traffic to carry.
-    pub probe_interval: Duration,
     /// Retransmission interval of an unanswered `PATH_CHALLENGE`.
     pub challenge_interval: Duration,
     /// Good feedback rounds a recovering path needs before carrying bulk.
@@ -66,6 +73,11 @@ pub struct PathConfig {
     /// Above 1 so the sending rate can exceed the last measure and find
     /// the link's capacity.
     pub cwnd_gain: u32,
+    /// Window of tagged payloads (streams) over the bandwidth-delay product
+    /// once start-up is over, in percent (ADR 0034). What exceeds 100 is a
+    /// queue in front of the link, which every packet behind it waits for,
+    /// interactive ones included; a little of it keeps the link busy.
+    pub tagged_gain_pct: u32,
     /// Window of the bandwidth estimate (maximum of the delivery rates the
     /// peer reported). Short, as cellular capacity moves within a second
     /// (`docs/reports/streams.md`).
@@ -106,14 +118,14 @@ impl Default for PathConfig {
             ack_every: 16,
             idle_feedback_interval: Duration::from_secs(1),
             active_window: Duration::from_secs(1),
-            suspect_intervals: 3,
-            suspect_floor: Duration::from_millis(15),
+            suspect_pct: 37,
+            silence_prior_pct: 100,
+            probe_share: 256,
             delay_shift: Duration::from_millis(60),
             delay_rebase: Duration::from_secs(2),
             delay_base_window: Duration::from_secs(10),
             standby_after: Duration::from_millis(500),
             close_after: Duration::from_secs(30),
-            probe_interval: Duration::from_millis(100),
             challenge_interval: Duration::from_millis(200),
             warmup_bulk: 2,
             warmup_rt: 5,
@@ -122,6 +134,7 @@ impl Default for PathConfig {
             min_cwnd: 256 * 1024,
             stripe_min_window: 32 * 1024,
             cwnd_gain: 2,
+            tagged_gain_pct: 110,
             bandwidth_window: Duration::from_secs(1),
             min_rtt_window: Duration::from_secs(10),
             startup_gain_pct: 400,
