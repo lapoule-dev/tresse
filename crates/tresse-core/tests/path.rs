@@ -215,7 +215,7 @@ fn losses_are_exact_at_high_packet_rates() {
 fn config_defaults_follow_the_brief() {
     let c = PathConfig::default();
     assert_eq!(c.feedback_interval, ms(20));
-    assert_eq!(c.suspect_intervals, 3);
+    assert_eq!(c.suspect_pct, 37);
 }
 
 #[test]
