@@ -1,0 +1,60 @@
+name: Linux host
+description: >-
+  On the self-hosted runner (lapoule-linux), selects the Rust toolchain of
+  rust-toolchain.toml. The pod runs the prebuilt image of lapoule-dev/tuile
+  (integrations/docker/Dockerfile.ci): a C toolchain, rustup and two
+  toolchains, read-only. When the image carries what the job needs, nothing
+  is installed. On a GitHub-hosted runner this action does nothing.
+inputs:
+  components:
+    description: Components the job needs, space-separated (rustfmt, clippy)
+    default: ""
+  writable:
+    description: >-
+      `true` when the job adds a target or another toolchain: rustup then gets
+      a home of its own for the job, since the image's is read-only
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - if: runner.environment == 'self-hosted'
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        WRITABLE: ${{ inputs.writable }}
+      run: |
+        echo "arch=$(uname -m) nproc=$(nproc) cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo none)"
+        command -v rustup > /dev/null && command -v cc > /dev/null \
+          || { echo "::error::the runner image has no rustup or no C compiler"; exit 1; }
+        # The runner image lists the git-core PPA, which the runner's network
+        # policy does not allow: an `apt-get update` in a later step would
+        # wait for its connections to time out.
+        sudo rm -f /etc/apt/sources.list.d/git-core-ubuntu-ppa*.list \
+          /etc/apt/sources.list.d/git-core-ubuntu-ppa*.sources
+        # Tools installed by a job (cargo-deny, cargo-fuzz) land here.
+        echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+        channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+        have="$(rustup toolchain list | sed -n "s/^\(${channel}[.0-9]*\)-.*/\1/p" | head -n1)"
+        # A home of its own when the job asks for one, or when the image
+        # lacks the toolchain or one of the components.
+        own="$WRITABLE"
+        [ -n "$have" ] || own=true
+        if [ "$own" != true ]; then
+          installed="$(rustup component list --installed --toolchain "$have")"
+          for want in $COMPONENTS; do
+            echo "$installed" | grep -q "^${want}" || own=true
+          done
+        fi
+        if [ "$own" != true ]; then
+          echo "the image's ${have} toolchain is used"
+          echo "RUSTUP_TOOLCHAIN=${have}" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN="$have"
+        else
+          echo "rustup gets a home for this job: the toolchain of rust-toolchain.toml is installed"
+          export RUSTUP_HOME="${RUNNER_TEMP}/rustup"
+          echo "RUSTUP_HOME=${RUSTUP_HOME}" >> "$GITHUB_ENV"
+          rustup set profile minimal
+          rustup toolchain install
+        fi
+        rustc --version

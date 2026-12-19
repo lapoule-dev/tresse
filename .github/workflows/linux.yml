@@ -13,27 +13,42 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Where the jobs run. `lapoule-linux` is the organisation's self-hosted runner:
+# one short-lived pod per job, from the prebuilt image of lapoule-dev/tuile
+# (a C toolchain and Rust), where `.github/actions/linux-host` selects the
+# toolchain of rust-toolchain.toml. The pod has no privilege: no Docker, no
+# network namespace, no kernel module. The jobs that need those, or another
+# architecture, stay on GitHub's runners.
 jobs:
   fmt:
-    runs-on: ubuntu-latest
+    runs-on: lapoule-linux
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-host
+        with:
+          components: rustfmt
       - run: cargo fmt --all --check
 
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: lapoule-linux
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-host
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     strategy:
+      # The two runners fail for different reasons: each leg reports its own.
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [lapoule-linux, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-host
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets
       # The C interface (ADR 0022): a C program linked through the header.
@@ -77,26 +92,35 @@ jobs:
 
   # The embeddable crates must build with no operating system (ADR 0003).
   no-std:
-    runs-on: ubuntu-latest
+    runs-on: lapoule-linux
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-host
+        with:
+          writable: true
       - uses: Swatinem/rust-cache@v2
       - run: rustup target add x86_64-unknown-none
       - run: cargo build --target x86_64-unknown-none -p tresse-proto -p tresse-core -p tresse-adapt -p tresse-stream
 
+  # The binary, not the container action: the runner pod has no Docker.
   deny:
-    runs-on: ubuntu-latest
+    runs-on: lapoule-linux
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: ./.github/actions/linux-host
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
 
   # Instructions per packet of the core, the classifier and the crypto,
   # against bench/profile-baseline.json (roadmap PR 10a). Instruction counts
   # do not depend on the runner's load, unlike wall time.
   profile:
-    runs-on: ubuntu-latest
+    runs-on: lapoule-linux
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-host
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y valgrind
       - run: cargo build --release -p tresse-bench
@@ -105,9 +129,12 @@ jobs:
 
   # Short fuzzing run of the wire-format decoders on every pull request.
   fuzz:
-    runs-on: ubuntu-latest
+    runs-on: lapoule-linux
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-host
+        with:
+          writable: true
       - uses: dtolnay/rust-toolchain@nightly
       - uses: taiki-e/install-action@v2
         with:
