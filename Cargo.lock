@@ -1287,6 +1287,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
+name = "optimizer"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1351570ae6d5c76f96581b2b5e6fbf3a2029ac26ead6ddf18d355955b155ba9f"
+dependencies = [
+ "fastrand",
+ "parking_lot",
+ "thiserror",
+]
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2235,11 +2246,13 @@ dependencies = [
 name = "tresse-sim"
 version = "0.2.1"
 dependencies = [
+ "optimizer",
  "tresse-adapt",
  "tresse-core",
  "tresse-crypto",
  "tresse-proto",
  "tresse-relay",
+ "tresse-stream",
 ]
 
 [[package]]
