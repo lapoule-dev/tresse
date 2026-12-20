@@ -40,7 +40,7 @@ What the promise implies for this brief:
 - **Multi-PoP** is part of the design from the start.
 - **Generic layer 2**: the layer offers a link service independent of the carried protocol. Ethernet is one profile among others; a native link layer may be designed if it proves worthwhile.
 - **Programmable kernel data path**: on Linux the fast path must be able to run entirely in the kernel with eBPF.
-- **Hardware offload**: use NIC offloads and kernel-bypass I/O (DPDK or others) whenever they are available.
+- **Hardware offload, in order**: kernel offloads first (UDP GSO/GRO, TUN offload, checksum offload, RSS and multiqueue); AF_XDP where kernel bypass is needed; DPDK only on a dedicated appliance with cores to spare, never on a small PoP VM or where the kernel's TCP carries the proxy's egress (`docs/research/hardware-acceleration.md`).
 - **Research plan** included (section 14): several goals go beyond published state of the art.
 
 ## 1. Mission
@@ -833,7 +833,7 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 | Standard sockets, batched (`sendmmsg`/`recvmmsg`, UDP GSO/GRO) | Everywhere on Linux; the baseline | Fewer system calls per packet |
 | `io_uring` (including zero-copy send where supported) | Recent Linux | Fewer copies and context switches |
 | AF_XDP, zero-copy when the driver supports it | Linux with a capable NIC and driver | Near-bypass performance while staying in the kernel ecosystem; pairs with the XDP programs of section 9 |
-| DPDK | PoP only, opt-in build feature | Full kernel bypass with poll-mode drivers |
+| DPDK | Dedicated PoP appliance only, opt-in build feature; not on a small VM | Full kernel bypass with poll-mode drivers |
 | XDP offloaded to the NIC | SmartNICs that support it | The relay fast path executed by the card itself |
 | Apple and Windows native APIs | iOS, macOS, Windows | Whatever the platform exposes; no bypass expected |
 
@@ -848,7 +848,8 @@ A `PacketIo` trait with interchangeable backends, selected at run time by capabi
 ### Constraints and cautions
 
 - **DPDK and the kernel data path are alternatives, not layers.** DPDK takes the NIC away from the kernel: kernel WireGuard and eBPF are then unavailable, so encryption must come from the user-space `noise-wg` module. Decide per PoP.
-- DPDK busy-polls and wants dedicated cores and huge pages: acceptable on a PoP, unsuitable on a battery-powered router. On the router prefer batched sockets, then AF_XDP if the driver allows.
+- DPDK also takes the NIC away from the kernel's TCP, which carries the egress of the TCP proxy (section 4c, ADR 0011): a DPDK PoP would need a user-space TCP/IP stack.
+- DPDK busy-polls and wants dedicated cores and huge pages: acceptable only on a dedicated PoP appliance with cores to spare; unsuitable on a small PoP VM and on a battery-powered router. Order of preference everywhere: kernel offloads (batched sockets, UDP GSO/GRO, TUN offload), then AF_XDP if the driver allows, then DPDK (`docs/research/hardware-acceleration.md`).
 - Virtual machines expose few offloads (typically virtio: checksum, segmentation, multiqueue). Full offload and SR-IOV usually require bare metal or specific cloud instance types. Check what the chosen PoP actually exposes before designing around it.
 - At the rates targeted by a single user (hundreds of Mbit/s at most), bypass may bring little throughput; the expected gain is lower jitter and lower CPU per packet on loaded PoPs. This must be measured, not assumed (Q20).
 - Offloads can interfere with the protocol: receive coalescing reorders or merges datagrams and distorts timing, segmentation offload changes pacing. Verify each offload against the latency principles of section 4 and disable any that hurts them.
