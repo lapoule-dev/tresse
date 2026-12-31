@@ -1616,7 +1616,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 // Demand beyond what every path allows: the paths' rounds
                 // now measure the links, and the caller wants to be woken
                 // when a pace releases.
-                self.note_congested();
+                self.note_congested(now);
                 return Err(SessionError::Congested);
             }
             Err(e) => return Err(e),
@@ -1676,7 +1676,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
                 // (not an application-limited sender), and a pacing release
                 // must wake the caller. Without this, a caller that asks
                 // before sending waits for an event that never comes.
-                self.note_congested();
+                self.note_congested(now);
                 false
             }
             Err(_) => false,
@@ -1745,7 +1745,7 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
             }
             let held = !(p.has_stripe_room(now, len) && p.pacing_ready(now));
             if held && let Some(s) = self.paths.get_mut(i).and_then(|s| s.as_mut()) {
-                s.path.note_limited();
+                s.path.note_limited(now);
             }
         }
         if record {
@@ -1757,9 +1757,9 @@ impl<const P: usize, const H: usize, const R: usize, S: StashBuf + Default> Sess
         }
     }
 
-    fn note_congested(&mut self) {
+    fn note_congested(&mut self, now: Instant) {
         for s in self.paths.iter_mut().flatten() {
-            s.path.note_limited();
+            s.path.note_limited(now);
         }
         self.tagged_waiting = true;
     }

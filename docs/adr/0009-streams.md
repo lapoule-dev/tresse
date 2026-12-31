@@ -71,6 +71,14 @@ with the user, for these reasons:
   means anything, the floor is the window floor per RTT.
 - Start-up is followed by a drain, then a cycle of eight phases of one
   minimum RTT each: 125 % once, 75 % once, 100 % six times.
+- A timer that wakes the sender late does not lower the rate: a payload the
+  pace had refused goes on from where the pace stood, for up to one
+  feedback interval. Before, each late wake-up lost its time for good; the
+  link then carried less than the pace, the shortfall became the next
+  bandwidth estimate, and the rate ratcheted down on an idle link (137 to
+  9 Mbit/s in 5 s over loopback; in simulated time, 1.9 of 50 Mbit/s with a
+  sender woken every 5 ms, 48.7 with the catch-up). Striped datagrams
+  (ADR 0021) do not catch up: tried, it made three simulator tests fail.
 - Without pacing, the whole window left at once. The bottleneck queues
   overflowed, and the queueing delay made paths suspect.
 
