@@ -56,15 +56,18 @@ jobs:
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: scripts/build-macos-pkg.sh
       - run: scripts/build-macos-pop-pkg.sh
+      # Expanded outside target/: the cache keeps the directories of target/
+      # without their files, and pkgutil refuses a directory that exists.
       - name: What the packages install
         run: |
           for pkg in target/macos/Tresse-*.pkg target/macos-pop/Tresse-PoP-*.pkg; do
             echo "== $pkg"
-            pkgutil --expand-full "$pkg" "target/expanded-$(basename "$pkg" .pkg)"
-            find "target/expanded-$(basename "$pkg" .pkg)/Payload" -type f | sed 's|.*/Payload||'
+            expanded="$RUNNER_TEMP/expanded-$(basename "$pkg" .pkg)"
+            pkgutil --expand-full "$pkg" "$expanded"
+            find "$expanded/Payload" -type f | sed 's|.*/Payload||'
           done
-          lipo -archs target/expanded-Tresse-PoP-*/Payload/usr/local/bin/tresse-pop | grep -q "x86_64 arm64\|arm64 x86_64"
-          test -x target/expanded-Tresse-0*/Payload/Applications/Tresse.app/Contents/MacOS/Tresse
+          lipo -archs "$RUNNER_TEMP"/expanded-Tresse-PoP-*/Payload/usr/local/bin/tresse-pop | grep -q "x86_64 arm64\|arm64 x86_64"
+          test -x "$RUNNER_TEMP"/expanded-Tresse-0*/Payload/Applications/Tresse.app/Contents/MacOS/Tresse
       - uses: actions/upload-artifact@v4
         with:
           name: macos-installers
