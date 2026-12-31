@@ -239,6 +239,9 @@ pub struct Path<const H: usize = 1024, const R: usize = 32> {
     // a cycle of eight phases of one minimum RTT probing at 125 %, draining
     // at 75 %, cruising at 100 %.
     paced_until: Instant,
+    /// The pace refused a payload and has not caught up since: a send after
+    /// `paced_until` is then late, not idle (see `pace`).
+    pace_held: bool,
     draining: bool,
     cycle_phase: u8,
     cycle_start: Instant,
@@ -334,6 +337,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             plateau_rounds: 0,
             round_end: now,
             paced_until: now,
+            pace_held: false,
             draining: false,
             cycle_phase: 0,
             cycle_start: now,
@@ -517,8 +521,10 @@ impl<const H: usize, const R: usize> Path<H, R> {
     }
 
     /// Account a striped payload in the pace (tagged ones are on their own).
+    /// It catches up no late timer: a flow of datagrams follows its own
+    /// clock, and the burst would only build a queue.
     pub(crate) fn pace_stripe(&mut self, now: Instant, bytes: usize) {
-        self.pace(now, u32::try_from(bytes).unwrap_or(u32::MAX));
+        self.pace(now, u32::try_from(bytes).unwrap_or(u32::MAX), false);
     }
 
     /// Whether the path is in start-up (ADR 0007).
@@ -616,13 +622,15 @@ impl<const H: usize, const R: usize> Path<H, R> {
 
     /// The sender had more to send than this path allowed: the rounds that
     /// follow tell what the link can carry (see `end_round`).
-    pub fn note_limited(&mut self) {
+    pub fn note_limited(&mut self, now: Instant) {
         self.round_full = true;
         self.limited_since_sample = true;
+        self.pace_held |= !self.pacing_ready(now);
     }
 
-    /// Account a tagged payload of `bytes` in the pace, and move the phases.
-    fn pace(&mut self, now: Instant, bytes: u32) {
+    /// Account a payload of `bytes` in the pace, and move the phases.
+    /// `catch_up`: make up for the timer that woke the sender late.
+    fn pace(&mut self, now: Instant, bytes: u32, catch_up: bool) {
         let bdp = u64::from(self.bandwidth_kbps).saturating_mul(
             self.min_rtt_us
                 .saturating_add(micros(self.cfg.feedback_interval)),
@@ -643,10 +651,19 @@ impl<const H: usize, const R: usize> Path<H, R> {
         }
         // bits / (kbit/s) = ms; × 1000 = µs.
         let us = u64::from(bytes).saturating_mul(8_000) / rate;
-        let from = if self.paced_until > now {
+        // Held by the pace, the sender waits for a timer, and timers fire
+        // late: it goes on from where the pace stood, so the time missed is
+        // caught up. Dropping it makes the link carry less than the pace,
+        // that shortfall becomes the next bandwidth estimate, and the rate
+        // falls without end on an idle link. A sender the pace did not hold
+        // had nothing to send: it earns no burst. Nor does a delay of a
+        // feedback interval or more, a pause rather than a late timer.
+        let behind = now.saturating_since(self.paced_until);
+        self.pace_held &= self.paced_until < now && behind < self.cfg.feedback_interval;
+        let from = if catch_up && self.pace_held {
             self.paced_until
         } else {
-            now
+            self.paced_until.max(now)
         };
         self.paced_until = from + Duration::from_micros(us);
     }
@@ -855,7 +872,7 @@ impl<const H: usize, const R: usize> Path<H, R> {
             stash,
         });
         if tag.is_some() {
-            self.pace(now, bytes32);
+            self.pace(now, bytes32, true);
         }
         if let Some(old) = evicted.filter(|p| p.fate.pending()) {
             if old.fate == Fate::InFlight {

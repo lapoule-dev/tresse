@@ -63,6 +63,8 @@ jobs:
   # Debian packages of the PoP and of the client, and the PoP's image.
   package:
     strategy:
+      # One architecture's failure must not hide the other's result.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -156,7 +158,7 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update -q || true
           sudo apt-get install -y -q iproute2 nftables iperf3 wireguard-tools wireguard-go traceroute ffmpeg python3-venv
-          python3 -m venv "$RUNNER_TEMP/quic" && "$RUNNER_TEMP/quic/bin/pip" install -q aioquic
+          python3 -m venv "$RUNNER_TEMP/quic" && "$RUNNER_TEMP/quic/bin/pip" install -q aioquic==1.11.0 cryptography==51.0.1
           sudo modprobe sch_netem 2>/dev/null \
             || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) \
             || echo "netem unavailable"

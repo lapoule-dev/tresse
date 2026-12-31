@@ -472,3 +472,37 @@ fn a_host_pause_costs_nothing() {
         );
     }
 }
+
+/// Timers of a real host fire late (a loaded runner, a coarse clock): the
+/// sender below is woken every 5 ms, five times the pacing quantum. The
+/// pace it missed must be caught up. Otherwise the link carries less than
+/// the pace, that shortfall becomes the next bandwidth estimate, and the
+/// rate falls without end on an idle link (137 to 4 Mbit/s over loopback).
+#[test]
+fn late_wake_ups_do_not_lower_the_estimate() {
+    const LINK: u64 = 50_000;
+    let mut w = World::new(vec![capped(1, LINK, 1)], PathConfig::default());
+    let mut s = Sender::new();
+    let mut each = |w: &mut World, i: u64| {
+        if i.is_multiple_of(5) {
+            s.pump(w, None);
+        }
+    };
+    w.run(Duration::from_secs(2), &mut each);
+    let from = w.now;
+    let mut lowest = u32::MAX;
+    for _ in 0..10 {
+        w.run(Duration::from_secs(1), &mut each);
+        lowest = lowest.min(w.client.path(0).unwrap().bandwidth_kbps());
+    }
+    let kbps = unique_at_pop(&w, from) as u64 * LEN as u64 * 8 / 10 / 1000;
+    println!(
+        "goodput {kbps} kbit/s of {LINK}, lowest estimate {lowest} kbit/s, lost {}",
+        s.lost
+    );
+    assert!(
+        u64::from(lowest) > LINK * 8 / 10,
+        "estimate fell to {lowest}"
+    );
+    assert!(kbps > LINK * 8 / 10, "goodput {kbps} kbit/s");
+}
