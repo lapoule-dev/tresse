@@ -35,6 +35,8 @@ use tresse_proto::mac::MacKey;
 use tresse_relay::pcap;
 use tresse_relay::{Datagram, Engine, EngineConfig};
 
+pub mod scenario;
+
 /// The two ends.
 pub const CLIENT: usize = 0;
 pub const POP: usize = 1;
@@ -114,6 +116,12 @@ pub struct LinkSpec {
     /// everything: `[from, to)`. The half second before the start, when
     /// paths validate, counts as time 0.
     pub cuts: Vec<(Duration, Duration)>,
+    /// Times when the link keeps everything until the end, then sends it
+    /// (a handover, a Wi-Fi scan): `[from, to)`, in order.
+    pub holds: Vec<(Duration, Duration)>,
+    /// Times when the link loses this many packets per thousand, on top of
+    /// `loss`.
+    pub lossy: Vec<(Duration, Duration, u64)>,
     /// From the given time: (rate kbit/s, one-way delay).
     pub steps: Vec<(Duration, Option<u64>, Duration)>,
     /// Largest datagram the link carries, from the given time: a larger
@@ -138,6 +146,8 @@ impl LinkSpec {
             buffer: Duration::from_millis(60),
             loss: Loss::NONE,
             cuts: Vec::new(),
+            holds: Vec::new(),
+            lossy: Vec::new(),
             steps: Vec::new(),
             mtus: Vec::new(),
         }
@@ -169,12 +179,55 @@ impl LinkSpec {
         self.cuts.push((from, to));
         self
     }
+
+    /// How long a packet sent at `t` is held, if it is.
+    fn held(&self, t: Duration) -> Duration {
+        self.holds
+            .iter()
+            .filter(|h| t >= h.0 && t < h.1)
+            .map(|h| h.1 - t)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Losses per thousand added at `t`.
+    fn lossy_at(&self, t: Duration) -> u64 {
+        let on = self.lossy.iter().filter(|l| t >= l.0 && t < l.1);
+        on.map(|l| l.2).max().unwrap_or(0)
+    }
+
+    /// Rate and one-way delay at `t`.
+    fn rate_delay(&self, t: Duration) -> (Option<u64>, Duration) {
+        self.steps
+            .iter()
+            .rfind(|s| t >= s.0)
+            .map_or((self.rate_kbps, self.delay), |s| (s.1, s.2))
+    }
+
+    /// One-way delay of a packet sent at `t` if the link were empty;
+    /// `None` while it is cut.
+    pub fn empty_delay(&self, t: Duration) -> Option<Duration> {
+        let cut = self.cuts.iter().any(|c| t >= c.0 && t < c.1);
+        (!cut).then(|| self.held(t) + self.rate_delay(t).1)
+    }
+
+    /// What the link can deliver at `t`, kbit/s (0 for no limit).
+    pub fn capacity_kbps(&self, t: Duration) -> u64 {
+        let cut = self.cuts.iter().any(|c| t >= c.0 && t < c.1);
+        if cut || self.held(t) > Duration::ZERO {
+            return 0;
+        }
+        let kept = 1000u64.saturating_sub(self.loss.random.max(self.lossy_at(t)));
+        self.rate_delay(t).0.unwrap_or(0) * kept / 1000
+    }
 }
 
 /// What one direction of a link did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkStats {
     pub sent: u64,
+    /// Bytes of them, UDP payload.
+    pub bytes: u64,
     pub lost: u64,
     pub tail_dropped: u64,
     pub cut: u64,
@@ -213,6 +266,7 @@ impl Link {
         let spec = &self.spec;
         let d = self.dirs.get_mut(from)?;
         d.stats.sent += 1;
+        d.stats.bytes += len as u64;
         if spec
             .cuts
             .iter()
@@ -237,17 +291,16 @@ impl Link {
             d.bad = true;
             true
         } else {
-            d.rng.chance(spec.loss.random)
+            d.rng
+                .chance(spec.loss.random.max(spec.lossy_at(since_start)))
         };
         if lost {
             d.stats.lost += 1;
             return None;
         }
-        let (rate_now, delay_now) = spec
-            .steps
-            .iter()
-            .rfind(|s| since_start >= s.0)
-            .map_or((spec.rate_kbps, spec.delay), |s| (s.1, s.2));
+        let (rate_now, delay_now) = spec.rate_delay(since_start);
+        // Held packets queue, and leave when the hold ends.
+        let now = now + spec.held(since_start);
         let depart = match rate_now {
             Some(kbps) => {
                 let start = d.free_at.max(now);
@@ -523,6 +576,19 @@ impl World {
 
     pub fn engine(&self, host: usize) -> &Engine<NullModule> {
         &self.hosts[host]
+    }
+
+    /// Let `f` use `host`'s engine at the present instant (a stream layer
+    /// above it, say), then put what it sent on the links.
+    pub fn with_engine<T>(
+        &mut self,
+        host: usize,
+        f: impl FnOnce(&mut Engine<NullModule>, Instant) -> T,
+    ) -> T {
+        let now = self.hnow(host);
+        let r = f(&mut self.hosts[host], now);
+        self.carry(host);
+        r
     }
 
     /// Have `host`'s session record the trace kinds of `mask`

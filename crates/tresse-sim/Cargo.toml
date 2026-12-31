@@ -17,3 +17,7 @@ tresse-relay = { path = "../tresse-relay" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+optimizer = "1.0.1"
+tresse-stream = { path = "../tresse-stream" }
