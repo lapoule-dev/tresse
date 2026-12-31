@@ -419,9 +419,21 @@ async fn idle_flows_expire_and_free_their_socket() {
             .unwrap()
             .unwrap();
         sleep(Duration::from_millis(800)).await;
+        // The flow's socket is closed: its port can be bound. (The system may
+        // give the next flow the same port, so ports are not compared.)
+        let used: Vec<u16> = seen.lock().unwrap().iter().map(SocketAddr::port).collect();
+        assert_eq!(used.len(), 1, "one socket for the flow: {used:?}");
+        let any = (Ipv4Addr::UNSPECIFIED, used[0]);
+        timeout(Duration::from_secs(5), async {
+            while UdpSocket::bind(any).await.is_err() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the idle flow's socket stays open");
+        seen.lock().unwrap().clear();
     }
-    // Two flows over time, each with its own socket; none left open.
+    // Two flows over time, one per round.
     assert_eq!(s.pop.flows.load(Ordering::Relaxed), 2);
     assert_eq!(s.client.flows.load(Ordering::Relaxed), 2);
-    assert_eq!(seen.lock().unwrap().len(), 2);
 }
