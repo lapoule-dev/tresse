@@ -28,6 +28,7 @@ use tresse_io::{
     bind_udp,
 };
 use tresse_proto::mac::MacKey;
+use tresse_proto::{Header, PayloadType};
 use tresse_proxy::{Cidr, EgressPolicy, ProxyRules, UdpConfig, UdpEgress, UdpSplit, UdpStats};
 use tresse_stream::Side;
 
@@ -76,8 +77,47 @@ struct Loss {
     burst: u64,
 }
 
+/// The losses met by one sequence of packets.
+struct Draw {
+    rng: u64,
+    bad: bool,
+}
+
+impl Draw {
+    fn new(seed: u64) -> Self {
+        Self {
+            rng: seed | 1,
+            bad: false,
+        }
+    }
+
+    fn roll(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng % 1000
+    }
+
+    fn lost(&mut self, loss: Loss) -> bool {
+        if self.bad {
+            self.bad = self.roll() >= 300;
+            true
+        } else if self.roll() < loss.burst {
+            self.bad = true;
+            true
+        } else {
+            self.roll() < loss.random
+        }
+    }
+}
+
 /// A link to `pop` with `delay` one way and `loss` each way, that loses
 /// everything while `cut` is set. Returns the address clients send to.
+///
+/// The relayed datagrams have their own draw, each way: the k-th one meets
+/// the same fate in every run of the same `seed`. With a single draw, the
+/// acknowledgements, whose number depends on timing, decided which of them
+/// were lost, and two runs to compare did not face the same losses.
 async fn lossy(
     pop: SocketAddr,
     delay: Duration,
@@ -90,14 +130,7 @@ async fn lossy(
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         let mut client: Option<SocketAddr> = None;
-        let mut rng = seed | 1;
-        let mut roll = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng % 1000
-        };
-        let mut bad = [false; 2];
+        let mut draws = [0u64, 1, 2, 3].map(|i| Draw::new(seed.wrapping_add(i << 32)));
         loop {
             let (n, from) = s.recv_from(&mut buf).await.unwrap();
             let (dir, to) = if from == pop {
@@ -107,15 +140,10 @@ async fn lossy(
                 client = Some(from);
                 (0, pop)
             };
-            let lost = if bad[dir] {
-                bad[dir] = roll() >= 300;
-                true
-            } else if roll() < loss.burst {
-                bad[dir] = true;
-                true
-            } else {
-                roll() < loss.random
-            };
+            let relayed = Header::decode(&buf[..n]).is_ok_and(|(h, _)| {
+                [PayloadType::DATAGRAM, PayloadType::DATAGRAM_CLEAR].contains(&h.payload_type)
+            });
+            let lost = draws[2 * dir + usize::from(relayed)].lost(loss);
             if lost || cut.load(Ordering::Relaxed) {
                 continue;
             }
