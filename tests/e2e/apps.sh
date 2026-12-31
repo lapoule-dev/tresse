@@ -26,9 +26,8 @@ addr() { if [ "$1" = 4 ]; then echo $SERVER; else echo $SERVER6; fi; }
 } > "$REPORT"
 
 # Servers, all in the server's namespace.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
-  -keyout "$WORK/key.pem" -out "$WORK/cert.pem" -subj "/CN=$NAME" \
-  -addext "subjectAltName=DNS:$NAME,DNS:big.tresse.test" 2> /dev/null
+. "$APPS/certs.sh"
+make_certs "$WORK" "$NAME" big.tresse.test || fail "certificates: $(cat "$WORK/certs.log")"
 ip netns exec ti python3 "$APPS/dns.py" $SERVER $SERVER6 > "$WORK/dns.log" 2>&1 &
 ip netns exec ti python3 "$APPS/web.py" 80 > "$WORK/http.log" 2>&1 &
 ip netns exec ti python3 "$APPS/web.py" 443 "$WORK/cert.pem" "$WORK/key.pem" > "$WORK/https.log" 2>&1 &
@@ -63,11 +62,11 @@ up_sum="$(sha256sum < "$WORK/up.bin" | cut -d' ' -f1)"
 down_sum="$(python3 -c 'import hashlib,sys; p=bytes(i%251 for i in range(251*64)); n=20000000; print(hashlib.sha256((p*(n//len(p)+1))[:n]).hexdigest())')"
 for fam in $families; do
   for scheme in http https; do
-    stats="$(tcx curl -$fam -sS --fail --noproxy '*' --cacert "$WORK/cert.pem" -o "$WORK/down.bin" \
+    stats="$(tcx curl -$fam -sS --fail --noproxy '*' --cacert "$WORK/ca.pem" -o "$WORK/down.bin" \
       -w '%{speed_download} %{time_connect} %{time_appconnect}' "$scheme://$NAME/blob/20000000")" \
       || fail "$scheme IPv$fam download"
     [ "$(sha256sum < "$WORK/down.bin" | cut -d' ' -f1)" = "$down_sum" ] || fail "$scheme IPv$fam download: wrong content"
-    got="$(tcx curl -$fam -sS --fail --noproxy '*' --cacert "$WORK/cert.pem" -H 'Expect:' --data-binary "@$WORK/up.bin" "$scheme://$NAME/")" \
+    got="$(tcx curl -$fam -sS --fail --noproxy '*' --cacert "$WORK/ca.pem" -H 'Expect:' --data-binary "@$WORK/up.bin" "$scheme://$NAME/")" \
       || fail "$scheme IPv$fam upload"
     [ "$got" = "10000000 $up_sum" ] || fail "$scheme IPv$fam upload: server got '$got'"
     note "$scheme, IPv$fam: 20 MB down at $(echo "$stats" | awk '{ printf "%.0f Mbit/s", $1 * 8 / 1e6 }'), 10 MB up, content unchanged"
@@ -121,7 +120,7 @@ for fam in $families; do media "$fam"; done
 # 4. QUIC: 4 MB up and 8 MB down on one stream, checked by hash.
 if [ $HAVE_QUIC = 1 ]; then
   for fam in $families; do
-    tcx "$PYQ" "$APPS/quic.py" get "$(addr "$fam")" 4433 "$WORK/cert.pem" $NAME 4000000 8000000 > "$WORK/quic$fam.json" 2> "$WORK/quic$fam.log" \
+    tcx "$PYQ" "$APPS/quic.py" get "$(addr "$fam")" 4433 "$WORK/ca.pem" $NAME 4000000 8000000 > "$WORK/quic$fam.json" 2> "$WORK/quic$fam.log" \
       || fail "QUIC IPv$fam: $(cat "$WORK/quic$fam.json" "$WORK/quic$fam.log")"
     note "QUIC, IPv$fam: handshake $(field "$WORK/quic$fam.json" handshake_ms) ms," \
       "4 MB up at $(field "$WORK/quic$fam.json" up_mbit) Mbit/s, 8 MB down at $(field "$WORK/quic$fam.json" down_mbit) Mbit/s, content unchanged"
